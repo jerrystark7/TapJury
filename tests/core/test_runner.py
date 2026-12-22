@@ -85,7 +85,7 @@ def pass_judge_at_step(step: int):
             "PASS",
             "轨迹中看到了全部检查点证据",
             evidence=[
-                {"checkpoint": cp, "step": step, "summary": f"第 {step} 步看到 {cp}"}
+                {"checkpoint": cp, "step": step, "summary": f"第 {step} 步看到“笔记正文”证据 {cp}"}
                 for cp in checkpoints
             ],
         )
@@ -281,7 +281,8 @@ def test_fail_verdict_exit_code_and_issue_fields(tmp_path: Path) -> None:
             "FAIL",
             "已提示保存，重开后仍显示旧地点",
             evidence=[
-                {"checkpoint": cp, "step": 0, "summary": "重开后看到旧地点"} for cp in checkpoints
+                {"checkpoint": cp, "step": 0, "summary": "看到“笔记正文”，重开后看到旧地点"}
+                for cp in checkpoints
             ],
             issue={
                 "category": "data_loss",
@@ -323,7 +324,10 @@ def test_fail_missing_issue_category_or_signature_downgrades_in_runner(tmp_path:
         return judge_reply(
             "FAIL",
             "看起来失败了",
-            evidence=[{"checkpoint": cp, "step": 0, "summary": "证据"} for cp in checkpoints],
+            evidence=[
+                {"checkpoint": cp, "step": 0, "summary": "看到“笔记正文”证据"}
+                for cp in checkpoints
+            ],
             issue={"category": "data_loss"},  # missing signature
         )
 
@@ -587,7 +591,10 @@ def test_judge_parse_retry_and_judge_llm_error(tmp_path: Path) -> None:
         return judge_reply(
             "PASS",
             "第二次有效",
-            evidence=[{"checkpoint": cp, "step": 0, "summary": "证据"} for cp in checkpoints],
+            evidence=[
+                {"checkpoint": cp, "step": 0, "summary": "看到“笔记正文”证据"}
+                for cp in checkpoints
+            ],
         )
 
     llm = ScriptedLLM(operator=done_operator, judge=judge_invalid_then_pass)
@@ -807,7 +814,7 @@ def test_redaction_reaches_prompts_trace_session_and_verdicts(tmp_path: Path) ->
                 {
                     "checkpoint": cp,
                     "step": 0,
-                    "summary": "证据 bob@example.com SECRET_LITERAL",
+                    "summary": "证据 “联系 [redacted-email]” bob@example.com SECRET_LITERAL",
                 }
                 for cp in checkpoints
             ],

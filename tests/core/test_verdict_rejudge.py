@@ -54,7 +54,7 @@ def done_operator(info) -> str:
 
 def valid_evidence(checkpoints: list[str], step: int = 0) -> list[dict]:
     return [
-        {"checkpoint": cp, "step": step, "summary": f"第 {step} 步看到 {cp} 的证据"}
+        {"checkpoint": cp, "step": step, "summary": f"第 {step} 步看到“笔记正文”证据 {cp}"}
         for cp in checkpoints
     ]
 
@@ -119,7 +119,7 @@ def test_judge_prompt_marks_exact_ids_and_short_id_alias_rejudges_to_pass(
         {
             "checkpoint": "check",
             "step": 0,
-            "summary": "第 0 步看到 check 的证据",
+            "summary": "第 0 步看到“笔记正文”证据 check",
         }
     ]
     calls = llm.judge_calls()

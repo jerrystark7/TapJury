@@ -48,7 +48,7 @@ def valid_fail_reply(info, *, step: int = 0, reason: str = "首判确认失败")
         "FAIL",
         reason,
         evidence=[
-            {"checkpoint": cp, "step": step, "summary": f"第 {step} 步证据 {cp}"}
+            {"checkpoint": cp, "step": step, "summary": f"第 {step} 步证据 “笔记正文” {cp}"}
             for cp in checkpoints
         ],
         issue={
@@ -65,7 +65,7 @@ def valid_pass_reply(info, *, step: int = 0, reason: str = "复核未确认失�
         "PASS",
         reason,
         evidence=[
-            {"checkpoint": cp, "step": step, "summary": f"第 {step} 步证据 {cp}"}
+            {"checkpoint": cp, "step": step, "summary": f"第 {step} 步证据 “笔记正文” {cp}"}
             for cp in checkpoints
         ],
     )

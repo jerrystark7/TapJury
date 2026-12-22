@@ -36,8 +36,8 @@ def payload(verdict: str, **overrides) -> dict:
         "verdict": verdict,
         "reason": "依据轨迹判断",
         "evidence": [
-            {"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"},
-            {"checkpoint": "reopen_view", "step": 2, "summary": "重开后看到最新内容"},
+            {"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"},
+            {"checkpoint": "reopen_view", "step": 2, "summary": "重开后看到“最新内容”"},
         ],
         "missing": [],
         "issue": None,
@@ -58,9 +58,9 @@ def test_valid_pass_keeps_legal_evidence_and_ignores_issue() -> None:
     data = payload(
         "PASS",
         evidence=[
-            {"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"},
-            {"checkpoint": "reopen_view", "step": 2, "summary": "重开后看到最新内容"},
-            {"checkpoint": "reopen_view", "step": 1, "summary": "重复检查点也合法"},
+            {"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"},
+            {"checkpoint": "reopen_view", "step": 2, "summary": "重开后看到“最新内容”"},
+            {"checkpoint": "reopen_view", "step": 1, "summary": "看到“最新内容”重复检查点也合法"},
             {"checkpoint": "unknown_cp", "step": 1, "summary": "不该出现"},
             {"checkpoint": "save_feedback", "step": 99, "summary": "不存在的步"},
         ],
@@ -88,33 +88,33 @@ def test_valid_pass_keeps_legal_evidence_and_ignores_issue() -> None:
     ("bad_evidence", "needle"),
     [
         (
-            [{"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"}],
+            [{"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"}],
             "reopen_view",
         ),
         (
             [
-                {"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"},
-                {"checkpoint": "reopen_view", "step": 99, "summary": "重开后看到"},
+                {"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"},
+                {"checkpoint": "reopen_view", "step": 99, "summary": "重开后看到“最新内容”"},
             ],
             "step 99",
         ),
         (
             [
-                {"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"},
-                {"checkpoint": "reopen_view", "step": "2", "summary": "重开后看到"},
+                {"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"},
+                {"checkpoint": "reopen_view", "step": "2", "summary": "重开后看到“最新内容”"},
             ],
             "step '2'",
         ),
         (
             [
-                {"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"},
-                {"checkpoint": "reopen_view", "step": True, "summary": "重开后看到"},
+                {"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"},
+                {"checkpoint": "reopen_view", "step": True, "summary": "重开后看到“最新内容”"},
             ],
             "step True",
         ),
         (
             [
-                {"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"},
+                {"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"},
                 {"checkpoint": "reopen_view", "step": 2, "summary": "   "},
             ],
             "summary 为空",
@@ -139,7 +139,7 @@ def test_fail_requires_all_checkpoint_evidence_too() -> None:
     data = payload(
         "FAIL",
         evidence=[
-            {"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"},
+            {"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"},
         ],
         issue={
             "category": "data_loss",
@@ -237,7 +237,7 @@ def test_blocked_always_has_non_empty_missing_and_drops_issue() -> None:
         "BLOCKED",
         reason="重开画面不足",
         missing=[],
-        evidence=[{"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"}],
+        evidence=[{"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"}],
         issue={"category": "data_loss", "signature": "should-be-ignored"},
         ux_findings=[{"title": "提示不明显", "detail": "花费更多时间", "step": 1}],
     )
@@ -271,8 +271,8 @@ def test_evidence_cannot_cite_a_step_without_observation_event() -> None:
         payload(
             "PASS",
             evidence=[
-                {"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"},
-                {"checkpoint": "reopen_view", "step": 3, "summary": "重开后看到"},
+                {"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"},
+                {"checkpoint": "reopen_view", "step": 3, "summary": "重开后看到“最新内容”"},
             ],
         ),
         {0, 1, 2},
@@ -281,7 +281,7 @@ def test_evidence_cannot_cite_a_step_without_observation_event() -> None:
     )
     assert verdict["result"] == "BLOCKED"
     assert verdict["evidence"] == [
-        {"checkpoint": "save_feedback", "step": 1, "summary": "看到已保存"}
+        {"checkpoint": "save_feedback", "step": 1, "summary": "看到“已保存”反馈"}
     ]
     assert any("reopen_view" in item and "step 3" in item for item in verdict["missing"])
 
@@ -312,12 +312,12 @@ def test_verdict_redaction_applies_to_all_text_fields() -> None:
             {
                 "checkpoint": "save_feedback",
                 "step": 1,
-                "summary": "邮箱 bob@example.com sk-abcdefghijklmnop1234",
+                "summary": "“邮箱” bob@example.com sk-abcdefghijklmnop1234",
             },
             {
                 "checkpoint": "reopen_view",
                 "step": 2,
-                "summary": "路径 /Users/bob/y SECRET_LITERAL",
+                "summary": "“路径” /Users/bob/y SECRET_LITERAL",
             },
         ],
         missing=["缺少 bob@example.com"],
