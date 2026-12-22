@@ -1140,10 +1140,16 @@ class _Handler(BaseHTTPRequestHandler):
             relative = path[len("/site/") :]
             if relative == "":
                 relative = "index.html"
-            if relative == "model-settings.js" and state.model_settings_js is not None:
+            if relative == "model-settings.js":
+                if state.model_settings_js is None:
+                    self._send_json(404, {"error": "not found", "code": "not_found"})
+                    return
                 self._send(200, state.model_settings_js.encode("utf-8"), "application/javascript; charset=utf-8")
                 return
-            if relative == "model-settings.css" and state.model_settings_css is not None:
+            if relative == "model-settings.css":
+                if state.model_settings_css is None:
+                    self._send_json(404, {"error": "not found", "code": "not_found"})
+                    return
                 self._send(200, state.model_settings_css.encode("utf-8"), "text/css; charset=utf-8")
                 return
             target = _safe_join(self.web_dir / "site", relative)
