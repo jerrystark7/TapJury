@@ -42,6 +42,7 @@ from web_fixtures import (
     default_analyze_result,
     minimal_png,
     moves_replay_events_jsonl,
+    ordered_replay_events_jsonl,
     prepare_smoke2_run,
     register_replay_sample,
     report_list_entry,
@@ -1215,22 +1216,47 @@ def test_site_v2_sample_moves_dynamic_pointer_path_and_snapshot_fallback_real_ch
                 _wait_sample_ready(page)
                 assert _normalize(page.locator("#sample-quality-badge").inner_text()) == "活动画面"
                 assert page.locator(".sample-pointer:visible").count() == 0
-                _set_sample_step(page, "N-03", 7)
+                start_v = page.evaluate(
+                    """() => {
+                      const scrub = document.querySelector('#sample-scrub');
+                      const win = document.querySelector('.sample-window[data-case-id="N-03"]');
+                      const ptr = document.querySelector('[data-landing="N-03"]');
+                      if (!scrub || !win || !ptr) return null;
+                      for (let v = 0; v <= 1000; v += 1) {
+                        scrub.value = String(v);
+                        scrub.dispatchEvent(new Event('input', {bubbles: true}));
+                        if (win.dataset.step === '6' && !ptr.hidden && ptr.dataset.moving === '1'
+                            && ptr.dataset.kind === 'hit') return v;
+                      }
+                      return null;
+                    }"""
+                )
+                assert start_v is not None, "step 7 move start not found"
+                page.wait_for_timeout(80)
                 start_geo = _sample_geometry(page, "N-03")
-                assert "活动画面" in start_geo["stepText"] and "第 7 步" in start_geo["stepText"]
-                assert "N-03/step-0007.png" in start_geo["src"]
+                # R9: while the pointer is still moving to 保存, the window keeps
+                # the pre-action step-6 frame and pre-action step text.
+                assert "活动画面" in start_geo["stepText"] and "第 6 步" in start_geo["stepText"], (width, start_geo)
+                assert "N-03/step-0006.png" in start_geo["src"], (width, start_geo)
                 start = start_geo["pointer"]
                 assert start["visible"] is True and start["kind"] == "hit", (width, start_geo)
                 assert start["dataX"] >= 780 and start["dataY"] <= 390, (width, start)
                 start_ms = float(page.locator("#hero-demo").get_attribute("data-sample-time"))
                 _set_sample_time(page, start_ms + 90)
-                mid = _sample_geometry(page, "N-03")["pointer"]
+                mid_geo = _sample_geometry(page, "N-03")
+                mid = mid_geo["pointer"]
                 assert mid["visible"] is True, (width, mid)
                 assert mid["dataX"] < start["dataX"] - 20 and mid["dataY"] > start["dataY"] + 10, (width, start, mid)
+                assert "N-03/step-0006.png" in mid_geo["src"] and "第 6 步" in mid_geo["stepText"], (width, mid_geo)
                 _set_sample_time(page, start_ms + 400)
-                end = _sample_geometry(page, "N-03")["pointer"]
+                end_geo = _sample_geometry(page, "N-03")
+                assert "N-03/step-0007.png" in end_geo["src"], (width, end_geo)
+                assert "活动画面" in end_geo["stepText"] and "第 7 步" in end_geo["stepText"] and "点击「保存」" in end_geo["stepText"], (width, end_geo)
+                end = end_geo["pointer"]
                 assert end["visible"] is True and end["kind"] == "hit", (width, end)
                 assert abs(end["dataX"] - 486.0) <= 1 and abs(end["dataY"] - 567.125) <= 1, (width, end)
+                ripples = page.locator('.sample-window[data-case-id="N-03"] .sample-ripple[data-step="7"]')
+                assert ripples.count() == 1, (width, ripples.count())
                 # Step 9 reopens the app (no moves/landing): no fabricated pointer.
                 _set_sample_step(page, "N-03", 9)
                 reopen_geo = _sample_geometry(page, "N-03")
@@ -1238,6 +1264,385 @@ def test_site_v2_sample_moves_dynamic_pointer_path_and_snapshot_fallback_real_ch
                 assert "重新打开应用" in reopen_geo["stepText"]
                 assert reopen_geo["pointer"]["hidden"] is True, (width, reopen_geo)
                 assert_clean(errors)
+
+
+def test_site_v2_sample_replay_order_action_frames_observation_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    """R9: hold the pre-action frame/text during moves; hit/ripple first, then new frame/text.
+
+    The fixture uses the T-058 event order action(moves) → frames → observation
+    with fill and click-save actions, a delayed stale pending observation, and a
+    late no-moves step. Seeking back/forward must drop stale pending frames and
+    re-arm feedback without ever showing a future result during a move.
+    """
+    state = _site_state(with_replay=False)
+    run_id = register_replay_sample(state)
+    state.run_file_overrides[(run_id, "live/events.jsonl")] = ordered_replay_events_jsonl()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.locator("#demo-skip").click()
+            _wait_sample_ready(page)
+            page.wait_for_function(
+                "() => [...document.querySelectorAll('[data-sample-img]')].every(i => i.complete && i.naturalWidth > 0)"
+            )
+            assert page.locator("#hero-demo").get_attribute("data-sample-duration") == "1900"
+
+            def window_state(cid: str) -> dict[str, Any]:
+                return page.evaluate(
+                    """(cid) => {
+                      const win = document.querySelector('.sample-window[data-case-id="' + cid + '"]');
+                      const img = win.querySelector('[data-sample-img]');
+                      const ptr = win.querySelector('[data-landing="' + cid + '"]');
+                      const focus = win.querySelector('.sample-focus');
+                      const focusRect = focus ? focus.getBoundingClientRect() : null;
+                      return {
+                        step: win.dataset.step || '',
+                        stepText: (win.querySelector('.window-step') || {}).textContent || '',
+                        src: img ? (img.getAttribute('src') || '') : '',
+                        imgReady: Boolean(img && img.complete && img.naturalWidth > 0),
+                        pointer: {
+                          hidden: ptr ? ptr.hidden : true,
+                          moving: ptr ? ptr.dataset.moving || '' : '',
+                          kind: ptr ? ptr.dataset.kind || '' : '',
+                          x: ptr ? Number(ptr.dataset.x) : NaN,
+                          y: ptr ? Number(ptr.dataset.y) : NaN,
+                        },
+                        focusVisible: Boolean(
+                          focus && !focus.hidden && focusRect && focusRect.width > 0 && focusRect.height > 0
+                        ),
+                        focusStep: focus ? focus.dataset.step || '' : '',
+                        ripples: [...win.querySelectorAll('.sample-ripple')].map((node) => ({
+                          step: node.dataset.step || '',
+                          key: node.dataset.rippleKey || '',
+                        })),
+                      };
+                    }""",
+                    cid,
+                )
+
+            # t=0: initial step snapshots, no pointer and no feedback.
+            for cid, tail in (("N-01", "step-0000.png"), ("N-02", "step-0000.png"), ("N-03", "step-0000.png")):
+                data = window_state(cid)
+                assert data["step"] == "0" and data["src"].endswith("/" + tail), data
+                assert "步骤快照" in data["stepText"] and "第 0 步" in data["stepText"], data
+                assert data["pointer"]["hidden"] is True, data
+                assert data["focusVisible"] is False and data["ripples"] == [], data
+                assert data["imgReady"] is True, data
+
+            # t=420: all three windows are mid-move (step 1 moves 300..540 ms).
+            # Window picture and step text stay on the pre-action step-0 state;
+            # no focus/ripple before the pointer lands.
+            _set_sample_time(page, 420)
+            for cid in ("N-01", "N-02", "N-03"):
+                data = window_state(cid)
+                assert data["step"] == "0", (cid, data)
+                assert data["src"].endswith("/step-0000.png"), (cid, data)
+                assert "第 0 步" in data["stepText"] and "第 1 步" not in data["stepText"], (cid, data)
+                assert data["pointer"]["hidden"] is False and data["pointer"]["moving"] == "1", (cid, data)
+                assert data["focusVisible"] is False and data["ripples"] == [], (cid, data)
+
+            # t=600: after hit (540 ms), before the fill observations (650/700 ms).
+            # Fill shows one focus frame on the pre-action picture/text; click
+            # shows exactly one ripple on the pre-action picture/text.
+            _set_sample_time(page, 600)
+            n01 = window_state("N-01")
+            assert n01["focusVisible"] is True and n01["focusStep"] == "1", n01
+            assert n01["src"].endswith("/step-0000.png") and "第 0 步" in n01["stepText"], n01
+            assert n01["ripples"] == [], n01
+            assert n01["pointer"]["moving"] == "0" and n01["pointer"]["kind"] == "focus", n01
+            assert abs(n01["pointer"]["x"] - 800.0) <= 1 and abs(n01["pointer"]["y"] - 145.0) <= 1, n01
+            n02 = window_state("N-02")
+            assert n02["focusVisible"] is True and n02["focusStep"] == "1", n02
+            assert n02["src"].endswith("/step-0000.png") and "第 0 步" in n02["stepText"], n02
+            assert n02["ripples"] == [], n02
+            n03 = window_state("N-03")
+            assert n03["step"] == "0" and n03["src"].endswith("/step-0000.png"), n03
+            assert "第 0 步" in n03["stepText"], n03
+            assert len(n03["ripples"]) == 1 and n03["ripples"][0]["step"] == "1", n03
+            assert n03["pointer"]["moving"] == "0" and n03["pointer"]["kind"] == "hit", n03
+            assert abs(n03["pointer"]["x"] - 264.0) <= 1 and abs(n03["pointer"]["y"] - 256.5) <= 1, n03
+
+            # t=780: new frames/text appear only after their observation time
+            # (650 ms for N-03, 700 ms for N-01). N-02's step-1 observation is
+            # delayed to 1500 ms, so it still shows step 0; its ripple/focus
+            # does not leak a result.
+            _set_sample_time(page, 780)
+            n01 = window_state("N-01")
+            assert n01["step"] == "1" and n01["src"].endswith("/N-01/step-0002.png"), n01
+            assert "活动画面" in n01["stepText"] and "第 1 步" in n01["stepText"] and "出门清单" in n01["stepText"], n01
+            assert n01["focusVisible"] is True and n01["focusStep"] == "1", n01
+            assert n01["ripples"] == [], n01
+            n03 = window_state("N-03")
+            assert n03["step"] == "1" and n03["src"].endswith("/N-03/step-0005.png"), n03
+            assert "第 1 步" in n03["stepText"] and "读书会" in n03["stepText"], n03
+            assert len(n03["ripples"]) == 1 and n03["ripples"][0]["step"] == "1", n03
+            n02 = window_state("N-02")
+            assert n02["step"] == "0" and n02["src"].endswith("/N-02/step-0000.png"), n02
+            assert "第 0 步" in n02["stepText"] and "迟到" not in n02["stepText"], n02
+            assert n02["focusVisible"] is True and n02["ripples"] == [], n02
+
+            # t=960: N-01 save move (900..1100 ms) and N-02 step-2 move
+            # (800..1000 ms) are in flight. N-01 still shows the pre-save
+            # title frame/text; N-02 keeps step 0 (stale step-1 result dropped).
+            _set_sample_time(page, 960)
+            n01 = window_state("N-01")
+            assert n01["step"] == "1" and n01["src"].endswith("/N-01/step-0002.png"), n01
+            assert "第 1 步" in n01["stepText"], n01
+            assert n01["pointer"]["moving"] == "1" and n01["focusVisible"] is False, n01
+            assert n01["ripples"] == [], n01
+            n02 = window_state("N-02")
+            assert n02["step"] == "0" and n02["src"].endswith("/N-02/step-0000.png"), n02
+            assert "第 0 步" in n02["stepText"] and "第 2 步" not in n02["stepText"], n02
+            assert n02["pointer"]["moving"] == "1" and n02["focusVisible"] is False, n02
+            assert n02["ripples"] == [], n02
+
+            # t=1030: N-02 hit at 1000 ms, observation at 1150 ms. Ripple is
+            # visible while the picture/text are still the pre-action state.
+            _set_sample_time(page, 1030)
+            n02 = window_state("N-02")
+            assert n02["step"] == "0" and n02["src"].endswith("/N-02/step-0000.png"), n02
+            assert "第 0 步" in n02["stepText"], n02
+            assert len(n02["ripples"]) == 1 and n02["ripples"][0]["step"] == "2", n02
+            assert n02["pointer"]["moving"] == "0" and n02["pointer"]["kind"] == "hit", n02
+            n01 = window_state("N-01")
+            assert n01["step"] == "1" and n01["pointer"]["moving"] == "1", n01
+
+            # t=1200: N-02 new saved frame/text arrived (1150 ms); N-01's save
+            # hit was 1100 ms but its observation is at 1250 ms, so N-01 still
+            # shows the pre-save frame/text with one ripple at 保存.
+            _set_sample_time(page, 1200)
+            n01 = window_state("N-01")
+            assert n01["step"] == "1" and n01["src"].endswith("/N-01/step-0002.png"), n01
+            assert "第 1 步" in n01["stepText"] and "第 2 步" not in n01["stepText"], n01
+            assert len(n01["ripples"]) == 1 and n01["ripples"][0]["step"] == "2", n01
+            assert n01["pointer"]["moving"] == "0" and n01["pointer"]["kind"] == "hit", n01
+            assert abs(n01["pointer"]["x"] - 486.0) <= 1 and abs(n01["pointer"]["y"] - 567.125) <= 1, n01
+            n02 = window_state("N-02")
+            assert n02["step"] == "2" and n02["src"].endswith("/N-02/step-0006.png"), n02
+            assert "第 2 步" in n02["stepText"] and "保存" in n02["stepText"], n02
+            assert len(n02["ripples"]) == 1 and n02["ripples"][0]["step"] == "2", n02
+
+            # t=1320: N-01 saved frame/text arrives (1250 ms), ripple still once.
+            _set_sample_time(page, 1320)
+            n01 = window_state("N-01")
+            assert n01["step"] == "2" and n01["src"].endswith("/N-01/step-0004.png"), n01
+            assert "活动画面" in n01["stepText"] and "第 2 步" in n01["stepText"] and "保存" in n01["stepText"], n01
+            assert len(n01["ripples"]) == 1 and n01["ripples"][0]["step"] == "2", n01
+            assert n01["focusVisible"] is False, n01
+
+            # t=1500: N-02's delayed step-1 observation timestamp passes; it was
+            # superseded by step 2 and must never overwrite the step-2 state.
+            _set_sample_time(page, 1500)
+            n02 = window_state("N-02")
+            assert n02["step"] == "2" and n02["src"].endswith("/N-02/step-0006.png"), n02
+            assert "第 2 步" in n02["stepText"] and "迟到" not in n02["stepText"], n02
+            assert "step-0003.png" not in n02["src"], n02
+
+            # t=1850: feedback older than its lifetime is gone (no stale ripple).
+            _set_sample_time(page, 1850)
+            for cid in ("N-01", "N-02", "N-03"):
+                assert window_state(cid)["ripples"] == [], cid
+
+            # t=1900: final no-moves done step for N-03; pointer hidden.
+            _set_sample_time(page, 1900)
+            n03 = window_state("N-03")
+            assert n03["step"] == "2" and n03["src"].endswith("/N-03/step-0012.png"), n03
+            assert "步骤快照" in n03["stepText"] and "第 2 步" in n03["stepText"] and "完成" in n03["stepText"], n03
+            assert n03["pointer"]["hidden"] is True, n03
+            assert n03["ripples"] == [], n03
+
+            # Seeking backwards drops future frames/steps, pointers and
+            # feedback; seeking forwards again re-arms the single ripple.
+            _set_sample_time(page, 420)
+            for cid in ("N-01", "N-02", "N-03"):
+                data = window_state(cid)
+                assert data["step"] == "0" and data["src"].endswith("/step-0000.png"), (cid, data)
+                assert "第 0 步" in data["stepText"], (cid, data)
+                assert data["pointer"]["moving"] == "1", (cid, data)
+                assert data["focusVisible"] is False and data["ripples"] == [], (cid, data)
+            _set_sample_time(page, 1320)
+            n01 = window_state("N-01")
+            assert n01["step"] == "2" and n01["src"].endswith("/N-01/step-0004.png"), n01
+            assert len(n01["ripples"]) == 1 and n01["ripples"][0]["step"] == "2", n01
+            n02 = window_state("N-02")
+            assert n02["step"] == "2" and n02["src"].endswith("/N-02/step-0006.png"), n02
+            assert len(n02["ripples"]) == 1 and n02["ripples"][0]["step"] == "2", n02
+            assert window_state("N-03")["step"] == "1", window_state("N-03")
+            assert_clean(errors)
+
+
+def test_site_v2_sample_replay_preload_no_white_and_single_ripple_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    """Continuous playback of the ordered fixture: no blank frame, one ripple per click."""
+    state = _site_state(with_replay=False)
+    run_id = register_replay_sample(state)
+    state.run_file_overrides[(run_id, "live/events.jsonl")] = ordered_replay_events_jsonl()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.locator("#demo-skip").click()
+            _wait_sample_ready(page)
+            page.wait_for_function(
+                "() => [...document.querySelectorAll('[data-sample-img]')].every(i => i.complete && i.naturalWidth > 0)"
+            )
+            assert page.locator(".sample-window[data-built='true']").count() == 3
+            page.wait_for_timeout(200)
+            page.evaluate(
+                """() => {
+                  const audit = { violations: [], samples: [], rippleAdds: {}, maxRipples: {} };
+                  window.__sampleAudit = audit;
+                  const hero = document.querySelector('#hero-demo');
+                  const windows = [...document.querySelectorAll('.sample-window')];
+                  windows.forEach((win) => {
+                    const canvas = win.querySelector('.frame-canvas');
+                    audit.maxRipples[win.dataset.caseId] = 0;
+                    if (!canvas) return;
+                    const observer = new MutationObserver((mutations) => {
+                      mutations.forEach((mutation) => {
+                        mutation.addedNodes.forEach((node) => {
+                          if (!node || node.nodeType !== 1 || !node.classList.contains('sample-ripple')) return;
+                          const key = win.dataset.caseId + ':' + (node.dataset.step || '');
+                          audit.rippleAdds[key] = (audit.rippleAdds[key] || 0) + 1;
+                        });
+                      });
+                    });
+                    observer.observe(canvas, { childList: true });
+                  });
+                  const sampleFrame = () => {
+                    if (hero.dataset.demoState === 'sample') {
+                      const t = Number(hero.dataset.sampleTime || 0);
+                      const snap = { t };
+                      windows.forEach((win) => {
+                        const cid = win.dataset.caseId;
+                        const img = win.querySelector('[data-sample-img]');
+                        const canvas = win.querySelector('.frame-canvas');
+                        const ptr = win.querySelector('[data-landing="' + cid + '"]');
+                        const focus = win.querySelector('.sample-focus');
+                        const cs = canvas ? getComputedStyle(canvas) : null;
+                        const ripples = [...win.querySelectorAll('.sample-ripple')].map(
+                          (node) => node.dataset.step || ''
+                        );
+                        audit.maxRipples[cid] = Math.max(audit.maxRipples[cid] || 0, ripples.length);
+                        const visible = Boolean(
+                          img && img.getAttribute('src') && img.complete && img.naturalWidth > 0 &&
+                          cs && cs.visibility !== 'hidden' && Number(cs.opacity) > 0.9
+                        );
+                        if (!visible) {
+                          audit.violations.push({
+                            cid,
+                            t,
+                            src: img ? img.getAttribute('src') : null,
+                            complete: img ? img.complete : null,
+                            nw: img ? img.naturalWidth : null,
+                            visibility: cs ? cs.visibility : null,
+                            opacity: cs ? cs.opacity : null,
+                          });
+                        }
+                        snap[cid] = {
+                          step: win.dataset.step || '',
+                          stepText: (win.querySelector('.window-step') || {}).textContent || '',
+                          src: img ? img.getAttribute('src') || '' : '',
+                          moving: ptr ? ptr.dataset.moving || '' : '',
+                          hidden: ptr ? ptr.hidden : true,
+                          kind: ptr ? ptr.dataset.kind || '' : '',
+                          focus: Boolean(
+                            focus && !focus.hidden && focus.getBoundingClientRect().width > 0
+                          ),
+                          ripples,
+                        };
+                      });
+                      audit.samples.push(snap);
+                      if (t >= 1900) {
+                        audit.done = true;
+                        return;
+                      }
+                    }
+                    audit.raf = requestAnimationFrame(sampleFrame);
+                  };
+                  audit.raf = requestAnimationFrame(sampleFrame);
+                }"""
+            )
+            page.locator("#sample-replay").click()
+            page.wait_for_function(
+                "() => window.__sampleAudit && window.__sampleAudit.done === true",
+                timeout=7000,
+            )
+            page.wait_for_timeout(120)
+            audit = page.evaluate(
+                "() => ({ violations: window.__sampleAudit.violations,"
+                " samples: window.__sampleAudit.samples,"
+                " rippleAdds: window.__sampleAudit.rippleAdds,"
+                " maxRipples: window.__sampleAudit.maxRipples })"
+            )
+            assert audit["violations"] == [], audit["violations"][:5]
+            assert set(audit["rippleAdds"].keys()) == {"N-01:2", "N-02:2", "N-03:1"}, audit["rippleAdds"]
+            for key, count in audit["rippleAdds"].items():
+                assert count == 1, (key, count)
+            for cid, max_count in audit["maxRipples"].items():
+                assert max_count <= 1, (cid, max_count)
+
+            samples = audit["samples"]
+            assert len(samples) > 30, len(samples)
+            fill_move = [s for s in samples if 300 <= s["t"] < 540]
+            assert fill_move, "missing fill-move samples"
+            for sample in fill_move:
+                n01 = sample["N-01"]
+                assert n01["step"] == "0" and n01["src"].endswith("/step-0000.png"), sample
+                assert "第 0 步" in n01["stepText"], sample
+
+            fill_hit = [s for s in samples if 545 <= s["t"] < 695]
+            assert any(
+                s["N-01"]["focus"]
+                and s["N-01"]["src"].endswith("/step-0000.png")
+                and s["N-01"]["step"] == "0"
+                for s in fill_hit
+            ), fill_hit[:4]
+            assert any(
+                s["N-01"]["src"].endswith("/step-0002.png") and "第 1 步" in s["N-01"]["stepText"]
+                for s in samples
+                if 705 <= s["t"] < 895
+            ), "expected new fill frame/text after its observation"
+
+            save_move = [s for s in samples if 900 <= s["t"] < 1100]
+            assert save_move, "missing save-move samples"
+            for sample in save_move:
+                n01 = sample["N-01"]
+                assert n01["src"].endswith("/step-0002.png"), sample
+                assert "第 1 步" in n01["stepText"] and "2" not in n01["ripples"], sample
+
+            save_hit = [s for s in samples if 1105 <= s["t"] < 1245]
+            assert any(
+                s["N-01"]["src"].endswith("/step-0002.png")
+                and "第 1 步" in s["N-01"]["stepText"]
+                and "2" in s["N-01"]["ripples"]
+                and s["N-01"]["moving"] == "0"
+                for s in save_hit
+            ), save_hit[:4]
+            assert any(
+                s["N-01"]["src"].endswith("/step-0004.png") and "第 2 步" in s["N-01"]["stepText"]
+                for s in samples
+                if s["t"] >= 1255
+            ), "expected saved frame/text after its observation"
+
+            # Delayed N-02 step-1 observation is superseded and never painted.
+            n02_srcs = {s["N-02"]["src"] for s in samples}
+            assert not any("step-0003.png" in src for src in n02_srcs), n02_srcs
+            assert any(
+                s["N-02"]["src"].endswith("/step-0000.png")
+                and "第 0 步" in s["N-02"]["stepText"]
+                and "2" in s["N-02"]["ripples"]
+                for s in samples
+                if 1005 <= s["t"] < 1145
+            ), "expected N-02 hit ripple before its observation"
+            assert any(
+                s["N-02"]["src"].endswith("/step-0006.png") and "第 2 步" in s["N-02"]["stepText"]
+                for s in samples
+                if s["t"] >= 1155
+            ), "expected N-02 step-2 frame/text after 1150 ms"
+            assert_clean(errors)
 
 
 def test_site_v2_sample_crop_follows_target_title_tag_and_steps_three_viewports_real_chrome(
