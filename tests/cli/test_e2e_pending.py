@@ -153,6 +153,29 @@ def _url_from_output(output: str, key: str) -> str:
     return match.group(1)
 
 
+@contextmanager
+def _record_live_servers(monkeypatch: pytest.MonkeyPatch) -> Iterator[list]:
+    """Record self-started `tapjury serve` processes and stop them in teardown.
+
+    F-05 keeps self-started servers running after `--live`; these real-process
+    tests must stop the recorded processes themselves so nothing leaks.
+    """
+    procs: list = []
+    real_spawn = cli._spawn_live_server
+
+    def recording_spawn(cmd):
+        proc = real_spawn(cmd)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(cli, "_spawn_live_server", recording_spawn)
+    try:
+        yield procs
+    finally:
+        for proc in procs:
+            cli._stop_live_server(proc)
+
+
 def test_e2e_real_chrome_good_plan_run_live_exit_0_and_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -165,20 +188,22 @@ def test_e2e_real_chrome_good_plan_run_live_exit_0_and_report(
     monkeypatch.setenv("TAPJURY_SERVER_PORT", str(port))
     runs_dir = tmp_path / "runs"
 
-    with _notes_app("good") as url:
-        plan = _make_live_plan(
-            tmp_path, PLAN_GOOD, ["N-01"], url, "plan-live-good.json"
-        )
-        code = cli.main(
-            [
-                "run",
-                "--plan",
-                str(plan),
-                "--runs-dir",
-                str(runs_dir),
-                "--live",
-            ]
-        )
+    with _record_live_servers(monkeypatch) as live_servers:
+        with _notes_app("good") as url:
+            plan = _make_live_plan(
+                tmp_path, PLAN_GOOD, ["N-01"], url, "plan-live-good.json"
+            )
+            code = cli.main(
+                [
+                    "run",
+                    "--plan",
+                    str(plan),
+                    "--runs-dir",
+                    str(runs_dir),
+                    "--live",
+                ]
+            )
+    assert len(live_servers) == 1
     captured = capsys.readouterr()
     assert code == 0, f"stdout:\n{captured.out}\nstderr:\n{captured.err}"
     run_id = _run_id_from_output(captured.out)
@@ -217,66 +242,70 @@ def test_e2e_real_chrome_buggy_run_live_then_fixed_retest_live(
     monkeypatch.setenv("TAPJURY_SERVER_PORT", str(port))
     runs_dir = tmp_path / "runs"
 
-    with _notes_app("buggy") as buggy_url:
-        plan = _make_live_plan(
-            tmp_path, PLAN_BUGGY, ["N-03"], buggy_url, "plan-live-buggy.json"
+    with _record_live_servers(monkeypatch) as live_servers:
+        with _notes_app("buggy") as buggy_url:
+            plan = _make_live_plan(
+                tmp_path, PLAN_BUGGY, ["N-03"], buggy_url, "plan-live-buggy.json"
+            )
+            code = cli.main(
+                [
+                    "run",
+                    "--plan",
+                    str(plan),
+                    "--runs-dir",
+                    str(runs_dir),
+                    "--live",
+                ]
+            )
+        captured = capsys.readouterr()
+        assert code == 1, f"stdout:\n{captured.out}\nstderr:\n{captured.err}"
+        original_run_id = _run_id_from_output(captured.out)
+        original_live_url = _url_from_output(captured.out, "live_url")
+        assert original_live_url == f"http://127.0.0.1:{port}/live/{original_run_id}"
+        assert "结论：FAIL" in captured.out
+        original_dir = runs_dir / original_run_id
+        original_report = json.loads(
+            (original_dir / "report.json").read_text(encoding="utf-8")
         )
-        code = cli.main(
-            [
-                "run",
-                "--plan",
-                str(plan),
-                "--runs-dir",
-                str(runs_dir),
-                "--live",
-            ]
+        assert original_report["counts"]["must_total"] == 1
+        assert original_report["counts"]["fail"] == 1
+        assert original_report["counts"]["pass"] == 0
+        assert original_report["issues"], "buggy N-03 must produce an issue"
+        assert any(
+            issue.get("category") == "data_loss"
+            for issue in original_report["issues"]
+            if isinstance(issue, dict)
         )
-    captured = capsys.readouterr()
-    assert code == 1, f"stdout:\n{captured.out}\nstderr:\n{captured.err}"
-    original_run_id = _run_id_from_output(captured.out)
-    original_live_url = _url_from_output(captured.out, "live_url")
-    assert original_live_url == f"http://127.0.0.1:{port}/live/{original_run_id}"
-    assert "结论：FAIL" in captured.out
-    original_dir = runs_dir / original_run_id
-    original_report = json.loads(
-        (original_dir / "report.json").read_text(encoding="utf-8")
-    )
-    assert original_report["counts"]["must_total"] == 1
-    assert original_report["counts"]["fail"] == 1
-    assert original_report["counts"]["pass"] == 0
-    assert original_report["issues"], "buggy N-03 must produce an issue"
-    assert any(
-        issue.get("category") == "data_loss"
-        for issue in original_report["issues"]
-        if isinstance(issue, dict)
-    )
-    original_md = (original_dir / "report.md").read_text(encoding="utf-8")
-    assert original_md.strip()
+        original_md = (original_dir / "report.md").read_text(encoding="utf-8")
+        assert original_md.strip()
 
-    # Snapshot the original run artifacts (excluding transient browser profiles).
-    original_snapshot = {
-        key: value
-        for key, value in file_manifest(original_dir).items()
-        if not key.startswith("browser/")
-    }
+        # Snapshot the original run artifacts (excluding transient browser profiles).
+        original_snapshot = {
+            key: value
+            for key, value in file_manifest(original_dir).items()
+            if not key.startswith("browser/")
+        }
 
-    with _notes_app("fixed") as fixed_url:
-        retest_code = cli.main(
-            [
-                "retest",
-                "--run",
-                str(original_dir),
-                "--case",
-                "N-03",
-                "--target-version",
-                "C",
-                "--entry",
-                fixed_url,
-                "--runs-dir",
-                str(runs_dir),
-                "--live",
-            ]
-        )
+        with _notes_app("fixed") as fixed_url:
+            retest_code = cli.main(
+                [
+                    "retest",
+                    "--run",
+                    str(original_dir),
+                    "--case",
+                    "N-03",
+                    "--target-version",
+                    "C",
+                    "--entry",
+                    fixed_url,
+                    "--runs-dir",
+                    str(runs_dir),
+                    "--live",
+                ]
+            )
+    # The server self-started by the first live run stays up (F-05) and the
+    # live retest reuses it instead of spawning a second one.
+    assert len(live_servers) == 1
     captured = capsys.readouterr()
     assert retest_code == 0, f"stdout:\n{captured.out}\nstderr:\n{captured.err}"
     new_run_id = _run_id_from_output(captured.out)

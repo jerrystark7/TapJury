@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
+import signal
 import socket
 import threading
 import time
@@ -171,6 +173,27 @@ class _StubHandler(http.server.BaseHTTPRequestHandler):
                 state.stop_requests.append((run_id, body))
             return self._send(200, {"ok": True, "case_id": body.get("case_id")})
         return self._send(404, {"error": "not found", "code": "not_found"})
+
+
+def _start_inprocess_stub(
+    state: _StubState,
+) -> tuple[http.server.ThreadingHTTPServer, threading.Thread, int]:
+    handler = type("BoundStubHandler", (_StubHandler,), {"state": state})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    return server, thread, server.server_address[1]
+
+
+def _stop_inprocess_stub(
+    server: http.server.ThreadingHTTPServer, thread: threading.Thread
+) -> None:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=2)
 
 
 @pytest.fixture()
@@ -809,10 +832,60 @@ class _FakeProc:
         self.returncode = -9
 
 
-def test_run_live_autostarts_server_on_env_port_and_stops_it(
+def test_spawn_live_server_detaches_from_cli_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    class FakePopen:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            calls.append((list(cmd), kwargs))
+
+    monkeypatch.setattr(cli.subprocess, "Popen", FakePopen)
+    proc = cli._spawn_live_server(["tapjury", "serve"])
+    assert isinstance(proc, FakePopen)
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert cmd == ["tapjury", "serve"]
+    assert kwargs["cwd"] == str(cli.REPO_ROOT)
+    assert kwargs["stdin"] is cli.subprocess.DEVNULL
+    assert kwargs["stdout"] is cli.subprocess.DEVNULL
+    assert kwargs["stderr"] is cli.subprocess.DEVNULL
+    assert kwargs["start_new_session"] is True
+    assert kwargs["close_fds"] is True
+    assert kwargs["env"]["PYTHONUNBUFFERED"]
+
+
+def test_live_autostart_stops_server_when_interrupted_during_startup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = _FakeProc()
+    monkeypatch.setattr(cli, "_spawn_live_server", lambda cmd: proc)
+    health_calls = {"count": 0}
+
+    def health(*args, **kwargs):
+        health_calls["count"] += 1
+        if health_calls["count"] == 1:
+            return None  # initial health check: no existing service
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(cli, "_live_health", health)
+    with pytest.raises(KeyboardInterrupt):
+        cli._ensure_live_server(
+            "http://127.0.0.1:8790", tmp_path.resolve(), allow_remote=False
+        )
+    assert health_calls["count"] == 2
+    assert proc.terminated is True
+    assert proc.returncode == -15
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_run_live_autostarts_server_on_env_port_and_keeps_it_running(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    as_json: bool,
 ) -> None:
     state = _StubState()
     state.health_ok = False
@@ -820,14 +893,7 @@ def test_run_live_autostarts_server_on_env_port_and_stops_it(
         {"status": "completed", "pending": False, "report_available": True}
     ]
     state.report = {"schema_version": 1, "run_id": state.run_id, "counts": FULL_PASS_COUNTS}
-    handler = type("BoundStubHandler", (_StubHandler,), {"state": state})
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    server.daemon_threads = True
-    thread = threading.Thread(
-        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
-    )
-    thread.start()
-    port = server.server_address[1]
+    server, thread, port = _start_inprocess_stub(state)
     spawned: list[dict[str, Any]] = []
     procs: list[_FakeProc] = []
     monkeypatch.delenv("TAPJURY_SERVER_URL", raising=False)
@@ -847,11 +913,12 @@ def test_run_live_autostarts_server_on_env_port_and_stops_it(
 
     monkeypatch.setattr(cli, "_spawn_live_server", fake_spawn)
     try:
-        code = cli.main(
-            ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--live", "--json"]
-        )
+        argv = ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--live"]
+        if as_json:
+            argv.append("--json")
+        code = cli.main(argv)
         captured = capsys.readouterr()
-        assert code == 0
+        assert code == 0, captured.err
         assert len(spawned) == 1
         cmd = spawned[0]["cmd"]
         assert cmd[:4] == [cmd[0], "-m", "tapjury", "serve"]
@@ -861,16 +928,302 @@ def test_run_live_autostarts_server_on_env_port_and_stops_it(
         assert cmd[cmd.index("--runs-dir") + 1] == str(runs_dir.resolve())
         assert "--allow-remote" not in cmd
         assert state.health_calls >= 2  # failed check, then ready poll
-        # Spawned server is stopped after the run completes.
+        # F-05: the self-started server is left running after the CLI exits.
+        assert len(procs) == 1
+        assert procs[0].returncode is None
+        assert procs[0].terminated is False
+        assert procs[0].killed is False
+        assert procs[0].wait_calls == []
+        epilogue_url = f"服务地址: http://127.0.0.1:{port}/"
+        notice = "本地服务保持运行以便查看实况/报告；如需停止请结束该 tapjury serve 进程"
+        if as_json:
+            # --json: stdout stays pure final JSON; epilogue goes to stderr.
+            summary = json.loads(captured.out)
+            assert summary["live_url"] == f"http://127.0.0.1:{port}/live/{state.run_id}"
+            assert epilogue_url in captured.err
+            assert notice in captured.err
+            assert "服务地址:" not in captured.out
+        else:
+            assert _line_value(captured.out, "run_id") == state.run_id
+            assert captured.err == ""
+            assert epilogue_url in captured.out
+            assert notice in captured.out
+            assert captured.out.index("counts:") < captured.out.index(epilogue_url)
+    finally:
+        _stop_inprocess_stub(server, thread)
+
+
+def test_run_live_autostart_stops_server_when_request_rejected_before_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = _StubState()
+    state.health_ok = False
+    state.create_status = 400
+    state.create_body = {"error": "invalid plan: bad", "code": "invalid_plan"}
+    server, thread, port = _start_inprocess_stub(state)
+    procs: list[_FakeProc] = []
+    monkeypatch.delenv("TAPJURY_SERVER_URL", raising=False)
+    monkeypatch.setenv("TAPJURY_SERVER_PORT", str(port))
+    monkeypatch.setattr(cli, "SERVER_START_TIMEOUT", 2.0)
+    runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+
+    def fake_spawn(cmd):
+        proc = _FakeProc()
+        procs.append(proc)
+        state.health_ok = True
+        return proc
+
+    monkeypatch.setattr(cli, "_spawn_live_server", fake_spawn)
+    try:
+        code = cli.main(
+            [
+                "run",
+                "--plan",
+                str(plan),
+                "--runs-dir",
+                str(runs_dir),
+                "--live",
+                "--json",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == 3
+        assert captured.out == ""
+        assert "HTTP 400" in captured.err and "invalid_plan" in captured.err
+        assert "本地服务保持运行" not in captured.err
+        assert "服务地址:" not in captured.err
+        assert state.plan_requests
+        assert state.detail_requests == []
+        # No run was created: the freshly spawned server must be cleaned up.
         assert len(procs) == 1
         assert procs[0].terminated is True
+        assert procs[0].returncode == -15
         assert procs[0].wait_calls
-        summary = json.loads(captured.out)
-        assert summary["live_url"] == f"http://127.0.0.1:{port}/live/{state.run_id}"
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
+        _stop_inprocess_stub(server, thread)
+
+
+def test_retest_live_autostart_stops_server_when_request_rejected_before_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = _StubState()
+    state.health_ok = False
+    state.retest_status = 400
+    state.retest_body = {
+        "error": "max_steps must be an integer between 1 and 200",
+        "code": "invalid_max_steps",
+    }
+    server, thread, port = _start_inprocess_stub(state)
+    procs: list[_FakeProc] = []
+    monkeypatch.delenv("TAPJURY_SERVER_URL", raising=False)
+    monkeypatch.setenv("TAPJURY_SERVER_PORT", str(port))
+    monkeypatch.setattr(cli, "SERVER_START_TIMEOUT", 2.0)
+    runs_dir = tmp_path / "runs"
+    original_dir = runs_dir / "r-orig"
+    original_dir.mkdir(parents=True)
+    state.runs_dir = str(runs_dir.resolve())
+
+    def fake_spawn(cmd):
+        proc = _FakeProc()
+        procs.append(proc)
+        state.health_ok = True
+        return proc
+
+    monkeypatch.setattr(cli, "_spawn_live_server", fake_spawn)
+    try:
+        code = cli.main(
+            [
+                "retest",
+                "--run",
+                str(original_dir),
+                "--case",
+                "N-03",
+                "--target-version",
+                "C",
+                "--runs-dir",
+                str(runs_dir),
+                "--live",
+                "--json",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == 3
+        assert captured.out == ""
+        assert "HTTP 400" in captured.err and "invalid_max_steps" in captured.err
+        assert "本地服务保持运行" not in captured.err
+        assert state.retest_requests
+        assert state.detail_requests == []
+        assert len(procs) == 1
+        assert procs[0].terminated is True
+    finally:
+        _stop_inprocess_stub(server, thread)
+
+
+def test_run_live_autostart_keeps_server_running_after_sigint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = _StubState()
+    state.health_ok = False
+    state.detail_sequence = [
+        {"status": "running", "pending": False, "report_available": False},
+        {"status": "stopped", "pending": False, "report_available": True},
+    ]
+    state.report = {
+        "schema_version": 1,
+        "run_id": state.run_id,
+        "counts": {
+            "must_total": 1,
+            "attempted": 0,
+            "conclusive": 0,
+            "pass": 0,
+            "fail": 0,
+            "blocked": 0,
+            "not_run": 1,
+        },
+    }
+    server, thread, port = _start_inprocess_stub(state)
+    procs: list[_FakeProc] = []
+    monkeypatch.delenv("TAPJURY_SERVER_URL", raising=False)
+    monkeypatch.setenv("TAPJURY_SERVER_PORT", str(port))
+    monkeypatch.setattr(cli, "LIVE_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(cli, "SERVER_START_TIMEOUT", 2.0)
+    runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+
+    def fake_spawn(cmd):
+        proc = _FakeProc()
+        procs.append(proc)
+        state.health_ok = True
+        return proc
+
+    monkeypatch.setattr(cli, "_spawn_live_server", fake_spawn)
+    real_poll = cli._poll_live_run
+
+    def sigint_poll(*args, **kwargs):
+        os.kill(os.getpid(), signal.SIGINT)
+        stop_event = kwargs["stop_event"]
+        deadline = time.time() + 2.0
+        while not stop_event.is_set() and time.time() < deadline:
+            time.sleep(0.01)
+        assert stop_event.is_set()
+        return real_poll(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_poll_live_run", sigint_poll)
+    previous_handler = signal.getsignal(signal.SIGINT)
+    try:
+        code = cli.main(
+            [
+                "run",
+                "--plan",
+                str(plan),
+                "--runs-dir",
+                str(runs_dir),
+                "--live",
+                "--json",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == 2, captured.err
+        assert signal.getsignal(signal.SIGINT) == previous_handler
+        assert state.stop_requests == [(state.run_id, {"case_id": None})]
+        assert json.loads(captured.out)["exit_code"] == 2
+        # A run was created before SIGINT: the server stays alive.
+        assert len(procs) == 1
+        assert procs[0].returncode is None
+        assert procs[0].terminated is False
+        assert procs[0].wait_calls == []
+        assert f"服务地址: http://127.0.0.1:{port}/" in captured.err
+        assert "本地服务保持运行以便查看实况/报告" in captured.err
+    finally:
+        _stop_inprocess_stub(server, thread)
+
+
+def test_run_live_autostart_keeps_server_after_polling_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = _StubState()
+    state.health_ok = False
+    server, thread, port = _start_inprocess_stub(state)
+    procs: list[_FakeProc] = []
+    monkeypatch.delenv("TAPJURY_SERVER_URL", raising=False)
+    monkeypatch.setenv("TAPJURY_SERVER_PORT", str(port))
+    monkeypatch.setattr(cli, "SERVER_START_TIMEOUT", 2.0)
+    runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+
+    def fake_spawn(cmd):
+        proc = _FakeProc()
+        procs.append(proc)
+        state.health_ok = True
+        return proc
+
+    def exploding_poll(*args, **kwargs):
+        raise RuntimeError("poll boom")
+
+    monkeypatch.setattr(cli, "_spawn_live_server", fake_spawn)
+    monkeypatch.setattr(cli, "_poll_live_run", exploding_poll)
+    try:
+        code = cli.main(
+            [
+                "run",
+                "--plan",
+                str(plan),
+                "--runs-dir",
+                str(runs_dir),
+                "--live",
+                "--json",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == 4
+        assert captured.out == ""
+        assert "poll boom" in captured.err
+        assert len(procs) == 1
+        assert procs[0].returncode is None
+        assert procs[0].terminated is False
+        assert procs[0].wait_calls == []
+        assert f"服务地址: http://127.0.0.1:{port}/" in captured.err
+        assert "本地服务保持运行以便查看实况/报告" in captured.err
+    finally:
+        _stop_inprocess_stub(server, thread)
+
+
+def test_run_live_reuses_existing_service_without_epilogue_or_termination(
+    tmp_path: Path,
+    stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, _base = stub
+    _completed_stub(state)
+    runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    stopped: list[Any] = []
+    monkeypatch.setattr(cli, "_stop_live_server", lambda proc: stopped.append(proc))
+
+    code = cli.main(
+        ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--live"]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert stopped == []
+    assert captured.err == ""
+    assert "服务地址:" not in captured.out
+    assert "本地服务保持运行" not in captured.out
+    assert state.plan_requests and state.plan_requests[0]["plan"]["plan_id"]
 
 
 def test_run_live_autostart_passes_allow_remote_when_plan_authorizes_it(
@@ -932,7 +1285,7 @@ def test_run_live_autostart_passes_allow_remote_when_plan_authorizes_it(
         thread.join(timeout=2)
 
 
-def test_run_live_real_serve_autostart_blocked_without_model_and_cleans_up(
+def test_run_live_real_serve_autostart_blocked_without_model_and_keeps_running(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -942,7 +1295,9 @@ def test_run_live_real_serve_autostart_blocked_without_model_and_cleans_up(
     The CLI auto-starts the real local server on a free port; the spawned
     `tapjury run` sees no model configuration (conftest clears LLM env), writes
     BLOCKED verdicts + report without launching Chrome, and exit code 2 is
-    returned from report counts. The spawned server process must be stopped.
+    returned from report counts. F-05: the auto-started server keeps running
+    after the CLI exits, still answers /api/health and serves the live/report
+    pages; this test stops it explicitly so no real process is left behind.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -953,40 +1308,66 @@ def test_run_live_real_serve_autostart_blocked_without_model_and_cleans_up(
     monkeypatch.setattr(cli, "REPORT_WAIT_TIMEOUT", 10.0)
     plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
     runs_dir = tmp_path / "runs"
+    real_spawn = cli._spawn_live_server
+    spawned: list[Any] = []
 
-    code = cli.main(
-        [
-            "run",
-            "--plan",
-            str(plan),
-            "--runs-dir",
-            str(runs_dir),
-            "--live",
-            "--json",
-        ]
-    )
-    captured = capsys.readouterr()
-    assert code == 2, captured.err
-    summary = json.loads(captured.out)
-    assert summary["run_id"].startswith("r-")
-    assert summary["live_url"] == f"http://127.0.0.1:{port}/live/{summary['run_id']}"
-    assert summary["report_url"] == f"http://127.0.0.1:{port}/report/{summary['run_id']}"
-    assert summary["counts"]["blocked"] == 1
-    run_dir = runs_dir / summary["run_id"]
-    assert (run_dir / "report.json").is_file()
-    assert (run_dir / "report.md").is_file()
-    assert (run_dir / "live" / "events.jsonl").is_file()
-    # The auto-started server has been terminated: the port is no longer accepting connections.
-    deadline = time.time() + 5.0
-    closed = False
-    while time.time() < deadline:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                time.sleep(0.05)
-        except OSError:
-            closed = True
-            break
-    assert closed, "auto-started tapjury serve process is still listening after run"
+    def recording_spawn(cmd):
+        proc = real_spawn(cmd)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(cli, "_spawn_live_server", recording_spawn)
+    try:
+        code = cli.main(
+            [
+                "run",
+                "--plan",
+                str(plan),
+                "--runs-dir",
+                str(runs_dir),
+                "--live",
+                "--json",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == 2, captured.err
+        summary = json.loads(captured.out)
+        assert summary["run_id"].startswith("r-")
+        assert summary["live_url"] == f"http://127.0.0.1:{port}/live/{summary['run_id']}"
+        assert summary["report_url"] == f"http://127.0.0.1:{port}/report/{summary['run_id']}"
+        assert summary["counts"]["blocked"] == 1
+        run_dir = runs_dir / summary["run_id"]
+        assert (run_dir / "report.json").is_file()
+        assert (run_dir / "report.md").is_file()
+        assert (run_dir / "live" / "events.jsonl").is_file()
+
+        base = f"http://127.0.0.1:{port}"
+        assert len(spawned) == 1
+        proc = spawned[0]
+        assert proc.poll() is None, "auto-started tapjury serve exited with the CLI"
+        assert f"服务地址: {base}/" in captured.err
+        assert (
+            "本地服务保持运行以便查看实况/报告；如需停止请结束该 tapjury serve 进程"
+            in captured.err
+        )
+        health = cli._live_health(base)
+        assert health is not None and health.get("ok") is True
+        assert Path(health["runs_dir"]).resolve() == runs_dir.resolve()
+        status, detail = cli._http_json(
+            "GET", f"{base}/api/runs/{summary['run_id']}"
+        )
+        assert status == 200 and detail.get("status") == "completed"
+        status, report = cli._http_json(
+            "GET", f"{base}/api/runs/{summary['run_id']}/report"
+        )
+        assert status == 200 and report.get("run_id") == summary["run_id"]
+        status, _body = cli._http_json("GET", summary["live_url"])
+        assert status == 200
+        status, _body = cli._http_json("GET", summary["report_url"])
+        assert status == 200
+    finally:
+        for proc in spawned:
+            cli._stop_live_server(proc)
 
 
 ONE_PASS_COUNTS = {
