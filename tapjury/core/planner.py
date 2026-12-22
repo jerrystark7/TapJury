@@ -453,6 +453,8 @@ def _observe_target(
     url: str,
     executor_factory: Any,
     literals: tuple[str, ...],
+    *,
+    allow_remote: bool = False,
 ) -> Observation:
     temp_dir = Path(tempfile.mkdtemp(prefix="tapjury-plan-"))
     session: Any = None
@@ -496,6 +498,17 @@ def _observe_target(
                 raise PlannerBlocked(blocked_reason) from None
         blocked_reason: str | None = None
         try:
+            observe_plan = {
+                "schema_version": SCHEMA_VERSION,
+                "safety": {
+                    "allow_remote": bool(allow_remote),
+                    "allowed_origins": [],
+                },
+            }
+            (temp_dir / "plan.json").write_text(
+                json.dumps(observe_plan, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
             executor = factory(temp_dir, target)
             session = executor.start_session(observe_case, observe_user)
             raw_obs = session.observe(0)
@@ -551,7 +564,12 @@ def auto_plan(
     if unavailable:
         raise PlannerBlocked(unavailable)
 
-    observation = _observe_target(normalized_url, executor_factory, literals)
+    observation = _observe_target(
+        normalized_url,
+        executor_factory,
+        literals,
+        allow_remote=allow_remote,
+    )
     plan_id = f"auto-{secrets.token_hex(4)}"
     base_content = _build_user_content(
         url=normalized_url,

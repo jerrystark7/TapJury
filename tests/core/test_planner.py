@@ -131,6 +131,8 @@ class PlannerHarness:
         self.sessions: list[FakePlannerSession] = []
         self.closed_sessions: list[FakePlannerSession] = []
         self.observe_calls: list[int] = []
+        self.plan_path_existed: list[bool] = []
+        self.plan_at_start: list[dict | None] = []
         self.target = None
 
     def factory(self, run_dir: Path, target: Any):
@@ -144,6 +146,12 @@ class PlannerHarness:
 
     def start_session(self, case: Any, user: Any) -> FakePlannerSession:
         self.started.append((case, user))
+        plan_path = self.run_dirs[-1] / "plan.json"
+        exists = plan_path.is_file()
+        self.plan_path_existed.append(exists)
+        self.plan_at_start.append(
+            json.loads(plan_path.read_text(encoding="utf-8")) if exists else None
+        )
         path = self.run_dirs[-1] / "browser" / case.case_id
         path.mkdir(parents=True, exist_ok=True)
         (path / "profile-marker").write_text("fake profile", encoding="utf-8")
@@ -254,6 +262,51 @@ def test_auto_plan_happy_path_builds_valid_plan_observe_only(tmp_path: Path) -> 
     assert "user_index" in prompt
     assert "- 0: U1 小禾·新手" in prompt
     assert "不得规划真实支付" in prompt
+
+
+def test_auto_plan_writes_observe_plan_json_with_allow_remote_true(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：假 executor_factory/假模型验证观察目录 plan.json 写入。"""
+    harness = PlannerHarness()
+    llm = ScriptedLLM(operator=lambda info: response([feature()]))
+    plan = auto_plan(
+        "https://example.com/app",
+        allow_remote=True,
+        executor_factory=harness.factory,
+        llm=llm,
+    )
+    assert harness.plan_path_existed == [True]
+    assert harness.plan_at_start == [
+        {
+            "schema_version": 1,
+            "safety": {"allow_remote": True, "allowed_origins": []},
+        }
+    ]
+    assert plan.safety.allow_remote is True
+    assert not harness.run_dirs[0].exists()
+
+
+def test_auto_plan_writes_observe_plan_json_with_allow_remote_false(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：假 executor_factory/假模型验证 allow_remote=false。"""
+    harness = PlannerHarness()
+    llm = ScriptedLLM(operator=lambda info: response([feature()]))
+    plan = auto_plan(
+        "http://127.0.0.1:8765/",
+        executor_factory=harness.factory,
+        llm=llm,
+    )
+    assert harness.plan_path_existed == [True]
+    assert harness.plan_at_start == [
+        {
+            "schema_version": 1,
+            "safety": {"allow_remote": False, "allowed_origins": []},
+        }
+    ]
+    assert plan.safety.allow_remote is False
+    assert not harness.run_dirs[0].exists()
 
 
 @pytest.mark.parametrize("user_count", [1, 2, 3, 4, 5])
