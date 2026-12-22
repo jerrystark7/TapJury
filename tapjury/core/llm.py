@@ -11,12 +11,15 @@ Implements docs/contracts.md section 6:
 - Only ``type == "text"`` content blocks are concatenated; thinking blocks are
   ignored.
 - Network/HTTP errors are retried at most twice (429 / 5xx / connection
-  errors). Still failing raises ``LLMError``.
+  errors, including ``http.client.HTTPException`` such as ``IncompleteRead``,
+  ``RemoteDisconnected`` and ``BadStatusLine``). Still failing raises
+  ``LLMError``.
 - The API token is never written to logs, traces, reports, exception text, or
   repr(). Error strings are redacted before they leave this module.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import time
@@ -167,9 +170,12 @@ class LLMClient:
         last_error = "unknown error"
 
         for attempt in range(attempts):
-            request = urllib.request.Request(url, data=data, headers=headers, method="POST")
             response = None
+            raw: bytes | None = None
+            retry_after_error = False
+            fatal_error: str | None = None
             try:
+                request = urllib.request.Request(url, data=data, headers=headers, method="POST")
                 response = urllib.request.urlopen(request, timeout=self.timeout)
                 raw = response.read()
             except urllib.error.HTTPError as exc:
@@ -186,23 +192,31 @@ class LLMClient:
                 snippet = self._sanitize(body.strip())[:300]
                 last_error = f"HTTP {status}" + (f": {snippet}" if snippet else "")
                 if (status == 429 or 500 <= status <= 599) and attempt < attempts - 1:
-                    self._sleep(attempt)
-                    continue
-                raise LLMError(self._sanitize(f"model request failed ({last_error})")) from None
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    retry_after_error = True
+                else:
+                    fatal_error = self._sanitize(f"model request failed ({last_error})")
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+            ) as exc:
                 reason = getattr(exc, "reason", exc)
                 detail = str(reason) or type(reason).__name__
-                last_error = f"connection error: {self._sanitize(detail)}"
+                last_error = (
+                    f"connection error ({type(exc).__name__}): {self._sanitize(detail)}"
+                )
                 if attempt < attempts - 1:
-                    self._sleep(attempt)
-                    continue
-                raise LLMError(
-                    self._sanitize(f"model request failed after {attempts} attempt(s): {last_error}")
-                ) from None
+                    retry_after_error = True
+                else:
+                    fatal_error = self._sanitize(
+                        f"model request failed after {attempts} attempt(s): {last_error}"
+                    )
             except Exception as exc:
-                raise LLMError(
-                    self._sanitize(f"model request failed: {type(exc).__name__}: {exc}")
-                ) from None
+                detail = self._sanitize(str(exc) or type(exc).__name__)
+                fatal_error = self._sanitize(
+                    f"model request failed: {type(exc).__name__}: {detail}"
+                )
             finally:
                 if response is not None:
                     try:
@@ -210,13 +224,28 @@ class LLMClient:
                     except Exception:
                         pass
 
+            # Raise outside the except handler so neither __cause__ nor
+            # __context__ can carry an unsanitized upstream exception (which
+            # might contain the API token in its text/arguments).
+            if retry_after_error:
+                self._sleep(attempt)
+                continue
+            if fatal_error is not None:
+                raise LLMError(fatal_error)
+            if raw is None:
+                raise LLMError(self._sanitize("model request failed: empty response"))
+
+            parse_error: str | None = None
+            body_obj: Any = None
             try:
                 decoded = raw.decode("utf-8")
                 body_obj = json.loads(decoded)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise LLMError(
-                    self._sanitize(f"invalid JSON response from model service: {exc}")
-                ) from None
+                parse_error = self._sanitize(
+                    f"invalid JSON response from model service: {exc}"
+                )
+            if parse_error is not None:
+                raise LLMError(parse_error)
 
             content = body_obj.get("content") if isinstance(body_obj, dict) else None
             if not isinstance(content, list):

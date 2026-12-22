@@ -6,6 +6,7 @@ exercise the Anthropic Messages-compatible client against in-process fake
 """
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import urllib.error
@@ -252,6 +253,125 @@ def test_invalid_json_response_raises_llm_error_without_retry(
         return RawFake(b"not-json")
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = LLMClient(
+        base_url="https://api.example.test", token="t", model="m", backoff_seconds=0
+    )
+    with pytest.raises(LLMError):
+        client.complete("s", [{"role": "user", "content": "x"}])
+    assert calls["n"] == 1
+
+
+def test_incomplete_read_while_reading_response_retries_and_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduces the T-003 smoke failure: IncompleteRead during response.read()."""
+    calls = {"n": 0}
+
+    class BrokenReadResponse:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def read(self) -> bytes:
+            raise http.client.IncompleteRead(b"")
+
+        def close(self) -> None:
+            self.closed = True
+
+    broken = BrokenReadResponse()
+
+    def fake_urlopen(request, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return broken
+        return FakeResponse({"content": [{"type": "text", "text": "recovered"}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = LLMClient(
+        base_url="https://api.example.test",
+        token="tok-secret",
+        model="m",
+        backoff_seconds=0,
+    )
+    assert client.complete("s", [{"role": "user", "content": "x"}]) == "recovered"
+    assert calls["n"] == 2
+    assert broken.closed is True
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda: http.client.RemoteDisconnected("remote closed"),
+        lambda: http.client.BadStatusLine("bad status"),
+        lambda: http.client.HTTPException("protocol error"),
+    ],
+    ids=["remote_disconnected", "bad_status_line", "http_exception"],
+)
+def test_http_exception_from_urlopen_retries_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch, make_error
+) -> None:
+    calls = {"n": 0}
+
+    def fake_urlopen(request, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise make_error()
+        return FakeResponse({"content": [{"type": "text", "text": "ok"}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = LLMClient(
+        base_url="https://api.example.test", token="t", model="m", backoff_seconds=0
+    )
+    assert client.complete("s", [{"role": "user", "content": "x"}]) == "ok"
+    assert calls["n"] == 2
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda token: http.client.IncompleteRead(f"partial {token}".encode("utf-8")),
+        lambda token: http.client.HTTPException(f"protocol boom {token}"),
+    ],
+    ids=["incomplete_read", "http_exception"],
+)
+def test_http_exception_exhaustion_caps_attempts_and_never_leaks_token(
+    monkeypatch: pytest.MonkeyPatch, make_error
+) -> None:
+    calls = {"n": 0}
+    token = "tok-http-exception-secret-987654"
+
+    def always_fail(request, timeout=None):
+        calls["n"] += 1
+        raise make_error(token)
+
+    monkeypatch.setattr("urllib.request.urlopen", always_fail)
+    client = LLMClient(
+        base_url="https://api.example.test",
+        token=token,
+        model="m",
+        backoff_seconds=0,
+    )
+    with pytest.raises(LLMError) as excinfo:
+        client.complete("s", [{"role": "user", "content": "x"}])
+    error = excinfo.value
+    assert calls["n"] == 3  # initial request + at most 2 retries
+    assert "connection error" in str(error)
+    assert token not in str(error)
+    assert token not in repr(error)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+def test_4xx_except_429_is_still_not_retried(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    calls = {"n": 0}
+
+    def client_error(request, timeout=None):
+        calls["n"] += 1
+        raise http_error(request.full_url, status, b"client error")
+
+    monkeypatch.setattr("urllib.request.urlopen", client_error)
     client = LLMClient(
         base_url="https://api.example.test", token="t", model="m", backoff_seconds=0
     )
