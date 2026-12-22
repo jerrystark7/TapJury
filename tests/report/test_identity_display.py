@@ -165,10 +165,24 @@ def test_report_markdown_identity_labels_for_cases_sessions_issues(tmp_path: Pat
 def test_old_report_markdown_falls_back_to_shared_resolution() -> None:
     sample = REPO_ROOT / "samples" / "replay-demo" / "report.json"
     report = json.loads(sample.read_text(encoding="utf-8"))
-    for case in report["cases"]:
-        assert "user_short_name" not in case
-        assert "user_role" not in case
-    md = render_markdown(report)
+    # The regenerated fixed sample records stable short names/roles, while
+    # older reports without those fields still fall back to shared resolution
+    # and render the same labels in markdown.
+    assert report["run_id"] == "r-20261222T112158Z-97db"
+    expected = {
+        "N-01": ("小禾", "新手"),
+        "N-02": ("阿迅", "高频用户"),
+        "N-03": ("小岚", "回访者"),
+    }
+    cases = {case["case_id"]: case for case in report["cases"]}
+    for case_id, (short_name, role) in expected.items():
+        assert cases[case_id]["user_short_name"] == short_name
+        assert cases[case_id]["user_role"] == role
+    legacy = json.loads(json.dumps(report))
+    for case in legacy["cases"]:
+        case.pop("user_short_name", None)
+        case.pop("user_role", None)
+    md = render_markdown(legacy)
     assert "N-01 · 小禾（新手，U1）· PASS" in md
     assert "N-02 · 阿迅（高频用户，U2）· PASS" in md
     assert "N-03 · 小岚（回访者，U3）· FAIL" in md
