@@ -4,7 +4,7 @@
 
 - **T-005** 交付并已实测的是：本地笔记样例应用（good/buggy/fixed）、两份计划文件，以及真实 Google Chrome 黑盒自测 `tests/samples/test_notes_app.py`（`uv run pytest tests/samples -q`）。它验证样例在三种模式下的真实浏览器行为，以及用户预置资料、查找资料和判定真值是否可靠。
 - 当前 `main` 已合入 core（操作者循环与独立判定器）、web（真实 Chrome 执行器）、report（报告与复测对比）与 CLI 子命令 `run/retest/report/handle/stop/status`。本文件描述的 **TapJury 端到端实机验收**（AI 用户试用、独立判定、本地报告、问题合并与单项复测）已由 T-008 对候选 `ebe1e7d` 执行并记录在 `docs/qa/T-008-acceptance.md`（PASS：A good 3/3 PASS 无误报；B buggy N-01/N-02 PASS + N-03 FAIL 且唯一 P0 `data_loss`；C fixed 对 B 的 N-03 复测 `verified_resolved` 且原 B 运行目录不变；D–G 检查均通过）。
-- 下文“预期结果表”与手工/端到端命令仍是本样例的验收预期与操作说明。升级后的 Web 流程（`tapjury serve`、`/api/analyze` 自动规划、`/live/<id>` 实况、`/report/<id>` 报告、`run/retest --live` 与三宿主 Skill）以 `docs/qa/T-019-upgrade-acceptance.md`、`docs/product/upgrade/*` 与 `docs/contracts-live.md` 为准；基线尚未合入 T-017（`tapjury serve` 子命令、`--live` 与 Skill 可视化），相关项按升级验收计划逐条记录阻塞与恢复条件。
+- 下文“预期结果表”与手工/端到端命令仍是本样例的验收预期与操作说明。升级后的 Web 流程已合入：`tapjury serve` 子命令、`/api/analyze` 自动规划、`/live/<id>` 实况、`/report/<id>` 报告、`run/retest --live` 与三宿主 Skill 文档（T-017）；`--live` 自启的本地服务在运行结束后保持运行以便查看实况/报告（停止方式见 CLI 结束提示），行为以 `docs/contracts-live.md` 与 `docs/product/upgrade/*` 为准；升级验收记录见 `docs/qa/T-019-upgrade-acceptance.md`、`docs/qa/T-021-upgrade-acceptance.md`、`docs/qa/T-021R-retest.md`。三宿主真实会话内的 Skill 调用仍未实测/未验收（不夸大）。
 
 ## 2. 三版本、启动与入口
 
@@ -166,6 +166,6 @@ uv run tapjury retest --run .tapjury/runs/<B-run-id> --case N-03 --target-versio
 | 停止时尚未启动的必测 | **NOT_RUN**（reason 说明停止时尚未开始）；不计入已尝试 |
 | E-01 探索未选 | 默认不运行，不计入必测分母，不得宣称通过；若显式运行，资料未就绪/查找入口未确认等按 BLOCKED 记录 |
 | 缺少 Chrome / 真实浏览器不可用 | 真实 Chrome 黑盒自测跳过并写明原因（不计为实机通过）；TapJury 实机验收应记为阻塞或待恢复，不得用模拟/演示记录补足 |
-| 升级 Web 流程未就绪（如 `tapjury serve`/`--live` 尚未合入、实况页资源或数据链路缺失） | 本地 CLI `run/retest/report/handle/stop/status` 已可用，可按 §5.4 对本样例执行并记录；升级后的 Web 流程按 `docs/qa/T-019-upgrade-acceptance.md` 逐条记录状态、阻塞与恢复条件，不用旧流程或文件读取冒充升级验收 |
+| 升级 Web 流程不可用（如本地服务未启动/端口不可达、实况页资源或数据链路缺失） | 本地 CLI `run/retest/report/handle/stop/status` 可用，可按 §5.4 对本样例执行并记录；升级后的 Web 流程按 `docs/qa/T-019-upgrade-acceptance.md`、`docs/qa/T-021-upgrade-acceptance.md`、`docs/qa/T-021R-retest.md` 核对状态、阻塞与恢复条件，不用旧流程或文件读取冒充升级验收 |
 
-样例级验证结论见 `docs/qa/T-005-notes-sample.md`；端到端实机验收结论见 `docs/qa/T-008-acceptance.md`（候选 `ebe1e7d`，PASS）；升级验收计划、基线初测与依赖阻塞见 `docs/qa/T-019-upgrade-acceptance.md`。
+样例级验证结论见 `docs/qa/T-005-notes-sample.md`；端到端实机验收结论见 `docs/qa/T-008-acceptance.md`（候选 `ebe1e7d`，PASS）；升级验收计划、基线初测与依赖阻塞见 `docs/qa/T-019-upgrade-acceptance.md`；升级正式验收记录见 `docs/qa/T-021-upgrade-acceptance.md`；候选 `0b94114` 的复测记录见 `docs/qa/T-021R-retest.md`。
