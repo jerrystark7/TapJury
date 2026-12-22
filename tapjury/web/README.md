@@ -86,6 +86,42 @@
   `case_id`；不合法（路径分隔符、`..`、空白、首字符非字母数字、超过 64 字符等）
   抛出 `WebExecutorError`，且在创建任何 browser profile 或目录之前终止。
 
+## 升级增量：几何采集、授权 origin 与实况页（contracts-live.md §5，T-015）
+
+- **几何采集**：每个 `app_state="open"` 的 `Observation` 带
+  `viewport={"width","height"}`（真实页面 `innerWidth/innerHeight`，CSS px）；
+  `closed` 时为 `None`。`ActionResult.meta` 在真实执行位置采集：
+  - `click` → `{"hit": {"x","y"}, "element_box": {...}}`，`hit` 即传入
+    `page.mouse.click` 的坐标；
+  - `fill` → `{"focus": {"x","y"}, "element_box": {...}}`，`focus` 为字段中心点；
+  - `select` → `{"hit": {"x","y"}, "element_box": {...}}`，`hit` 为经命中测试
+    校验的目标中心点（`select_option` 目标位置）；
+  - 过期 / `safety-blocked` / 其它失败的目标动作：尽量给 `element_box`
+    （来自最近一次真实观察）或 `null`，不伪造 `hit`/`focus`；
+  - `wait` / `done` / `blocked` / `close_app` / `open_app`：`meta` 为空对象
+    （有子资源拦截时带 `blocked_requests`）；无 `scroll` 动作。
+- **授权 origin 拦截**：允许集 = entry origin ∪ `<run_dir>/plan.json` 的
+  `safety.allowed_origins`（缺失、损坏、非字符串项按空/跳过处理）；非回环
+  http(s) 目标除非 plan 显式 `allow_remote=true` 否则一律拦截。
+  `context.route("**/*")` 放行允许 origin 与 `about:blank`、`data:`、`blob:`，
+  拦截其余 http(s)。因 Chromium 路由回调不触达服务端 3xx 的重定向目标，
+  允许的 http(s) 请求以 `route.fetch(max_redirects=0)` 检查 `Location`：
+  越界重定向目标在发出请求前被中止，允许的重定向交回浏览器继续。
+  - 顶层导航被拦：动作返回 `ok=False, error="blocked out-of-scope navigation:
+    <脱敏 URL>"` + 新 step 观察与截图；
+  - 子资源被拦：`app_state` 不变；脱敏后的 URL（≤5 条、同一动作不重复）写入
+    `ActionResult.meta["blocked_requests"]`；页面加载阶段的首个拦截在下一个
+    动作的 `meta` 中上报。
+- **实况页前端**：`web/live/{live.html,live.css,live.js}`（原生 HTML/CSS/JS，
+  无外链、无构建、无 `Math.random` 伪造动画）。静态路由约定：
+  `GET /live/<run_id>` → `live.html`；`GET /live/assets/live.css|live.js` →
+  `web/live/*`；引用 `/assets/tokens.css` 与 `/assets/brand/{favicon,logo-mark}.svg`
+  （TJReport 资产；未合入时 `live.css` 以 `var(--user-cN, #hex)` 回退，不重复
+  定义品牌 tokens）。消费 `GET /api/runs/<id>`、SSE
+  `GET /api/runs/<id>/events?since=`、`POST /api/runs/<id>/stop`（body
+  `{"case_id": id|null}`）与证据 `/runs/<id>/<screenshot>`。详见
+  `web/live/README.md`。
+
 ## 验证
 
 ```bash
@@ -93,11 +129,16 @@ uv run pytest tests/web -q                                 # 默认有界面真�
 TAPJURY_HEADLESS=1 uv run pytest tests/web -q              # 真实 Chrome 无头
 ```
 
-`tests/web/test_web_executor.py` 中 `requires_chrome` 标记的 12 个测试驱动真实
-Chrome 访问本地 fixture 页面（无 Mock/dry-run）：观察文本/元素/截图、点击/填写/
-选择/按键、链接跳转、关闭-重开保留 `localStorage`、seed 流程、过期目标、
-两个并发会话隔离、8000 字截断与 1280x800 视口、停止与非法动作、入口不可达
-错误清理、不可逆按钮/下拉在真实 Chrome 中被阻断且计数不变、`plan.json`
-`extra_irreversible_patterns` 扩展与损坏回退。仅当本机缺少真实 Chrome 时才跳过
-并显示原因。其余为不启动浏览器的纯单元测试（seed/URL helper、目标校验、
-Chrome 路径错误、`case_id` 安全字符与 `..` 校验、plan 扩展读取防御）。
+- `tests/web/test_web_executor.py`：15 个 `requires_chrome` 实机冒烟驱动真实
+  Chrome 访问本地 fixture 页面（无 Mock/dry-run）——观察文本/元素/截图、点击/
+  填写/选择/按键、链接跳转、关闭-重开保留 `localStorage`、seed 流程、过期目标、
+  两个并发会话隔离、8000 字截断与 1280x800 视口、停止与非法动作、入口不可达
+  清理、不可逆目标阻断、几何 `viewport`/`hit`/`meta` 真值、越界子资源/链接/
+  重定向拦截与 `allowed_origins` 放行；其余为纯单元测试。
+- `tests/web/test_live_page.py`：8 个真实 Chrome 实况页测试 + 2 个静态/helper
+  单元测试（本地 `live_stub_server.py` 提供脚本化真实事件、SSE、停止端点与
+  真实 PNG 截图）：3 人左大右双小布局、5 人平铺/聚焦/总览、手机主窗+缩略条、
+  光标/焦点框/涟漪按真实坐标校准、切页清旧指针、轨迹抽屉与计划弹窗、停止
+  请求与失败重试、`since` 断线重连不重复、回放徽标/拖动/倍速/无停止按钮、
+  减弱动效静态命中环、旧运行步骤快照提示。
+- 仅当本机缺少真实 Chrome 时才跳过实机测试并显示原因。

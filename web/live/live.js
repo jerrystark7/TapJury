@@ -1,0 +1,1934 @@
+/* TapJury 实况页（web/live/live.js）
+ * 原生 JS，无外部依赖、无随机动画。所有光标、涟漪、焦点框、状态与计数
+ * 都只来自 /api/runs/<run_id>/events 的真实 live 事件与真实页面截图。
+ */
+(() => {
+  'use strict';
+
+  const RESULT_TEXT = { PASS: '通过 PASS', FAIL: '失败 FAIL', BLOCKED: '阻塞 BLOCKED', NOT_RUN: '未测 NOT_RUN' };
+  const RESULT_SYMBOL = { PASS: '✓', FAIL: '✗', BLOCKED: '⏸', NOT_RUN: '○' };
+  const PLATFORM_TEXT = { web: 'Web', desktop: '桌面', android: 'Android', ios: 'iOS' };
+  const TERMINAL_STATES = new Set(['done', 'blocked', 'stopped', 'error']);
+  const DEFAULT_LABELS = {
+    thinking: '正在判断下一步',
+    acting: '操作中',
+    waiting: '等待中',
+    done: '已完成',
+    blocked: '受阻',
+    stopped: '已停止',
+    error: '出错',
+  };
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function formatDuration(seconds) {
+    const s = Math.max(0, Math.floor(seconds));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    return h > 0 ? `${pad2(h)}:${pad2(m)}:${pad2(sec)}` : `${pad2(m)}:${pad2(sec)}`;
+  }
+
+  function parseTs(ts) {
+    const v = Date.parse(ts || '');
+    return Number.isFinite(v) ? v : NaN;
+  }
+
+  function clock(ts) {
+    const v = parseTs(ts);
+    if (!Number.isFinite(v)) return '';
+    const d = new Date(v);
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  }
+
+  function splitName(raw) {
+    const s = String(raw || '').trim();
+    const idx = s.search(/[·•]/);
+    if (idx > 0) return { short: s.slice(0, idx).trim(), role: s.slice(idx + 1).trim() };
+    return { short: s, role: '' };
+  }
+
+  function validPoint(p) {
+    if (!p || typeof p !== 'object') return null;
+    const x = Number(p.x);
+    const y = Number(p.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    return { x, y };
+  }
+
+  function validBox(b) {
+    if (!b || typeof b !== 'object') return null;
+    const x = Number(b.x);
+    const y = Number(b.y);
+    const w = Number(b.width);
+    const h = Number(b.height);
+    if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return null;
+    return { x, y, width: w, height: h };
+  }
+
+  function normalizeViewport(v) {
+    if (!v || typeof v !== 'object') return null;
+    const w = Number(v.width);
+    const h = Number(v.height);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+    return { width: Math.round(w), height: Math.round(h) };
+  }
+
+  function pct(point, viewport) {
+    return {
+      left: `${(point.x / viewport.width) * 100}%`,
+      top: `${(point.y / viewport.height) * 100}%`,
+    };
+  }
+
+  function isReducedMotion() {
+    if (document.documentElement.dataset.reducedMotion === 'true') return true;
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  function parseRunId() {
+    const m = location.pathname.match(/\/live\/([^/]+)\/?$/);
+    if (m) {
+      try {
+        return decodeURIComponent(m[1]);
+      } catch (_) {
+        return m[1];
+      }
+    }
+    return new URLSearchParams(location.search).get('run') || '';
+  }
+
+  const params = new URLSearchParams(location.search);
+  const S = {
+    runId: parseRunId(),
+    meta: null,
+    source: 'run',
+    product: null,
+    users: new Map(),
+    userOrder: [],
+    cases: new Map(),
+    mustTotal: null,
+    exploreTotal: 0,
+    runStartedTs: null,
+    runFinished: null,
+    runFinishedTs: null,
+    selectedUserId: null,
+    focusedUserId: null,
+    zoomedUserId: null,
+    replayMode: params.get('replay') === '1',
+    replayEvents: [],
+    replayIndex: -1,
+    replayPlaying: false,
+    replayTimer: null,
+    replaySpeed: 1,
+    lastSeq: 0,
+    seenSeqs: new Set(),
+    events: [],
+    stream: 'init',
+    lastEventTs: null,
+    reportAvailable: false,
+    pendingRun: false,
+    error: null,
+    unavailableReason: '',
+    noticeTimer: null,
+    stopRequested: new Set(),
+    stopRequestedAll: false,
+    traceOpen: false,
+    traceUserId: null,
+    traceTrigger: null,
+    planTrigger: null,
+  };
+
+  const stripEls = new Map();
+  const switchEls = new Map();
+
+  /* ------------------------------------------------------------- state folds */
+
+  function makeCaseState(caseId, item = {}) {
+    return {
+      caseId: String(caseId),
+      userId: item.user_id ? String(item.user_id) : '',
+      userName: String(item.user_name || ''),
+      title: String(item.title || ''),
+      priority: String(item.priority || ''),
+      scope: String(item.scope || 'must'),
+      goal: String(item.goal || ''),
+      started: false,
+      startedTs: null,
+      state: null,
+      label: '等待开始',
+      step: 0,
+      obs: null,
+      imgState: null,
+      lastAction: null,
+      lastActionSeq: -1,
+      lastStatusSeq: -1,
+      verdict: null,
+      result: null,
+      lastUpdateTs: null,
+      visual: { cursor: null, focus: null, scroll: null, pageKey: null },
+    };
+  }
+
+  function resetDerived() {
+    const grid = $('#live-grid');
+    if (grid) {
+      for (const win of $$('.window', grid)) {
+        if (win._ro) {
+          try { win._ro.disconnect(); } catch (_) {}
+        }
+      }
+      grid.textContent = '';
+      grid.classList.remove('is-focused');
+      grid.dataset.layout = '0';
+    }
+    S.users = new Map();
+    S.userOrder = [];
+    S.cases = new Map();
+    S.mustTotal = null;
+    S.exploreTotal = 0;
+    S.runStartedTs = null;
+    S.runFinished = null;
+    S.runFinishedTs = null;
+    S.selectedUserId = null;
+    S.focusedUserId = null;
+    S.zoomedUserId = null;
+    S.events = [];
+    S.lastEventTs = null;
+    S.stopRequested = new Set();
+    S.stopRequestedAll = false;
+    stripEls.clear();
+    switchEls.clear();
+  }
+
+  function applyRunStarted(ev, d) {
+    S.runStartedTs = ev.ts || new Date().toISOString();
+    if (Number.isFinite(Number(d.must_total))) S.mustTotal = Number(d.must_total);
+    if (Number.isFinite(Number(d.explore_total))) S.exploreTotal = Number(d.explore_total);
+    if (d.target && typeof d.target === 'object') S.product = d.target;
+    const cases = Array.isArray(d.cases) ? d.cases : [];
+    for (const item of cases) {
+      if (!item || !item.case_id) continue;
+      S.cases.set(String(item.case_id), makeCaseState(item.case_id, item));
+    }
+    const users = Array.isArray(d.users) ? d.users : [];
+    users.forEach((item, idx) => {
+      if (!item || !item.user_id) return;
+      const rawIdx = Number.isInteger(item.color_index) ? item.color_index : idx;
+      const colorIndex = ((rawIdx % 5) + 5) % 5;
+      const mine = cases.filter((cc) => cc && cc.user_id === item.user_id);
+      const primary = mine.find((cc) => cc.scope === 'must') || mine[0] || null;
+      const user = {
+        userId: String(item.user_id),
+        name: String(item.name || item.user_id),
+        colorIndex,
+        order: idx,
+        caseId: primary ? String(primary.case_id) : null,
+      };
+      S.users.set(user.userId, user);
+      S.userOrder.push(user.userId);
+    });
+    if (!S.selectedUserId && S.userOrder.length) S.selectedUserId = S.userOrder[0];
+  }
+
+  function applyCaseStarted(ev, d, caseId) {
+    if (!caseId) return;
+    let c = S.cases.get(caseId);
+    if (!c) {
+      c = makeCaseState(caseId, d);
+      S.cases.set(caseId, c);
+    }
+    c.started = true;
+    c.startedTs = ev.ts || c.startedTs;
+    if (d.user_id) c.userId = String(d.user_id);
+    if (d.user_name) c.userName = String(d.user_name);
+    if (d.title) c.title = String(d.title);
+    if (d.goal) c.goal = String(d.goal);
+    if (d.priority) c.priority = String(d.priority);
+    if (!c.state) {
+      c.state = 'acting';
+      if (c.label === '等待开始') c.label = '操作中';
+    }
+    c.lastUpdateTs = ev.ts || c.lastUpdateTs;
+    if (c.userId && !S.users.has(c.userId)) {
+      const colorIndex = S.userOrder.length % 5;
+      const user = {
+        userId: c.userId,
+        name: c.userName || c.userId,
+        colorIndex,
+        order: S.userOrder.length,
+        caseId,
+      };
+      S.users.set(user.userId, user);
+      S.userOrder.push(user.userId);
+      if (!S.selectedUserId) S.selectedUserId = user.userId;
+    } else if (c.userId && S.users.has(c.userId)) {
+      const u = S.users.get(c.userId);
+      if (!u.caseId) u.caseId = caseId;
+    }
+  }
+
+  function applyStatus(ev, d, caseId) {
+    if (!caseId) return;
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    const state = String(d.state || '');
+    if (state) c.state = state;
+    c.label = String(d.label || DEFAULT_LABELS[state] || state || c.label);
+    c.lastStatusSeq = Number.isFinite(Number(ev.seq)) ? Number(ev.seq) : c.lastStatusSeq + 1;
+    c.lastUpdateTs = ev.ts || c.lastUpdateTs;
+  }
+
+  function frameSrc(obs) {
+    if (!obs || !obs.screenshot) return '';
+    const rel = String(obs.screenshot).split('/').map(encodeURIComponent).join('/');
+    return `/runs/${encodeURIComponent(S.runId)}/${rel}`;
+  }
+
+  function clearOverlayDom(caseId) {
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    const win = windowEl(c.userId);
+    if (!win) return;
+    const ripples = win.querySelector('.ripples');
+    if (ripples) ripples.textContent = '';
+  }
+
+  function applyObservation(ev, d, caseId) {
+    if (!caseId) return;
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    const step = Number.isFinite(Number(d.step)) ? Number(d.step) : c.step;
+    const obs = {
+      step,
+      app_state: String(d.app_state || 'open'),
+      url: String(d.url || ''),
+      title: String(d.title || ''),
+      screenshot: typeof d.screenshot === 'string' && d.screenshot ? d.screenshot : null,
+      viewport: normalizeViewport(d.viewport),
+      text: String(d.text || ''),
+      ts: ev.ts || '',
+    };
+    c.obs = obs;
+    c.step = Math.max(c.step, step);
+    c.lastUpdateTs = ev.ts || c.lastUpdateTs;
+    const key = `${obs.app_state}|${obs.url}|${obs.viewport ? `${obs.viewport.width}x${obs.viewport.height}` : 'no-vp'}|${obs.screenshot ? 'frame' : 'noframe'}`;
+    if (c.visual.pageKey !== key) {
+      c.visual.cursor = null;
+      c.visual.focus = null;
+      c.visual.scroll = null;
+      c.visual.pageKey = key;
+      clearOverlayDom(caseId);
+    }
+    if (c.imgState && c.imgState.src !== frameSrc(obs)) c.imgState = null;
+  }
+
+  function describeAction(d) {
+    const name = d && d.target && d.target.name ? d.target.name : '';
+    const type = d ? d.type : '';
+    if (type === 'click') return name ? `点击「${name}」` : '点击';
+    if (type === 'fill') return name ? `在「${name}」输入` : '输入内容';
+    if (type === 'select') return name ? `选择「${name}」` : '选择';
+    if (type === 'press_key') return '按键';
+    if (type === 'wait') return '等待';
+    if (type === 'done') return '完成';
+    if (type === 'blocked') return '受阻';
+    if (type === 'close_app') return '关闭应用';
+    if (type === 'open_app') return '重新打开应用';
+    return type || '动作';
+  }
+
+  function spawnRipple(caseId, point) {
+    const c = S.cases.get(caseId);
+    if (!c || !c.obs || !c.obs.viewport) return;
+    const win = windowEl(c.userId);
+    if (!win) return;
+    const layer = win.querySelector('.ripples');
+    if (!layer) return;
+    const pos = pct(point, c.obs.viewport);
+    const ring = el('span', 'ripple');
+    ring.setAttribute('aria-hidden', 'true');
+    ring.style.left = pos.left;
+    ring.style.top = pos.top;
+    layer.appendChild(ring);
+    const lifetime = isReducedMotion() ? 900 : 700;
+    setTimeout(() => {
+      if (ring.parentNode) ring.parentNode.removeChild(ring);
+    }, lifetime);
+  }
+
+  function spawnScrollIndicator(caseId, point) {
+    const c = S.cases.get(caseId);
+    if (!c || !c.obs || !c.obs.viewport) return;
+    const win = windowEl(c.userId);
+    if (!win) return;
+    const layer = win.querySelector('.ripples');
+    if (!layer) return;
+    const pos = pct(point, c.obs.viewport);
+    const tag = el('span', 'scroll-ind', '滚动');
+    tag.setAttribute('aria-hidden', 'true');
+    tag.style.left = pos.left;
+    tag.style.top = pos.top;
+    layer.appendChild(tag);
+    setTimeout(() => {
+      if (tag.parentNode) tag.parentNode.removeChild(tag);
+    }, 900);
+  }
+
+  function applyAction(ev, d, caseId, animate) {
+    if (!caseId) return;
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    const step = Number.isFinite(Number(d.step)) ? Number(d.step) : c.step;
+    c.step = Math.max(c.step, step);
+    c.lastUpdateTs = ev.ts || c.lastUpdateTs;
+    const data = {
+      type: String(d.type || ''),
+      ok: !!d.ok,
+      error: d.error ? String(d.error) : null,
+      description: String(d.description || ''),
+      target: d.target && typeof d.target === 'object'
+        ? { id: d.target.id || '', role: d.target.role || '', name: d.target.name || '' }
+        : null,
+      hit: validPoint(d.hit),
+      focus: validPoint(d.focus),
+      scroll: validPoint(d.scroll),
+      element_box: validBox(d.element_box),
+      blocked_requests: Array.isArray(d.blocked_requests) ? d.blocked_requests.map(String) : [],
+    };
+    c.lastAction = {
+      type: data.type,
+      ok: data.ok,
+      error: data.error,
+      description: data.description || describeAction(data),
+      step,
+      ts: ev.ts || '',
+      data,
+    };
+    c.lastActionSeq = Number.isFinite(Number(ev.seq)) ? Number(ev.seq) : c.lastActionSeq + 1;
+    const obs = c.obs;
+    const vp = obs && obs.viewport;
+    const frameReady = !!(obs && obs.app_state === 'open' && obs.screenshot && vp && vp.width > 0 && vp.height > 0);
+    if (!frameReady) return;
+    const reduced = isReducedMotion();
+    if (data.hit) {
+      const prev = c.visual.cursor;
+      let interp = false;
+      if (animate && !reduced && prev) {
+        const dt = parseTs(ev.ts) - parseTs(prev.ts);
+        const dist = Math.hypot(data.hit.x - prev.x, data.hit.y - prev.y);
+        if (Number.isFinite(dt) && dt >= 0 && dt <= 120 && dist <= 32) interp = true;
+      }
+      c.visual.cursor = { x: data.hit.x, y: data.hit.y, ts: ev.ts || '', interp };
+      if (animate && (data.type === 'click' || data.type === 'select')) spawnRipple(caseId, data.hit);
+    }
+    if (data.focus) {
+      c.visual.focus = { point: data.focus, box: data.element_box || null, ts: ev.ts || '' };
+    }
+    if (data.scroll) {
+      c.visual.scroll = { x: data.scroll.x, y: data.scroll.y, ts: ev.ts || '' };
+      if (animate) spawnScrollIndicator(caseId, data.scroll);
+    }
+  }
+
+  function applyVerdict(ev, d, caseId) {
+    if (!caseId) return;
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    const result = String(d.result || 'BLOCKED');
+    c.verdict = {
+      result,
+      reason: String(d.reason || ''),
+      issue: d.issue && typeof d.issue === 'object' ? d.issue : null,
+      missing: Array.isArray(d.missing) ? d.missing.map(String) : [],
+    };
+    c.result = result;
+    c.lastUpdateTs = ev.ts || c.lastUpdateTs;
+  }
+
+  function applyEvent(ev, opts = {}) {
+    if (!ev || typeof ev !== 'object') return;
+    if (!opts.fold) S.events.push(ev);
+    if (ev.ts) S.lastEventTs = ev.ts;
+    const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
+    const caseId = ev.case_id || d.case_id || null;
+    switch (ev.type) {
+      case 'run_started':
+        applyRunStarted(ev, d);
+        break;
+      case 'case_started':
+        applyCaseStarted(ev, d, caseId);
+        break;
+      case 'status':
+        applyStatus(ev, d, caseId);
+        break;
+      case 'observation':
+        applyObservation(ev, d, caseId);
+        break;
+      case 'action':
+        applyAction(ev, d, caseId, opts.animate !== false);
+        break;
+      case 'verdict':
+        applyVerdict(ev, d, caseId);
+        break;
+      case 'run_finished':
+        S.runFinished = String(d.status || 'completed');
+        S.runFinishedTs = ev.ts || new Date().toISOString();
+        break;
+      default:
+        break;
+    }
+  }
+
+  function computeStats() {
+    const activeUsers = new Set();
+    const queuedUsers = new Set();
+    const issueKeys = new Set();
+    let verified = 0;
+    let blocked = 0;
+    for (const c of S.cases.values()) {
+      const terminalState = !!(c.state && TERMINAL_STATES.has(c.state));
+      const terminal = !!(c.verdict || terminalState || S.runFinished);
+      if (c.started) {
+        if (!terminal && c.state !== 'waiting') activeUsers.add(c.userId);
+      } else if (!S.runFinished && c.scope === 'must' && !c.verdict) {
+        queuedUsers.add(c.userId);
+      }
+      if (c.verdict) {
+        const r = c.verdict.result;
+        if (r === 'PASS' || r === 'FAIL') verified += 1;
+        if (r === 'BLOCKED') blocked += 1;
+        if (r === 'FAIL') {
+          const issue = c.verdict.issue;
+          issueKeys.add(issue ? `${issue.category || ''}|${issue.priority || ''}|${issue.title || ''}` : `case:${c.caseId}`);
+        }
+      }
+    }
+    return {
+      active: activeUsers.size,
+      queued: queuedUsers.size,
+      verified,
+      mustTotal: S.mustTotal,
+      issues: issueKeys.size,
+      blocked,
+    };
+  }
+
+  /* -------------------------------------------------------------------- DOM */
+
+  function windowEl(uid) {
+    const grid = $('#live-grid');
+    if (!grid) return null;
+    return $$('.window', grid).find((w) => w.dataset.userId === uid) || null;
+  }
+
+  const WINDOW_TEMPLATE = `
+    <header class="win-head">
+      <span class="win-badge" aria-hidden="true"></span>
+      <span class="win-name"></span>
+      <span class="win-state"></span>
+      <button class="win-zoom btn btn-ghost btn-small" type="button" hidden aria-pressed="false">原尺寸</button>
+      <button class="win-focus btn btn-ghost btn-small" type="button" aria-pressed="false">聚焦</button>
+    </header>
+    <div class="win-goal"></div>
+    <div class="stage">
+      <div class="frame-fit" hidden>
+        <img class="frame-img" alt="" draggable="false">
+        <div class="overlay">
+          <div class="focus-box" hidden></div>
+          <div class="ripples"></div>
+          <div class="scroll-ind" hidden></div>
+          <div class="cursor" hidden>
+            <svg class="cursor-arrow" viewBox="0 0 16 22" width="20" height="25" aria-hidden="true" focusable="false"><path d="M0 0 L0 17 L5.2 12.6 L8.4 19.6 L11.2 18.3 L8 11.2 L14.5 10.8 Z"/></svg>
+            <span class="cursor-tag"></span>
+          </div>
+        </div>
+      </div>
+      <div class="stage-empty">
+        <span class="stage-empty-main"></span>
+        <span class="stage-empty-sub"></span>
+      </div>
+    </div>
+    <footer class="win-foot">
+      <span class="win-step"></span>
+      <span class="win-action"></span>
+      <span class="win-time mono"></span>
+      <span class="win-verdict" hidden></span>
+      <button class="win-trace btn btn-ghost btn-small" type="button">轨迹</button>
+    </footer>
+  `;
+
+  function createWindow(user) {
+    const win = document.createElement('article');
+    win.dataset.userId = user.userId;
+    win.tabIndex = -1;
+    win.innerHTML = WINDOW_TEMPLATE;
+    const uid = user.userId;
+    win.querySelector('.win-focus').addEventListener('click', (event) => {
+      event.stopPropagation();
+      focusUser(uid);
+    });
+    win.querySelector('.win-trace').addEventListener('click', (event) => {
+      event.stopPropagation();
+      S.selectedUserId = uid;
+      openTrace(uid);
+    });
+    win.querySelector('.win-zoom').addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleZoom(uid);
+    });
+    const stage = win.querySelector('.stage');
+    stage.addEventListener('click', () => {
+      if (S.focusedUserId === uid && !S.zoomedUserId) return;
+      S.selectedUserId = uid;
+      S.focusedUserId = uid;
+      S.zoomedUserId = null;
+      renderAll();
+    });
+    const img = win.querySelector('.frame-img');
+    img.addEventListener('load', () => {
+      const u = S.users.get(uid);
+      const c = u && u.caseId ? S.cases.get(u.caseId) : null;
+      if (c) c.imgState = { src: img.getAttribute('src'), status: 'loaded' };
+      renderWindow(uid);
+      layoutFrame(win);
+    });
+    img.addEventListener('error', () => {
+      const u = S.users.get(uid);
+      const c = u && u.caseId ? S.cases.get(u.caseId) : null;
+      if (c) c.imgState = { src: img.getAttribute('src'), status: 'error' };
+      renderWindow(uid);
+    });
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(() => layoutFrame(win));
+      ro.observe(stage);
+      win._ro = ro;
+    }
+    return win;
+  }
+
+  function ensureWindows() {
+    if (S.selectedUserId && !S.users.has(S.selectedUserId)) S.selectedUserId = S.userOrder[0] || null;
+    if (S.focusedUserId && !S.users.has(S.focusedUserId)) S.focusedUserId = null;
+    if (!S.selectedUserId && S.userOrder.length) S.selectedUserId = S.userOrder[0];
+    if (S.zoomedUserId && S.focusedUserId !== S.zoomedUserId) S.zoomedUserId = null;
+    const grid = $('#live-grid');
+    if (!grid) return;
+    const wanted = new Set(S.userOrder);
+    for (const win of $$('.window', grid)) {
+      if (!wanted.has(win.dataset.userId)) {
+        if (win._ro) {
+          try { win._ro.disconnect(); } catch (_) {}
+        }
+        win.remove();
+      }
+    }
+    for (const uid of S.userOrder) {
+      const user = S.users.get(uid);
+      if (!user) continue;
+      let win = windowEl(uid);
+      if (!win) win = createWindow(user);
+      win.className = `window u-c${user.colorIndex + 1}` +
+        (uid === S.selectedUserId ? ' is-selected' : '') +
+        (uid === S.focusedUserId ? ' is-focused' : '');
+      grid.appendChild(win);
+    }
+    const n = S.userOrder.length;
+    grid.dataset.layout = n <= 5 ? String(n) : 'many';
+    grid.classList.toggle('is-focused', !!S.focusedUserId && S.users.has(S.focusedUserId));
+  }
+
+  function windowStateInfo(user, c) {
+    if (!c) return { stateText: '等待中', detail: '等待分配任务', cls: 'queued' };
+    if (!c.started) {
+      if (S.runFinished) {
+        return {
+          stateText: '未运行',
+          detail: c.scope === 'explore' ? '探索项未选入本轮' : '本轮未运行',
+          cls: 'queued',
+        };
+      }
+      return { stateText: '排队中', detail: '等待执行资源', cls: 'queued' };
+    }
+    const st = c.state || 'acting';
+    if (c.verdict && !TERMINAL_STATES.has(st)) {
+      return { stateText: '已结束', detail: c.verdict.reason || '已结束', cls: 'done' };
+    }
+    if (st === 'done' && !c.verdict) {
+      // Action loop finished but the judge has not returned a verdict yet.
+      return { stateText: '正在核验', detail: c.label || '正在核验', cls: 'active' };
+    }
+    if (TERMINAL_STATES.has(st)) {
+      const map = { done: '已结束', blocked: '受阻', stopped: '已停止', error: '出错' };
+      return { stateText: map[st] || st, detail: c.label || DEFAULT_LABELS[st] || st, cls: st };
+    }
+    if (st === 'waiting') return { stateText: '等待中', detail: c.label || '等待中', cls: 'waiting' };
+    return { stateText: '操作中', detail: c.label || DEFAULT_LABELS[st] || '操作中', cls: 'active' };
+  }
+
+  function windowFooterLine(user, c) {
+    if (!c) return '等待分配任务';
+    // While the user is thinking or waiting with no newer action, show the real status label.
+    if (c.state === 'thinking' || c.state === 'waiting') {
+      if (!c.lastAction || c.lastStatusSeq > c.lastActionSeq) {
+        return c.label || DEFAULT_LABELS[c.state] || (c.state === 'waiting' ? '等待中' : '正在判断下一步');
+      }
+    }
+    if (c.lastAction) {
+      const a = c.lastAction;
+      const desc = a.description || describeAction(a.data || {});
+      if (a.ok) {
+        const blockedReqs = a.data && a.data.blocked_requests ? a.data.blocked_requests : [];
+        if (blockedReqs.length) return `${desc} · 已拦截越界请求：${blockedReqs[0]}`;
+        return desc;
+      }
+      const err = a.error || '未成功';
+      if (a.type === 'click' && !(a.data && a.data.hit)) return `未点击 · ${desc} · ${err}`;
+      return `${desc} · ${err}`;
+    }
+    return windowStateInfo(user, c).detail;
+  }
+
+  function stagePlaceholder(user, c, imgFailed) {
+    if (!c) return { main: '等待分配任务', sub: '计划中尚未为这位用户分配案例' };
+    if (!c.started && !c.obs) {
+      if (S.runFinished) {
+        return { main: '未运行', sub: c.scope === 'explore' ? '探索项未选入本轮' : '本轮未运行' };
+      }
+      return { main: '排队中', sub: '等待执行资源' };
+    }
+    if (!c.obs) return { main: '正在打开页面', sub: '等待真实画面' };
+    if (c.obs.app_state === 'closed') return { main: '应用已关闭', sub: '等待重新打开' };
+    if (imgFailed) {
+      return { main: '画面暂不可用', sub: c.lastUpdateTs ? `最后更新于 ${clock(c.lastUpdateTs)}` : '未能加载真实截图' };
+    }
+    return { main: '正在打开页面', sub: '等待真实画面' };
+  }
+
+  function renderWindow(uid) {
+    const user = S.users.get(uid);
+    const win = windowEl(uid);
+    if (!user || !win) return;
+    const c = user.caseId ? S.cases.get(user.caseId) : null;
+    const parts = splitName(user.name);
+    const num = pad2(user.order + 1);
+    win.querySelector('.win-badge').textContent = num;
+    win.querySelector('.win-name').textContent = parts.role ? `${parts.short} · ${parts.role}` : parts.short;
+    const info = windowStateInfo(user, c);
+    const stateEl = win.querySelector('.win-state');
+    stateEl.textContent = info.stateText;
+    stateEl.dataset.state = info.cls;
+    const goalEl = win.querySelector('.win-goal');
+    goalEl.textContent = c ? (c.title || c.goal || '等待任务') : '等待分配任务';
+    goalEl.title = c && c.goal ? c.goal : '';
+    const isFocused = S.focusedUserId === uid;
+    const focusBtn = win.querySelector('.win-focus');
+    focusBtn.setAttribute('aria-pressed', String(isFocused));
+    const zoomBtn = win.querySelector('.win-zoom');
+    zoomBtn.hidden = !isFocused;
+    const zoomed = isFocused && S.zoomedUserId === uid;
+    zoomBtn.textContent = zoomed ? '适配画面' : '原尺寸';
+    zoomBtn.setAttribute('aria-pressed', String(zoomed));
+
+    const obs = c && c.obs ? c.obs : null;
+    const vp = obs ? obs.viewport : null;
+    const src = obs ? frameSrc(obs) : '';
+    const img = win.querySelector('.frame-img');
+    const fit = win.querySelector('.frame-fit');
+    const empty = win.querySelector('.stage-empty');
+    const imgFailed = !!(c && c.imgState && c.imgState.src === src && c.imgState.status === 'error');
+    const showFrame = !!(obs && obs.app_state === 'open' && obs.screenshot && !imgFailed);
+    if (showFrame) {
+      fit.hidden = false;
+      empty.hidden = true;
+      if (img.getAttribute('src') !== src) {
+        if (c.imgState && c.imgState.src !== src) c.imgState = null;
+        img.setAttribute('src', src);
+        img.alt = `真实浏览器画面：${parts.short} 第 ${c.step} 步`;
+      }
+    } else {
+      fit.hidden = true;
+      empty.hidden = false;
+      const ph = stagePlaceholder(user, c, imgFailed);
+      win.querySelector('.stage-empty-main').textContent = ph.main;
+      win.querySelector('.stage-empty-sub').textContent = ph.sub;
+    }
+
+    const cursorEl = win.querySelector('.cursor');
+    const focusBox = win.querySelector('.focus-box');
+    const scrollEl = win.querySelector('.scroll-ind');
+    const canOverlay = !!(showFrame && vp);
+    const vis = c ? c.visual : null;
+    if (canOverlay && vis && vis.cursor) {
+      cursorEl.hidden = false;
+      const pos = pct(vis.cursor, vp);
+      cursorEl.style.transition = vis.cursor.interp ? 'left 80ms linear, top 80ms linear' : 'none';
+      cursorEl.style.left = pos.left;
+      cursorEl.style.top = pos.top;
+      cursorEl.classList.toggle('tag-left', vis.cursor.x > vp.width * 0.78);
+      cursorEl.classList.toggle('tag-above', vis.cursor.y > vp.height * 0.82);
+      cursorEl.querySelector('.cursor-tag').textContent = parts.short;
+      vis.cursor.interp = false;
+    } else {
+      cursorEl.hidden = true;
+    }
+    if (canOverlay && vis && vis.focus && vis.focus.box) {
+      focusBox.hidden = false;
+      const b = vis.focus.box;
+      focusBox.style.left = `${(b.x / vp.width) * 100}%`;
+      focusBox.style.top = `${(b.y / vp.height) * 100}%`;
+      focusBox.style.width = `${(b.width / vp.width) * 100}%`;
+      focusBox.style.height = `${(b.height / vp.height) * 100}%`;
+    } else {
+      focusBox.hidden = true;
+    }
+    if (canOverlay && vis && vis.scroll) {
+      scrollEl.hidden = false;
+      const pos = pct(vis.scroll, vp);
+      scrollEl.style.left = pos.left;
+      scrollEl.style.top = pos.top;
+    } else {
+      scrollEl.hidden = true;
+    }
+
+    const stepEl = win.querySelector('.win-step');
+    stepEl.textContent = c && (c.started || c.step > 0 || c.obs) ? `第 ${c.step} 步` : '等待开始';
+    const actionEl = win.querySelector('.win-action');
+    const line = windowFooterLine(user, c);
+    actionEl.textContent = line;
+    actionEl.title = line;
+    actionEl.classList.toggle('is-error', !!(c && c.lastAction && !c.lastAction.ok));
+    win.querySelector('.win-time').textContent = c && c.lastUpdateTs ? clock(c.lastUpdateTs) : '';
+    const verdictEl = win.querySelector('.win-verdict');
+    if (c && c.verdict) {
+      const result = c.verdict.result;
+      verdictEl.hidden = false;
+      verdictEl.textContent = `${RESULT_SYMBOL[result] || ''} ${RESULT_TEXT[result] || result}`.trim();
+      verdictEl.className = `win-verdict result-${result}`;
+      verdictEl.title = c.verdict.reason || '';
+    } else {
+      verdictEl.hidden = true;
+      verdictEl.textContent = '';
+      verdictEl.title = '';
+    }
+    win.setAttribute('aria-label', `${num} ${parts.short} 的浏览器窗口`);
+  }
+
+  function renderWindows() {
+    for (const uid of S.userOrder) renderWindow(uid);
+  }
+
+  function layoutFrame(win) {
+    if (!win) return;
+    const uid = win.dataset.userId;
+    const user = S.users.get(uid);
+    const c = user && user.caseId ? S.cases.get(user.caseId) : null;
+    const obs = c && c.obs;
+    const stage = win.querySelector('.stage');
+    const fit = win.querySelector('.frame-fit');
+    const img = win.querySelector('.frame-img');
+    if (!obs || obs.app_state !== 'open' || !obs.screenshot || fit.hidden) return;
+    let vw = obs.viewport ? obs.viewport.width : 0;
+    let vh = obs.viewport ? obs.viewport.height : 0;
+    if (!vw || !vh) {
+      vw = img.naturalWidth || 0;
+      vh = img.naturalHeight || 0;
+    }
+    if (!vw || !vh) return;
+    const zoomed = S.focusedUserId === uid && S.zoomedUserId === uid;
+    stage.classList.toggle('zoomed', zoomed);
+    if (zoomed) {
+      fit.style.left = '0px';
+      fit.style.top = '0px';
+      fit.style.width = `${vw}px`;
+      fit.style.height = `${vh}px`;
+      return;
+    }
+    const cw = stage.clientWidth;
+    const ch = stage.clientHeight;
+    if (!cw || !ch) return;
+    const scale = Math.min(cw / vw, ch / vh);
+    const w = Math.max(1, vw * scale);
+    const h = Math.max(1, vh * scale);
+    fit.style.width = `${w}px`;
+    fit.style.height = `${h}px`;
+    fit.style.left = `${Math.max(0, (cw - w) / 2)}px`;
+    fit.style.top = `${Math.max(0, (ch - h) / 2)}px`;
+  }
+
+  function layoutAllFrames() {
+    for (const win of $$('.window', $('#live-grid'))) layoutFrame(win);
+  }
+
+  function renderStreamChip() {
+    const chip = $('#stream-chip');
+    if (!chip) return;
+    let text = '连接中…';
+    let cls = 'chip-connecting';
+    if (S.error === 'not-found') {
+      text = '找不到运行';
+      cls = 'chip-error';
+    } else if (S.error) {
+      text = '连接失败';
+      cls = 'chip-error';
+    } else if (S.stream === 'unavailable') {
+      text = '步骤快照';
+      cls = 'chip-muted';
+    } else if (S.replayMode) {
+      if (S.stream === 'replay-ready') {
+        text = '回放';
+        cls = 'chip-replay';
+      } else if (S.stream === 'replay-loading-retry') {
+        text = '连接重试中…';
+        cls = 'chip-retry';
+      } else {
+        text = '回放载入中…';
+        cls = 'chip-connecting';
+      }
+    } else if (S.stream === 'live') {
+      text = '实时';
+      cls = 'chip-live';
+    } else if (S.stream === 'retry') {
+      const stamp = clock(S.lastEventTs || new Date().toISOString());
+      text = `连接重试中 · 最后更新于 ${stamp}`;
+      cls = 'chip-retry';
+    } else if (S.stream === 'closed') {
+      text = S.runFinished ? '已结束' : '连接已关闭';
+      cls = 'chip-closed';
+    } else if (S.stream === 'connecting' || S.stream === 'init') {
+      text = '连接中…';
+      cls = 'chip-connecting';
+    }
+    chip.textContent = text;
+    chip.className = `chip ${cls}`;
+  }
+
+  function renderTop() {
+    $('#run-id').textContent = S.runId ? `运行编号 ${S.runId}` : '';
+    const product = S.product || (S.meta && S.meta.product) || null;
+    if (product && product.name) {
+      const plat = PLATFORM_TEXT[product.platform] || product.platform || '';
+      $('#product-label').textContent = plat ? `${product.name} · ${plat}` : String(product.name);
+    } else {
+      $('#product-label').textContent = S.stream === 'init' ? '加载中…' : '正在规划';
+    }
+    $('#replay-badge').hidden = !S.replayMode;
+    renderStreamChip();
+    const stats = computeStats();
+    $('#stat-active').textContent = `活跃 ${stats.active}`;
+    $('#stat-queued').textContent = `排队 ${stats.queued}`;
+    $('#stat-verified').textContent = stats.mustTotal === null ? '正在规划' : `已验证 ${stats.verified}/${stats.mustTotal}`;
+    $('#stat-issues').textContent = `已发现问题 ${stats.issues}`;
+    $('#stat-blocked').textContent = `阻塞 ${stats.blocked}`;
+    const showReport = !!S.runId && (!!S.runFinished || S.reportAvailable || !!(S.meta && S.meta.report_available));
+    const link = $('#report-link');
+    link.href = `/report/${encodeURIComponent(S.runId || '')}`;
+    link.hidden = !showReport;
+    const productName = product && product.name ? product.name : 'TapJury';
+    document.title = `${S.replayMode ? '回放' : '实况'} · ${productName} · TapJury`;
+    const motionBtn = $('#btn-motion');
+    const reduced = isReducedMotion();
+    motionBtn.textContent = `减弱动效：${reduced ? '开' : '关'}`;
+    motionBtn.setAttribute('aria-pressed', String(reduced));
+  }
+
+  function renderElapsed() {
+    const elEl = $('#elapsed');
+    if (!elEl) return;
+    const start = parseTs(S.runStartedTs);
+    if (!Number.isFinite(start)) {
+      elEl.textContent = '00:00';
+      return;
+    }
+    let end;
+    if (S.replayMode) {
+      const last = S.events.length ? S.events[S.events.length - 1] : null;
+      const lastTs = last ? parseTs(last.ts) : NaN;
+      end = Number.isFinite(lastTs) ? lastTs : start;
+    } else if (S.runFinishedTs) {
+      end = parseTs(S.runFinishedTs);
+    } else {
+      end = Date.now();
+    }
+    elEl.textContent = formatDuration((Number.isFinite(end) ? end - start : 0) / 1000);
+  }
+
+  function setStatePanel(title, detail, actions) {
+    const panel = $('#state-panel');
+    panel.hidden = false;
+    $('#state-title').textContent = title;
+    $('#state-detail').textContent = detail || '';
+    const wrap = $('#state-actions');
+    wrap.textContent = '';
+    for (const action of actions || []) {
+      if (action.href) {
+        const a = el('a', action.className || 'btn btn-ghost', action.label);
+        a.href = action.href;
+        wrap.appendChild(a);
+      } else {
+        const b = el('button', action.className || 'btn btn-ghost', action.label);
+        b.type = 'button';
+        b.addEventListener('click', action.onClick);
+        wrap.appendChild(b);
+      }
+    }
+  }
+
+  function renderStatePanel() {
+    if (S.users.size > 0) {
+      $('#state-panel').hidden = true;
+      return;
+    }
+    if (!S.runId) {
+      setStatePanel('缺少运行编号', '请从报告或运行入口打开实况页。', [{ href: '/', label: '返回首页', className: 'btn btn-primary' }]);
+      return;
+    }
+    if (S.error === 'not-found') {
+      setStatePanel('找不到这次运行', '请确认运行编号是否正确，或回到首页重新开始测试。', [{ href: '/', label: '返回首页', className: 'btn btn-primary' }]);
+      return;
+    }
+    if (S.error) {
+      setStatePanel('无法载入运行信息', '本机服务可能暂时不可用，请检查服务后重试。', [
+        { label: '重试', className: 'btn btn-primary', onClick: retryAll },
+      ]);
+      return;
+    }
+    if (S.stream === 'unavailable') {
+      const detail = S.unavailableReason && S.unavailableReason !== '该运行没有实时事件记录（步骤快照）'
+        ? S.unavailableReason
+        : '旧版本运行没有坐标与实时事件，不会补造鼠标位置；可在报告中查看步骤快照与证据。';
+      const actions = S.reportAvailable
+        ? [{ href: `/report/${encodeURIComponent(S.runId)}`, label: '查看报告', className: 'btn btn-primary' }]
+        : [];
+      setStatePanel('该运行没有实时事件记录（步骤快照）', detail, actions);
+      return;
+    }
+    if (S.replayMode) {
+      if (S.stream === 'replay-loading' || S.stream === 'replay-loading-retry') {
+        setStatePanel('正在载入回放…', '正在读取这次运行的真实事件记录，载入后可按时间回放。', []);
+      } else {
+        setStatePanel('回放暂无内容', '这次回放没有可用的事件记录。', []);
+      }
+      return;
+    }
+    if (S.meta && (S.meta.pending || S.meta.status === 'queued')) {
+      setStatePanel('排队中 · 正在准备运行', '确认测试任务后会启动真实浏览器，这里将出现每位 AI 用户的窗口。', []);
+      return;
+    }
+    setStatePanel('正在连接…', '正在等待真实执行事件；如有运行在启动，窗口会在第一批事件到达后出现。', []);
+  }
+
+  function renderControls() {
+    const replay = S.replayMode;
+    const liveGroup = $('.bar-live');
+    const replayGroup = $('.bar-replay');
+    if (liveGroup) liveGroup.hidden = replay;
+    if (replayGroup) replayGroup.hidden = !replay;
+    const hasUsers = S.userOrder.length > 0;
+    const selectedUser = S.selectedUserId ? S.users.get(S.selectedUserId) : null;
+    const selectedCase = selectedUser && selectedUser.caseId ? S.cases.get(selectedUser.caseId) : null;
+    const liveRunning = !replay && !S.runFinished && S.stream !== 'unavailable' && S.stream !== 'error' && !!S.runId;
+    const overview = $('#btn-overview');
+    overview.disabled = !hasUsers;
+    overview.setAttribute('aria-pressed', String(!S.focusedUserId));
+    const focusBtn = $('#btn-focus');
+    focusBtn.disabled = !selectedUser;
+    focusBtn.setAttribute('aria-pressed', String(!!S.focusedUserId && S.focusedUserId === S.selectedUserId));
+    $('#btn-trace').disabled = !selectedUser;
+    const stopUser = $('#btn-stop-user');
+    stopUser.disabled = !selectedCase || !liveRunning;
+    if (selectedUser) {
+      const short = splitName(selectedUser.name).short;
+      stopUser.textContent = `停止${short}`;
+      stopUser.setAttribute('aria-label', `停止 ${short} 的试用`);
+    } else {
+      stopUser.textContent = '停止此人';
+      stopUser.setAttribute('aria-label', '停止当前用户的试用');
+    }
+    const stopAll = $('#btn-stop-all');
+    stopAll.disabled = !liveRunning || !S.runId;
+  }
+
+  function renderUserSwitch() {
+    const wrap = $('#user-switch');
+    if (!wrap) return;
+    const wanted = new Set(S.userOrder);
+    for (const [uid, btn] of Array.from(switchEls.entries())) {
+      if (!wanted.has(uid)) {
+        btn.remove();
+        switchEls.delete(uid);
+      }
+    }
+    for (const uid of S.userOrder) {
+      const user = S.users.get(uid);
+      if (!user) continue;
+      let btn = switchEls.get(uid);
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.dataset.switchUser = uid;
+        const dot = el('span', 'u-dot');
+        dot.setAttribute('aria-hidden', 'true');
+        btn.appendChild(dot);
+        btn.appendChild(el('span', 'user-btn-label'));
+        btn.addEventListener('click', () => selectUser(uid));
+        switchEls.set(uid, btn);
+      }
+      btn.className = `user-btn u-c${user.colorIndex + 1}`;
+      const parts = splitName(user.name);
+      btn.querySelector('.user-btn-label').textContent = `${pad2(user.order + 1)} ${parts.short}`;
+      btn.setAttribute('aria-pressed', String(S.selectedUserId === uid));
+      btn.setAttribute('aria-label', `查看 ${pad2(user.order + 1)} ${parts.short} 的窗口`);
+      wrap.appendChild(btn);
+    }
+  }
+
+  function renderMobileStrip() {
+    const strip = $('#mobile-strip');
+    if (!strip) return;
+    if (!S.userOrder.length) {
+      strip.hidden = true;
+      strip.textContent = '';
+      stripEls.clear();
+      return;
+    }
+    strip.hidden = false;
+    const wanted = new Set(S.userOrder);
+    for (const [uid, btn] of Array.from(stripEls.entries())) {
+      if (!wanted.has(uid)) {
+        btn.remove();
+        stripEls.delete(uid);
+      }
+    }
+    for (const uid of S.userOrder) {
+      const user = S.users.get(uid);
+      if (!user) continue;
+      let btn = stripEls.get(uid);
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.dataset.thumbUser = uid;
+        const top = el('span', 'thumb-top');
+        const dot = el('span', 'thumb-dot');
+        dot.setAttribute('aria-hidden', 'true');
+        top.appendChild(dot);
+        top.appendChild(el('span', 'thumb-label'));
+        const shot = el('span', 'thumb-shot');
+        shot.dataset.src = '';
+        const state = el('span', 'thumb-state');
+        btn.appendChild(top);
+        btn.appendChild(shot);
+        btn.appendChild(state);
+        btn.addEventListener('click', () => {
+          S.selectedUserId = uid;
+          if (S.focusedUserId) S.focusedUserId = uid;
+          S.zoomedUserId = null;
+          renderAll();
+        });
+        stripEls.set(uid, btn);
+      }
+      btn.className = `thumb u-c${user.colorIndex + 1}`;
+      const parts = splitName(user.name);
+      const selected = S.selectedUserId === uid;
+      btn.querySelector('.thumb-label').textContent = `${pad2(user.order + 1)} ${parts.short}${selected ? ' · 已选' : ''}`;
+      const c = user.caseId ? S.cases.get(user.caseId) : null;
+      const obs = c && c.obs ? c.obs : null;
+      const src = frameSrc(obs);
+      const failed = !!(c && c.imgState && c.imgState.src === src && c.imgState.status === 'error');
+      const wantImg = !!(obs && obs.app_state === 'open' && obs.screenshot && !failed);
+      const shot = btn.querySelector('.thumb-shot');
+      if (wantImg) {
+        if (shot.dataset.src !== src || !shot.querySelector('img')) {
+          shot.textContent = '';
+          const img = document.createElement('img');
+          img.alt = '';
+          img.src = src;
+          shot.appendChild(img);
+          shot.dataset.src = src;
+        }
+      } else {
+        const emptyText = c && c.started ? '等待画面' : (S.runFinished ? '未运行' : '等待');
+        let span = shot.querySelector('.thumb-shot-empty');
+        if (shot.dataset.src !== '' || !span) {
+          shot.textContent = '';
+          span = el('span', 'thumb-shot-empty');
+          shot.appendChild(span);
+          shot.dataset.src = '';
+        }
+        span.textContent = emptyText;
+      }
+      const info = windowStateInfo(user, c);
+      btn.querySelector('.thumb-state').textContent = info.stateText;
+      btn.setAttribute('aria-pressed', String(selected));
+      strip.appendChild(btn);
+    }
+  }
+
+  function renderReplayControls() {
+    const slider = $('#replay-slider');
+    if (!slider) return;
+    const total = S.replayEvents.length;
+    slider.min = '0';
+    slider.max = String(Math.max(0, total - 1));
+    slider.value = String(Math.max(0, S.replayIndex));
+    slider.disabled = total === 0;
+    $('#replay-progress').textContent = `${total ? Math.max(0, S.replayIndex + 1) : 0} / ${total}`;
+    const toggle = $('#btn-replay-toggle');
+    toggle.textContent = S.replayPlaying ? '暂停' : (total > 0 && S.replayIndex >= total - 1 ? '重播' : '播放');
+    $('#replay-speed').value = String(S.replaySpeed);
+  }
+
+  function renderPlanDialog() {
+    const body = $('#plan-body');
+    if (!body) return;
+    body.textContent = '';
+    if (!S.runStartedTs && !S.users.size) {
+      body.appendChild(el('p', 'plan-meta', '计划尚未生成，正在分析产品界面。'));
+      return;
+    }
+    const product = S.product || {};
+    const targetSec = el('section', 'plan-section');
+    targetSec.appendChild(el('h3', 'plan-h3', '目标产品'));
+    const meta = el('p', 'plan-meta');
+    meta.textContent = `${product.name || '未命名产品'} · ${PLATFORM_TEXT[product.platform] || product.platform || 'Web'}${product.version ? ` · 版本 ${product.version}` : ''}`;
+    targetSec.appendChild(meta);
+    if (product.entry) targetSec.appendChild(el('p', 'plan-entry mono', String(product.entry)));
+    targetSec.appendChild(el('p', 'plan-meta', `必测 ${S.mustTotal === null ? '—' : S.mustTotal} 项 · 探索 ${S.exploreTotal} 项`));
+    body.appendChild(targetSec);
+
+    const usersSec = el('section', 'plan-section');
+    usersSec.appendChild(el('h3', 'plan-h3', `AI 用户（${S.userOrder.length}）`));
+    const ul = el('ul', 'plan-list');
+    for (const uid of S.userOrder) {
+      const u = S.users.get(uid);
+      if (!u) continue;
+      const li = el('li');
+      const head = el('div', 'plan-item-head');
+      const dot = el('span', `plan-user-dot u-dot-c${u.colorIndex + 1}`);
+      dot.setAttribute('aria-hidden', 'true');
+      head.appendChild(dot);
+      head.appendChild(el('span', '', `${pad2(u.order + 1)} ${u.name}`));
+      head.appendChild(el('span', 'plan-pill', u.userId));
+      li.appendChild(head);
+      const c = u.caseId ? S.cases.get(u.caseId) : null;
+      li.appendChild(el('div', 'plan-item-goal', c ? (c.goal || c.title || '等待任务') : '等待分配任务'));
+      ul.appendChild(li);
+    }
+    usersSec.appendChild(ul);
+    body.appendChild(usersSec);
+
+    const casesSec = el('section', 'plan-section');
+    casesSec.appendChild(el('h3', 'plan-h3', `测试案例（必测 ${S.mustTotal === null ? '—' : S.mustTotal} · 探索 ${S.exploreTotal}）`));
+    const cul = el('ul', 'plan-list');
+    for (const c of S.cases.values()) {
+      const li = el('li');
+      const head = el('div', 'plan-item-head');
+      head.appendChild(el('span', 'plan-pill', c.priority || '—'));
+      head.appendChild(el('span', '', `${c.caseId} · ${c.title || '未命名案例'}`));
+      head.appendChild(el('span', 'plan-pill', c.scope === 'explore' ? '探索' : '必测'));
+      if (c.userName) head.appendChild(el('span', 'plan-meta', c.userName));
+      li.appendChild(head);
+      if (c.goal) li.appendChild(el('div', 'plan-item-goal', c.goal));
+      cul.appendChild(li);
+    }
+    casesSec.appendChild(cul);
+    body.appendChild(casesSec);
+  }
+
+  function traceKindLabel(type) {
+    const map = {
+      run_started: '运行开始',
+      case_started: '开始任务',
+      status: '状态',
+      observation: '观察',
+      action: '动作',
+      verdict: '判定',
+      run_finished: '结束',
+    };
+    return map[type] || String(type || '事件');
+  }
+
+  function traceEventText(ev, d) {
+    switch (ev.type) {
+      case 'case_started':
+        return `开始任务：${d.title || d.case_id || ''}`;
+      case 'status':
+        return `状态：${d.label || DEFAULT_LABELS[d.state] || d.state || ''}`;
+      case 'action': {
+        const base = `第 ${d.step ?? ''} 步 ${d.description || describeAction(d)}`;
+        if (d.ok === false) return `${base} · 未成功：${d.error || ''}`;
+        if (Array.isArray(d.blocked_requests) && d.blocked_requests.length) {
+          return `${base} · 已拦截越界请求：${d.blocked_requests[0]}`;
+        }
+        return base;
+      }
+      case 'observation':
+        return d.app_state === 'closed'
+          ? `第 ${d.step ?? ''} 步 应用已关闭`
+          : `第 ${d.step ?? ''} 步 真实画面${d.title ? ` · ${d.title}` : ''}`;
+      case 'verdict':
+        return d.reason || '';
+      case 'run_finished':
+        return `运行结束：${d.status || ''}`;
+      default:
+        return '';
+    }
+  }
+
+  function renderTraceDrawer() {
+    if (!S.traceOpen) return;
+    const uid = S.traceUserId;
+    const user = uid ? S.users.get(uid) : null;
+    const parts = user ? splitName(user.name) : { short: '' };
+    $('#trace-title').textContent = user ? `${pad2(user.order + 1)} ${parts.short} 的操作轨迹` : '操作轨迹';
+    $('#btn-trace-close').textContent = S.replayMode ? '关闭' : '返回实时';
+    const body = $('#trace-body');
+    body.textContent = '';
+    if (!user) {
+      body.appendChild(el('p', 'trace-empty', '暂无操作记录'));
+      return;
+    }
+    const caseIds = new Set();
+    for (const c of S.cases.values()) if (c.userId === uid) caseIds.add(c.caseId);
+    const events = S.events.filter((ev) => ev && ev.case_id && caseIds.has(ev.case_id));
+    if (!events.length) {
+      body.appendChild(el('p', 'trace-empty', '暂无操作记录'));
+      return;
+    }
+    for (const ev of events) {
+      const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
+      const item = el('div', 'trace-item');
+      const head = el('div', 'trace-head');
+      head.appendChild(el('span', 'trace-time', clock(ev.ts)));
+      head.appendChild(el('span', 'trace-kind', traceKindLabel(ev.type)));
+      if (d.step !== undefined && d.step !== null) head.appendChild(el('span', 'mono', `第 ${d.step} 步`));
+      if (ev.type === 'verdict') {
+        const res = String(d.result || '');
+        head.appendChild(el('span', `trace-result result-${res}`, `${RESULT_SYMBOL[res] || ''} ${RESULT_TEXT[res] || res}`.trim()));
+      }
+      item.appendChild(head);
+      const text = traceEventText(ev, d);
+      const textEl = el('div', `trace-text${ev.type === 'action' && d.ok === false ? ' is-error' : ''}`, text);
+      item.appendChild(textEl);
+      if (ev.type === 'observation' && d.screenshot) {
+        const link = el('a', 'trace-link', '打开真实快照');
+        const rel = String(d.screenshot).split('/').map(encodeURIComponent).join('/');
+        link.href = `/runs/${encodeURIComponent(S.runId)}/${rel}`;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        item.appendChild(link);
+      }
+      body.appendChild(item);
+    }
+  }
+
+  function openPlanDialog() {
+    S.planTrigger = document.activeElement;
+    renderPlanDialog();
+    const dlg = $('#plan-dialog');
+    if (!dlg) return;
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.setAttribute('open', '');
+    }
+  }
+
+  function openTrace(uid) {
+    if (!uid || !S.users.has(uid)) return;
+    S.traceOpen = true;
+    S.traceUserId = uid;
+    S.traceTrigger = document.activeElement;
+    $('#trace-drawer').hidden = false;
+    $('#trace-scrim').hidden = false;
+    renderTraceDrawer();
+    const closeBtn = $('#btn-trace-close');
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function closeTrace() {
+    if (!S.traceOpen) return;
+    S.traceOpen = false;
+    $('#trace-drawer').hidden = true;
+    $('#trace-scrim').hidden = true;
+    const target = S.traceTrigger && document.contains(S.traceTrigger) ? S.traceTrigger : windowEl(S.selectedUserId);
+    if (target && typeof target.focus === 'function') target.focus();
+    S.traceTrigger = null;
+  }
+
+  function selectUser(uid) {
+    if (!S.users.has(uid)) return;
+    S.selectedUserId = uid;
+    if (S.focusedUserId) S.focusedUserId = uid;
+    S.zoomedUserId = null;
+    renderAll();
+  }
+
+  function focusUser(uid) {
+    if (!S.users.has(uid)) return;
+    S.selectedUserId = uid;
+    S.focusedUserId = uid;
+    S.zoomedUserId = null;
+    renderAll();
+  }
+
+  function clearFocus() {
+    if (!S.focusedUserId) return;
+    S.focusedUserId = null;
+    S.zoomedUserId = null;
+    renderAll();
+    const win = windowEl(S.selectedUserId);
+    if (win && typeof win.focus === 'function') win.focus({ preventScroll: true });
+  }
+
+  function toggleZoom(uid) {
+    if (S.focusedUserId !== uid) return;
+    S.zoomedUserId = S.zoomedUserId === uid ? null : uid;
+    renderAll();
+  }
+
+  function renderAll() {
+    ensureWindows();
+    renderTop();
+    renderStatePanel();
+    renderControls();
+    renderWindows();
+    renderUserSwitch();
+    renderMobileStrip();
+    renderReplayControls();
+    const dlg = $('#plan-dialog');
+    if (dlg && dlg.open) renderPlanDialog();
+    if (S.traceOpen) renderTraceDrawer();
+    layoutAllFrames();
+    renderElapsed();
+  }
+
+  /* --------------------------------------------------------------- notices */
+
+  function showNotice(text, kind) {
+    const elNotice = $('#notice');
+    if (!elNotice) return;
+    elNotice.textContent = text;
+    elNotice.className = `notice${kind === 'error' ? ' notice-error' : ''}`;
+    elNotice.hidden = false;
+    if (S.noticeTimer) clearTimeout(S.noticeTimer);
+    S.noticeTimer = setTimeout(() => {
+      elNotice.hidden = true;
+      S.noticeTimer = null;
+    }, kind === 'error' ? 8000 : 4500);
+  }
+
+  async function requestStop(caseId) {
+    const id = caseId || null;
+    let name = '';
+    if (id) {
+      const c = S.cases.get(id);
+      const u = c ? S.users.get(c.userId) : null;
+      name = u ? splitName(u.name).short : id;
+    }
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(S.runId)}/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ case_id: id }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (id) S.stopRequested.add(id);
+      else S.stopRequestedAll = true;
+      showNotice(id ? `已请求停止 ${name}` : '已请求停止全部', 'ok');
+      renderControls();
+    } catch (err) {
+      showNotice(`停止请求未送达，请重试（${err && err.message ? err.message : '网络错误'}）`, 'error');
+    }
+  }
+
+  /* ------------------------------------------------------------ live stream */
+
+  let liveEs = null;
+  let liveReconnectTimer = null;
+  let liveRetryDelay = 1000;
+
+  function closeLiveEs() {
+    if (liveEs) {
+      const old = liveEs;
+      liveEs = null;
+      try { old.close(); } catch (_) {}
+    }
+    if (liveReconnectTimer) {
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
+    }
+  }
+
+  function scheduleLiveReconnect() {
+    if (liveReconnectTimer) return;
+    const delay = liveRetryDelay;
+    liveRetryDelay = Math.min(liveRetryDelay * 2, 5000);
+    liveReconnectTimer = setTimeout(() => {
+      liveReconnectTimer = null;
+      connectLive();
+    }, delay);
+  }
+
+  function connectLive() {
+    if (S.replayMode || S.stream === 'unavailable' || S.stream === 'error') return;
+    closeLiveEs();
+    const url = `/api/runs/${encodeURIComponent(S.runId)}/events?since=${S.lastSeq}`;
+    let source;
+    try {
+      source = new EventSource(url);
+    } catch (_) {
+      S.stream = 'retry';
+      renderStreamChip();
+      scheduleLiveReconnect();
+      return;
+    }
+    liveEs = source;
+    source.addEventListener('open', () => {
+      if (liveEs !== source) return;
+      liveRetryDelay = 1000;
+      if (S.stream !== 'closed' && S.stream !== 'unavailable' && S.stream !== 'error') {
+        S.stream = 'live';
+        renderAll();
+      }
+    });
+    source.addEventListener('live', (event) => {
+      if (liveEs !== source) return;
+      let ev;
+      try { ev = JSON.parse(event.data); } catch (_) { return; }
+      handleLiveEvent(ev);
+    });
+    source.addEventListener('closed', (event) => {
+      if (liveEs !== source) return;
+      let data = {};
+      try { data = JSON.parse(event.data || '{}'); } catch (_) {}
+      handleLiveClosed(data);
+    });
+    source.addEventListener('unavailable', (event) => {
+      if (liveEs !== source) return;
+      let data = {};
+      try { data = JSON.parse(event.data || '{}'); } catch (_) {}
+      S.stream = 'unavailable';
+      S.unavailableReason = String(data.reason || '该运行没有实时事件记录（步骤快照）');
+      closeLiveEs();
+      renderAll();
+    });
+    source.onerror = () => {
+      if (liveEs !== source) return;
+      try { source.close(); } catch (_) {}
+      liveEs = null;
+      if (S.stream === 'closed' || S.stream === 'unavailable' || S.stream === 'error') return;
+      S.stream = 'retry';
+      renderStreamChip();
+      scheduleLiveReconnect();
+    };
+  }
+
+  function handleLiveEvent(ev) {
+    if (!ev || !ev.type) return;
+    const seq = ev.seq;
+    if (typeof seq === 'number') {
+      if (seq <= S.lastSeq || S.seenSeqs.has(seq)) return;
+      S.seenSeqs.add(seq);
+      S.lastSeq = seq;
+    }
+    applyEvent(ev, { animate: true });
+    if (ev.type === 'run_finished') {
+      S.reportAvailable = true;
+      refreshMetaSoft();
+    }
+    renderAll();
+  }
+
+  function handleLiveClosed(data) {
+    const last = typeof data.last_seq === 'number' ? data.last_seq : S.lastSeq;
+    closeLiveEs();
+    if (last > S.lastSeq && S.stream !== 'unavailable') {
+      S.stream = 'retry';
+      renderStreamChip();
+      liveReconnectTimer = setTimeout(() => {
+        liveReconnectTimer = null;
+        connectLive();
+      }, 30);
+      return;
+    }
+    S.stream = 'closed';
+    S.reportAvailable = true;
+    refreshMetaSoft();
+    renderAll();
+  }
+
+  async function refreshMetaSoft() {
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(S.runId)}`, {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const meta = await res.json();
+      S.meta = meta;
+      if (meta.report_available) S.reportAvailable = true;
+      if (meta.product && !S.product) S.product = meta.product;
+      renderTop();
+    } catch (_) {}
+  }
+
+  /* ----------------------------------------------------------- replay stream */
+
+  let replayEs = null;
+  let replayReconnectTimer = null;
+  let replayRetryDelay = 1000;
+  let replayCollectedSeq = 0;
+  const replaySeen = new Set();
+  const replayMap = new Map();
+
+  function closeReplayEs() {
+    if (replayEs) {
+      const old = replayEs;
+      replayEs = null;
+      try { old.close(); } catch (_) {}
+    }
+    if (replayReconnectTimer) {
+      clearTimeout(replayReconnectTimer);
+      replayReconnectTimer = null;
+    }
+  }
+
+  function scheduleReplayReconnect() {
+    if (replayReconnectTimer) return;
+    const delay = replayRetryDelay;
+    replayRetryDelay = Math.min(replayRetryDelay * 2, 5000);
+    replayReconnectTimer = setTimeout(() => {
+      replayReconnectTimer = null;
+      connectReplay();
+    }, delay);
+  }
+
+  function startReplayCollection() {
+    S.stream = 'replay-loading';
+    replayCollectedSeq = 0;
+    replaySeen.clear();
+    replayMap.clear();
+    S.replayEvents = [];
+    renderAll();
+    connectReplay();
+  }
+
+  function connectReplay() {
+    if (S.stream === 'unavailable' || S.stream === 'error' || S.stream === 'replay-ready') return;
+    closeReplayEs();
+    const url = `/api/runs/${encodeURIComponent(S.runId)}/events?since=${replayCollectedSeq}`;
+    let source;
+    try {
+      source = new EventSource(url);
+    } catch (_) {
+      S.stream = 'replay-loading-retry';
+      renderStreamChip();
+      scheduleReplayReconnect();
+      return;
+    }
+    replayEs = source;
+    source.addEventListener('open', () => {
+      if (replayEs !== source) return;
+      replayRetryDelay = 1000;
+    });
+    source.addEventListener('live', (event) => {
+      if (replayEs !== source) return;
+      let ev;
+      try { ev = JSON.parse(event.data); } catch (_) { return; }
+      if (!ev || typeof ev.seq !== 'number' || replaySeen.has(ev.seq)) return;
+      replaySeen.add(ev.seq);
+      replayMap.set(ev.seq, ev);
+      if (ev.seq > replayCollectedSeq) replayCollectedSeq = ev.seq;
+    });
+    source.addEventListener('closed', (event) => {
+      if (replayEs !== source) return;
+      let data = {};
+      try { data = JSON.parse(event.data || '{}'); } catch (_) {}
+      const last = typeof data.last_seq === 'number' ? data.last_seq : replayCollectedSeq;
+      closeReplayEs();
+      if (last > replayCollectedSeq) {
+        replayReconnectTimer = setTimeout(() => {
+          replayReconnectTimer = null;
+          connectReplay();
+        }, 30);
+        return;
+      }
+      S.replayEvents = Array.from(replayMap.values()).sort((a, b) => a.seq - b.seq);
+      if (!S.replayEvents.length) {
+        S.stream = 'unavailable';
+        S.unavailableReason = '这次回放没有可用事件（步骤快照）';
+        renderAll();
+        return;
+      }
+      startReplayPlayback();
+    });
+    source.addEventListener('unavailable', (event) => {
+      if (replayEs !== source) return;
+      let data = {};
+      try { data = JSON.parse(event.data || '{}'); } catch (_) {}
+      S.stream = 'unavailable';
+      S.unavailableReason = String(data.reason || '该运行没有实时事件记录（步骤快照）');
+      closeReplayEs();
+      renderAll();
+    });
+    source.onerror = () => {
+      if (replayEs !== source) return;
+      try { source.close(); } catch (_) {}
+      replayEs = null;
+      if (S.stream === 'unavailable' || S.stream === 'replay-ready' || S.stream === 'error') return;
+      S.stream = 'replay-loading-retry';
+      renderStreamChip();
+      scheduleReplayReconnect();
+    };
+  }
+
+  function startReplayPlayback() {
+    S.stream = 'replay-ready';
+    resetDerived();
+    S.replayIndex = -1;
+    S.replayPlaying = true;
+    stepReplayTo(0);
+    scheduleReplayNext();
+  }
+
+  function pauseReplay() {
+    S.replayPlaying = false;
+    if (S.replayTimer) {
+      clearTimeout(S.replayTimer);
+      S.replayTimer = null;
+    }
+    renderReplayControls();
+  }
+
+  function toggleReplayPlayback() {
+    if (!S.replayEvents.length) return;
+    if (S.replayPlaying) {
+      pauseReplay();
+      return;
+    }
+    if (S.replayIndex >= S.replayEvents.length - 1) seekReplay(0);
+    S.replayPlaying = true;
+    renderReplayControls();
+    scheduleReplayNext();
+  }
+
+  function scheduleReplayNext() {
+    if (S.replayTimer) {
+      clearTimeout(S.replayTimer);
+      S.replayTimer = null;
+    }
+    if (!S.replayPlaying) return;
+    const nextIndex = S.replayIndex + 1;
+    if (nextIndex >= S.replayEvents.length) {
+      S.replayPlaying = false;
+      renderReplayControls();
+      return;
+    }
+    const cur = S.replayEvents[S.replayIndex];
+    const nxt = S.replayEvents[nextIndex];
+    let delay = 350;
+    if (cur && nxt) {
+      const a = parseTs(cur.ts);
+      const b = parseTs(nxt.ts);
+      if (Number.isFinite(a) && Number.isFinite(b)) delay = Math.min(Math.max(b - a, 120), 1200);
+    }
+    delay = Math.max(60, delay / (S.replaySpeed || 1));
+    S.replayTimer = setTimeout(() => {
+      S.replayTimer = null;
+      if (!S.replayPlaying) return;
+      stepReplayTo(nextIndex);
+      scheduleReplayNext();
+    }, delay);
+  }
+
+  function stepReplayTo(index) {
+    if (!S.replayEvents.length) return;
+    const target = Math.max(0, Math.min(index, S.replayEvents.length - 1));
+    while (S.replayIndex < target) {
+      S.replayIndex += 1;
+      const ev = S.replayEvents[S.replayIndex];
+      applyEvent(ev, { animate: true, fold: true });
+      S.events.push(ev);
+    }
+    renderAll();
+    renderReplayControls();
+  }
+
+  function seekReplay(index) {
+    if (S.replayTimer) {
+      clearTimeout(S.replayTimer);
+      S.replayTimer = null;
+    }
+    resetDerived();
+    S.replayIndex = -1;
+    const target = Math.max(-1, Math.min(index, S.replayEvents.length - 1));
+    for (let i = 0; i <= target; i += 1) {
+      const ev = S.replayEvents[i];
+      applyEvent(ev, { animate: false, fold: true });
+      S.events.push(ev);
+    }
+    S.replayIndex = target;
+    renderAll();
+    renderReplayControls();
+  }
+
+  /* --------------------------------------------------------------- bootstrap */
+
+  async function loadMeta() {
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(S.runId)}`, {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (res.status === 404) {
+        S.error = 'not-found';
+        S.stream = 'error';
+        renderAll();
+        return false;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const meta = await res.json();
+      S.meta = meta;
+      if (meta && meta.source === 'replay') S.replayMode = true;
+      S.source = meta && meta.source === 'replay' ? 'replay' : 'run';
+      if (meta && meta.product) S.product = meta.product;
+      S.reportAvailable = !!(meta && meta.report_available);
+      S.pendingRun = !!(meta && (meta.pending || meta.status === 'queued'));
+      S.error = null;
+      if (!S.replayMode && meta && meta.live && meta.live.available === false && !S.pendingRun) {
+        S.stream = 'unavailable';
+        S.unavailableReason = '该运行没有实时事件记录（步骤快照）';
+        renderAll();
+        return false;
+      }
+      if (S.replayMode) {
+        renderAll();
+        return true;
+      }
+      S.stream = 'connecting';
+      renderAll();
+      return true;
+    } catch (_) {
+      S.error = 'meta-failed';
+      S.stream = 'error';
+      renderAll();
+      return false;
+    }
+  }
+
+  async function bootstrap() {
+    if (!S.runId) {
+      S.error = 'no-run';
+      S.stream = 'error';
+      renderAll();
+      return;
+    }
+    S.error = null;
+    S.stream = S.replayMode ? 'replay-loading' : 'connecting';
+    renderAll();
+    const ok = await loadMeta();
+    if (!ok) return;
+    if (S.replayMode) {
+      startReplayCollection();
+      return;
+    }
+    connectLive();
+  }
+
+  function retryAll() {
+    closeLiveEs();
+    closeReplayEs();
+    liveRetryDelay = 1000;
+    replayRetryDelay = 1000;
+    bootstrap();
+  }
+
+  function bind() {
+    $('#btn-plan').addEventListener('click', openPlanDialog);
+    const closeDlgBtn = $('[data-close-dialog]');
+    if (closeDlgBtn) {
+      closeDlgBtn.addEventListener('click', () => {
+        const dlg = $('#plan-dialog');
+        if (dlg.open) dlg.close();
+        else dlg.removeAttribute('open');
+      });
+    }
+    const dlg = $('#plan-dialog');
+    if (dlg) {
+      dlg.addEventListener('close', () => {
+        const trigger = S.planTrigger;
+        S.planTrigger = null;
+        if (trigger && document.contains(trigger) && typeof trigger.focus === 'function') trigger.focus();
+      });
+    }
+    $('#btn-overview').addEventListener('click', clearFocus);
+    $('#btn-focus').addEventListener('click', () => {
+      if (S.selectedUserId) focusUser(S.selectedUserId);
+    });
+    $('#btn-trace').addEventListener('click', () => {
+      if (S.selectedUserId) openTrace(S.selectedUserId);
+    });
+    $('#btn-stop-user').addEventListener('click', () => {
+      const u = S.selectedUserId ? S.users.get(S.selectedUserId) : null;
+      const c = u && u.caseId ? S.cases.get(u.caseId) : null;
+      if (c) requestStop(c.caseId);
+    });
+    $('#btn-stop-all').addEventListener('click', () => requestStop(null));
+    $('#btn-motion').addEventListener('click', () => {
+      const next = !isReducedMotion();
+      document.documentElement.dataset.reducedMotion = next ? 'true' : 'false';
+      renderAll();
+    });
+    $('#btn-trace-close').addEventListener('click', closeTrace);
+    $('#trace-scrim').addEventListener('click', closeTrace);
+    $('#btn-replay-toggle').addEventListener('click', toggleReplayPlayback);
+    $('#replay-slider').addEventListener('input', (event) => {
+      const value = Number(event.target.value);
+      pauseReplay();
+      seekReplay(value);
+    });
+    $('#replay-speed').addEventListener('change', (event) => {
+      const v = Number(event.target.value);
+      S.replaySpeed = Number.isFinite(v) && v > 0 ? v : 1;
+      if (S.replayPlaying) scheduleReplayNext();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      if (S.traceOpen) {
+        event.preventDefault();
+        closeTrace();
+        return;
+      }
+      const planDlg = $('#plan-dialog');
+      if (planDlg && planDlg.open) return;
+      if (S.focusedUserId) {
+        event.preventDefault();
+        clearFocus();
+      }
+    });
+    window.addEventListener('resize', layoutAllFrames);
+    if (window.matchMedia) {
+      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      const onChange = () => renderAll();
+      if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onChange);
+      else if (typeof mq.addListener === 'function') mq.addListener(onChange);
+    }
+  }
+
+  bind();
+  setInterval(renderElapsed, 500);
+  bootstrap();
+})();
