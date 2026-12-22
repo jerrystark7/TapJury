@@ -976,6 +976,7 @@ class StubState:
         self.run_info_overrides: dict[str, tuple[int, dict[str, Any]]] = {}
         self.model_settings_js: str | None = None
         self.model_settings_css: str | None = None
+        self.run_file_overrides: dict[tuple[str, str], bytes] = {}
         self.retests_error: tuple[int, dict[str, Any]] | None = None
         self.requests: list[dict[str, Any]] = []
         self.lock = threading.Lock()
@@ -1118,6 +1119,10 @@ class _Handler(BaseHTTPRequestHandler):
                 if base is not None:
                     if rel.startswith("browser/") or rel == "browser":
                         self._send_json(403, {"error": "禁止访问浏览器 profile", "code": "forbidden"})
+                        return
+                    override = state.run_file_overrides.get((run_id, rel))
+                    if override is not None:
+                        self._send(200, override, CONTENT_TYPES.get(Path(rel).suffix.lower(), "application/octet-stream"))
                         return
                     target = _safe_join(base, rel)
                     if target is not None and target.is_file():
@@ -1350,3 +1355,141 @@ MODEL_SETTINGS_STUB_JS = """
   };
 })();
 """
+
+
+def moves_replay_events_jsonl() -> bytes:
+    """Deterministic stub sample events WITH real `moves` paths for T-037 tests.
+
+    Structure mirrors contracts-v3 §2/§3: step-0 frames first, then per case an
+    action with `moves` [[x,y,t_ms], ...] around 0.4 s and its observation at
+    ~0.9 s, and a final observation at ~1.4 s. High-resolution `ts_ms` keeps
+    real millisecond timing (the fixed samples/replay-demo snapshot still has no
+    `moves` until TJQA regenerates it).
+    """
+    base = 1_700_000_000_000
+    target = {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "B", "platform": "web"}
+    specs = [
+        {
+            "case_id": "N-01",
+            "user_id": "U1",
+            "user_name": "新手",
+            "moves": [[100, 150, 0], [500, 150, 100], [886, 300, 200]],
+            "hit": {"x": 886.0, "y": 300.0},
+            "frames": ["evidence/N-01/step-0000.png", "evidence/N-01/step-0004.png", "evidence/N-01/step-0006.png"],
+            "delta": 0,
+        },
+        {
+            "case_id": "N-02",
+            "user_id": "U2",
+            "user_name": "高频用户",
+            "moves": [[200, 200, 0], [486, 567, 200]],
+            "hit": {"x": 486.0, "y": 567.0},
+            "frames": ["evidence/N-02/step-0000.png", "evidence/N-02/step-0003.png", "evidence/N-02/step-0006.png"],
+            "delta": 2,
+        },
+        {
+            "case_id": "N-03",
+            "user_id": "U3",
+            "user_name": "回访者",
+            "moves": [[150, 300, 0], [300, 400, 100], [486, 567, 200]],
+            "hit": {"x": 486.0, "y": 567.0},
+            "frames": ["evidence/N-03/step-0000.png", "evidence/N-03/step-0002.png", "evidence/N-03/step-0014.png"],
+            "delta": 4,
+        },
+    ]
+    events: list[dict[str, Any]] = []
+    seq = 1
+
+    def emit(case_id: str | None, event_type: str, ts_ms: int, data: dict[str, Any]) -> None:
+        nonlocal seq
+        events.append(
+            {
+                "schema_version": 1,
+                "seq": seq,
+                "ts_ms": ts_ms,
+                "ts": "2026-12-22T00:00:00Z",
+                "run_id": "t019-replay-source4",
+                "case_id": case_id,
+                "type": event_type,
+                "data": data,
+            }
+        )
+        seq += 1
+
+    emit(
+        None,
+        "run_started",
+        base,
+        {
+            "target": target,
+            "users": [{"user_id": s["user_id"], "name": s["user_name"], "color_index": i} for i, s in enumerate(specs)],
+            "cases": [{"case_id": s["case_id"], "user_id": s["user_id"], "user_name": s["user_name"], "title": s["case_id"], "priority": "P0", "scope": "must", "goal": ""} for s in specs],
+            "must_total": 3,
+            "explore_total": 0,
+        },
+    )
+    for spec in specs:
+        delta = spec["delta"]
+        emit(
+            spec["case_id"],
+            "observation",
+            base + delta,
+            {
+                "step": 0,
+                "app_state": "open",
+                "url": "http://127.0.0.1:8765/",
+                "title": "本地笔记",
+                "screenshot": spec["frames"][0],
+                "viewport": {"width": 1280, "height": 800},
+                "text": "初始画面",
+            },
+        )
+        emit(
+            spec["case_id"],
+            "action",
+            base + 400 + delta,
+            {
+                "step": 1,
+                "type": "click",
+                "ok": True,
+                "error": None,
+                "description": "点击「保存」",
+                "target": {"id": "e6", "role": "button", "name": "保存"},
+                "hit": spec["hit"],
+                "focus": None,
+                "element_box": {"x": 455.0, "y": 547.0, "width": 62.0, "height": 40.0},
+                "moves": spec["moves"],
+            },
+        )
+        emit(
+            spec["case_id"],
+            "observation",
+            base + 900 + delta,
+            {
+                "step": 1,
+                "app_state": "open",
+                "url": "http://127.0.0.1:8765/",
+                "title": "本地笔记",
+                "screenshot": spec["frames"][1],
+                "viewport": {"width": 1280, "height": 800},
+                "text": "周六在北门集合 已保存",
+            },
+        )
+        emit(
+            spec["case_id"],
+            "observation",
+            base + 1400 + delta,
+            {
+                "step": 2,
+                "app_state": "open",
+                "url": "http://127.0.0.1:8765/",
+                "title": "本地笔记",
+                "screenshot": spec["frames"][2],
+                "viewport": {"width": 1280, "height": 800},
+                "text": "重开后的画面",
+            },
+        )
+    events.sort(key=lambda item: (item["ts_ms"], item["seq"]))
+    for index, event in enumerate(events, start=1):
+        event["seq"] = index
+    return ("\n".join(json.dumps(item, ensure_ascii=False) for item in events) + "\n").encode("utf-8")
