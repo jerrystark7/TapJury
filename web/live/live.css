@@ -361,6 +361,15 @@ a { color: inherit; }
   text-overflow: ellipsis;
   min-width: 0;
 }
+.win-case {
+  flex: 0 0 auto;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--lj-ink-2);
+  border: 1px solid var(--lj-line);
+  border-radius: 4px;
+  padding: 0 4px;
+}
 .win-state {
   margin-left: auto;
   font-size: 14px;

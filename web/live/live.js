@@ -118,15 +118,16 @@
     product: null,
     users: new Map(),
     userOrder: [],
+    windowOrder: [],
     cases: new Map(),
     mustTotal: null,
     exploreTotal: 0,
     runStartedTs: null,
     runFinished: null,
     runFinishedTs: null,
-    selectedUserId: null,
-    focusedUserId: null,
-    zoomedUserId: null,
+    selectedCaseId: null,
+    focusedCaseId: null,
+    zoomedCaseId: null,
     replayMode: params.get('replay') === '1',
     replayEvents: [],
     replayIndex: -1,
@@ -146,7 +147,7 @@
     stopRequested: new Set(),
     stopRequestedAll: false,
     traceOpen: false,
-    traceUserId: null,
+    traceCaseId: null,
     traceTrigger: null,
     planTrigger: null,
   };
@@ -196,21 +197,43 @@
     }
     S.users = new Map();
     S.userOrder = [];
+    S.windowOrder = [];
     S.cases = new Map();
     S.mustTotal = null;
     S.exploreTotal = 0;
     S.runStartedTs = null;
     S.runFinished = null;
     S.runFinishedTs = null;
-    S.selectedUserId = null;
-    S.focusedUserId = null;
-    S.zoomedUserId = null;
+    S.selectedCaseId = null;
+    S.focusedCaseId = null;
+    S.zoomedCaseId = null;
     S.events = [];
     S.lastEventTs = null;
     S.stopRequested = new Set();
     S.stopRequestedAll = false;
     stripEls.clear();
     switchEls.clear();
+  }
+
+  function identityForCase(c) {
+    if (!c) return null;
+    const existing = c.userId ? S.users.get(c.userId) : null;
+    if (existing) return existing;
+    return {
+      userId: c.userId || `case:${c.caseId}`,
+      name: c.userName || c.caseId,
+      colorIndex: 0,
+      order: 0,
+    };
+  }
+
+  function mustCountForUser(userId) {
+    let count = 0;
+    for (const caseId of S.windowOrder) {
+      const c = S.cases.get(caseId);
+      if (c && c.userId === userId) count += 1;
+    }
+    return count;
   }
 
   function applyRunStarted(ev, d) {
@@ -221,26 +244,26 @@
     const cases = Array.isArray(d.cases) ? d.cases : [];
     for (const item of cases) {
       if (!item || !item.case_id) continue;
-      S.cases.set(String(item.case_id), makeCaseState(item.case_id, item));
+      const c = makeCaseState(item.case_id, item);
+      S.cases.set(c.caseId, c);
+      // Windows are must-test sessions (one window per must case), not users.
+      if (c.scope === 'must' && !S.windowOrder.includes(c.caseId)) S.windowOrder.push(c.caseId);
     }
     const users = Array.isArray(d.users) ? d.users : [];
     users.forEach((item, idx) => {
       if (!item || !item.user_id) return;
       const rawIdx = Number.isInteger(item.color_index) ? item.color_index : idx;
       const colorIndex = ((rawIdx % 5) + 5) % 5;
-      const mine = cases.filter((cc) => cc && cc.user_id === item.user_id);
-      const primary = mine.find((cc) => cc.scope === 'must') || mine[0] || null;
       const user = {
         userId: String(item.user_id),
         name: String(item.name || item.user_id),
         colorIndex,
         order: idx,
-        caseId: primary ? String(primary.case_id) : null,
       };
       S.users.set(user.userId, user);
       S.userOrder.push(user.userId);
     });
-    if (!S.selectedUserId && S.userOrder.length) S.selectedUserId = S.userOrder[0];
+    if (!S.selectedCaseId && S.windowOrder.length) S.selectedCaseId = S.windowOrder[0];
   }
 
   function applyCaseStarted(ev, d, caseId) {
@@ -248,6 +271,7 @@
     let c = S.cases.get(caseId);
     if (!c) {
       c = makeCaseState(caseId, d);
+      c.scope = String(d.scope || 'must');
       S.cases.set(caseId, c);
     }
     c.started = true;
@@ -262,6 +286,7 @@
       if (c.label === '等待开始') c.label = '操作中';
     }
     c.lastUpdateTs = ev.ts || c.lastUpdateTs;
+    if (c.scope !== 'explore' && !S.windowOrder.includes(caseId)) S.windowOrder.push(caseId);
     if (c.userId && !S.users.has(c.userId)) {
       const colorIndex = S.userOrder.length % 5;
       const user = {
@@ -269,15 +294,11 @@
         name: c.userName || c.userId,
         colorIndex,
         order: S.userOrder.length,
-        caseId,
       };
       S.users.set(user.userId, user);
       S.userOrder.push(user.userId);
-      if (!S.selectedUserId) S.selectedUserId = user.userId;
-    } else if (c.userId && S.users.has(c.userId)) {
-      const u = S.users.get(c.userId);
-      if (!u.caseId) u.caseId = caseId;
     }
+    if (!S.selectedCaseId && S.windowOrder.includes(caseId)) S.selectedCaseId = caseId;
   }
 
   function applyStatus(ev, d, caseId) {
@@ -300,7 +321,7 @@
   function clearOverlayDom(caseId) {
     const c = S.cases.get(caseId);
     if (!c) return;
-    const win = windowEl(c.userId);
+    const win = windowEl(caseId);
     if (!win) return;
     const ripples = win.querySelector('.ripples');
     if (ripples) ripples.textContent = '';
@@ -332,6 +353,9 @@
       c.visual.pageKey = key;
       clearOverlayDom(caseId);
     }
+    // F-04: a focus frame only belongs to the step whose fill action produced
+    // it; a newer observation clears any older focus frame.
+    if (c.visual.focus && step > c.visual.focus.step) c.visual.focus = null;
     if (c.imgState && c.imgState.src !== frameSrc(obs)) c.imgState = null;
   }
 
@@ -353,7 +377,7 @@
   function spawnRipple(caseId, point) {
     const c = S.cases.get(caseId);
     if (!c || !c.obs || !c.obs.viewport) return;
-    const win = windowEl(c.userId);
+    const win = windowEl(caseId);
     if (!win) return;
     const layer = win.querySelector('.ripples');
     if (!layer) return;
@@ -372,7 +396,7 @@
   function spawnScrollIndicator(caseId, point) {
     const c = S.cases.get(caseId);
     if (!c || !c.obs || !c.obs.viewport) return;
-    const win = windowEl(c.userId);
+    const win = windowEl(caseId);
     if (!win) return;
     const layer = win.querySelector('.ripples');
     if (!layer) return;
@@ -418,6 +442,14 @@
       data,
     };
     c.lastActionSeq = Number.isFinite(Number(ev.seq)) ? Number(ev.seq) : c.lastActionSeq + 1;
+    // F-04: only the latest fill action may own a focus frame; every other
+    // action (click/wait/open_app/close_app/press_key/select/done/blocked)
+    // clears the old one immediately.
+    if (data.type === 'fill' && data.focus) {
+      c.visual.focus = { point: data.focus, box: data.element_box || null, ts: ev.ts || '', step };
+    } else {
+      c.visual.focus = null;
+    }
     const obs = c.obs;
     const vp = obs && obs.viewport;
     const frameReady = !!(obs && obs.app_state === 'open' && obs.screenshot && vp && vp.width > 0 && vp.height > 0);
@@ -433,9 +465,6 @@
       }
       c.visual.cursor = { x: data.hit.x, y: data.hit.y, ts: ev.ts || '', interp };
       if (animate && (data.type === 'click' || data.type === 'select')) spawnRipple(caseId, data.hit);
-    }
-    if (data.focus) {
-      c.visual.focus = { point: data.focus, box: data.element_box || null, ts: ev.ts || '' };
     }
     if (data.scroll) {
       c.visual.scroll = { x: data.scroll.x, y: data.scroll.y, ts: ev.ts || '' };
@@ -493,18 +522,25 @@
   }
 
   function computeStats() {
-    const activeUsers = new Set();
-    const queuedUsers = new Set();
+    // F-02: every top metric counts must-test sessions (windows) only;
+    // explore-only users/cases never enter the active/queued/verified denominator.
+    let active = 0;
+    let queued = 0;
     const issueKeys = new Set();
     let verified = 0;
     let blocked = 0;
-    for (const c of S.cases.values()) {
+    const mustCases = [];
+    for (const caseId of S.windowOrder) {
+      const c = S.cases.get(caseId);
+      if (c) mustCases.push(c);
+    }
+    for (const c of mustCases) {
       const terminalState = !!(c.state && TERMINAL_STATES.has(c.state));
       const terminal = !!(c.verdict || terminalState || S.runFinished);
       if (c.started) {
-        if (!terminal && c.state !== 'waiting') activeUsers.add(c.userId);
-      } else if (!S.runFinished && c.scope === 'must' && !c.verdict) {
-        queuedUsers.add(c.userId);
+        if (!terminal && c.state !== 'waiting') active += 1;
+      } else if (!S.runFinished && !c.verdict) {
+        queued += 1;
       }
       if (c.verdict) {
         const r = c.verdict.result;
@@ -517,8 +553,8 @@
       }
     }
     return {
-      active: activeUsers.size,
-      queued: queuedUsers.size,
+      active,
+      queued,
       verified,
       mustTotal: S.mustTotal,
       issues: issueKeys.size,
@@ -528,16 +564,17 @@
 
   /* -------------------------------------------------------------------- DOM */
 
-  function windowEl(uid) {
+  function windowEl(caseId) {
     const grid = $('#live-grid');
     if (!grid) return null;
-    return $$('.window', grid).find((w) => w.dataset.userId === uid) || null;
+    return $$('.window', grid).find((w) => w.dataset.caseId === caseId) || null;
   }
 
   const WINDOW_TEMPLATE = `
     <header class="win-head">
       <span class="win-badge" aria-hidden="true"></span>
       <span class="win-name"></span>
+      <span class="win-case mono"></span>
       <span class="win-state"></span>
       <button class="win-zoom btn btn-ghost btn-small" type="button" hidden aria-pressed="false">原尺寸</button>
       <button class="win-focus btn btn-ghost btn-small" type="button" aria-pressed="false">聚焦</button>
@@ -570,46 +607,43 @@
     </footer>
   `;
 
-  function createWindow(user) {
+  function createWindow(caseId) {
     const win = document.createElement('article');
-    win.dataset.userId = user.userId;
+    win.dataset.caseId = caseId;
     win.tabIndex = -1;
     win.innerHTML = WINDOW_TEMPLATE;
-    const uid = user.userId;
     win.querySelector('.win-focus').addEventListener('click', (event) => {
       event.stopPropagation();
-      focusUser(uid);
+      focusCase(caseId);
     });
     win.querySelector('.win-trace').addEventListener('click', (event) => {
       event.stopPropagation();
-      S.selectedUserId = uid;
-      openTrace(uid);
+      S.selectedCaseId = caseId;
+      openTrace(caseId);
     });
     win.querySelector('.win-zoom').addEventListener('click', (event) => {
       event.stopPropagation();
-      toggleZoom(uid);
+      toggleZoom(caseId);
     });
     const stage = win.querySelector('.stage');
     stage.addEventListener('click', () => {
-      if (S.focusedUserId === uid && !S.zoomedUserId) return;
-      S.selectedUserId = uid;
-      S.focusedUserId = uid;
-      S.zoomedUserId = null;
+      if (S.focusedCaseId === caseId && !S.zoomedCaseId) return;
+      S.selectedCaseId = caseId;
+      S.focusedCaseId = caseId;
+      S.zoomedCaseId = null;
       renderAll();
     });
     const img = win.querySelector('.frame-img');
     img.addEventListener('load', () => {
-      const u = S.users.get(uid);
-      const c = u && u.caseId ? S.cases.get(u.caseId) : null;
+      const c = S.cases.get(caseId);
       if (c) c.imgState = { src: img.getAttribute('src'), status: 'loaded' };
-      renderWindow(uid);
+      renderWindow(caseId);
       layoutFrame(win);
     });
     img.addEventListener('error', () => {
-      const u = S.users.get(uid);
-      const c = u && u.caseId ? S.cases.get(u.caseId) : null;
+      const c = S.cases.get(caseId);
       if (c) c.imgState = { src: img.getAttribute('src'), status: 'error' };
-      renderWindow(uid);
+      renderWindow(caseId);
     });
     if (typeof ResizeObserver === 'function') {
       const ro = new ResizeObserver(() => layoutFrame(win));
@@ -620,45 +654,46 @@
   }
 
   function ensureWindows() {
-    if (S.selectedUserId && !S.users.has(S.selectedUserId)) S.selectedUserId = S.userOrder[0] || null;
-    if (S.focusedUserId && !S.users.has(S.focusedUserId)) S.focusedUserId = null;
-    if (!S.selectedUserId && S.userOrder.length) S.selectedUserId = S.userOrder[0];
-    if (S.zoomedUserId && S.focusedUserId !== S.zoomedUserId) S.zoomedUserId = null;
+    S.windowOrder = S.windowOrder.filter((caseId) => S.cases.has(caseId));
+    const order = S.windowOrder;
+    const wanted = new Set(order);
+    if (S.selectedCaseId && !wanted.has(S.selectedCaseId)) S.selectedCaseId = order[0] || null;
+    if (S.focusedCaseId && !wanted.has(S.focusedCaseId)) S.focusedCaseId = null;
+    if (!S.selectedCaseId && order.length) S.selectedCaseId = order[0];
+    if (S.zoomedCaseId && S.focusedCaseId !== S.zoomedCaseId) S.zoomedCaseId = null;
     const grid = $('#live-grid');
     if (!grid) return;
-    const wanted = new Set(S.userOrder);
     for (const win of $$('.window', grid)) {
-      if (!wanted.has(win.dataset.userId)) {
+      if (!wanted.has(win.dataset.caseId)) {
         if (win._ro) {
           try { win._ro.disconnect(); } catch (_) {}
         }
         win.remove();
       }
     }
-    for (const uid of S.userOrder) {
-      const user = S.users.get(uid);
-      if (!user) continue;
-      let win = windowEl(uid);
-      if (!win) win = createWindow(user);
+    for (const caseId of order) {
+      const c = S.cases.get(caseId);
+      const user = identityForCase(c);
+      if (!c || !user) continue;
+      let win = windowEl(caseId);
+      if (!win) win = createWindow(caseId);
+      win.dataset.caseId = caseId;
+      win.dataset.userId = user.userId;
       win.className = `window u-c${user.colorIndex + 1}` +
-        (uid === S.selectedUserId ? ' is-selected' : '') +
-        (uid === S.focusedUserId ? ' is-focused' : '');
+        (caseId === S.selectedCaseId ? ' is-selected' : '') +
+        (caseId === S.focusedCaseId ? ' is-focused' : '');
       grid.appendChild(win);
     }
-    const n = S.userOrder.length;
+    const n = order.length;
     grid.dataset.layout = n <= 5 ? String(n) : 'many';
-    grid.classList.toggle('is-focused', !!S.focusedUserId && S.users.has(S.focusedUserId));
+    grid.classList.toggle('is-focused', !!S.focusedCaseId && wanted.has(S.focusedCaseId));
   }
 
-  function windowStateInfo(user, c) {
+  function windowStateInfo(c) {
     if (!c) return { stateText: '等待中', detail: '等待分配任务', cls: 'queued' };
     if (!c.started) {
       if (S.runFinished) {
-        return {
-          stateText: '未运行',
-          detail: c.scope === 'explore' ? '探索项未选入本轮' : '本轮未运行',
-          cls: 'queued',
-        };
+        return { stateText: '未运行', detail: '本轮未运行', cls: 'queued' };
       }
       return { stateText: '排队中', detail: '等待执行资源', cls: 'queued' };
     }
@@ -678,7 +713,7 @@
     return { stateText: '操作中', detail: c.label || DEFAULT_LABELS[st] || '操作中', cls: 'active' };
   }
 
-  function windowFooterLine(user, c) {
+  function windowFooterLine(c) {
     if (!c) return '等待分配任务';
     // While the user is thinking or waiting with no newer action, show the real status label.
     if (c.state === 'thinking' || c.state === 'waiting') {
@@ -698,15 +733,13 @@
       if (a.type === 'click' && !(a.data && a.data.hit)) return `未点击 · ${desc} · ${err}`;
       return `${desc} · ${err}`;
     }
-    return windowStateInfo(user, c).detail;
+    return windowStateInfo(c).detail;
   }
 
-  function stagePlaceholder(user, c, imgFailed) {
-    if (!c) return { main: '等待分配任务', sub: '计划中尚未为这位用户分配案例' };
+  function stagePlaceholder(c, imgFailed) {
+    if (!c) return { main: '等待分配任务', sub: '尚未分配必测案例' };
     if (!c.started && !c.obs) {
-      if (S.runFinished) {
-        return { main: '未运行', sub: c.scope === 'explore' ? '探索项未选入本轮' : '本轮未运行' };
-      }
+      if (S.runFinished) return { main: '未运行', sub: '本轮未运行' };
       return { main: '排队中', sub: '等待执行资源' };
     }
     if (!c.obs) return { main: '正在打开页面', sub: '等待真实画面' };
@@ -717,38 +750,42 @@
     return { main: '正在打开页面', sub: '等待真实画面' };
   }
 
-  function renderWindow(uid) {
-    const user = S.users.get(uid);
-    const win = windowEl(uid);
-    if (!user || !win) return;
-    const c = user.caseId ? S.cases.get(user.caseId) : null;
+  function renderWindow(caseId) {
+    const c = S.cases.get(caseId);
+    const win = windowEl(caseId);
+    if (!c || !win) return;
+    const user = identityForCase(c);
+    const multi = mustCountForUser(user.userId) > 1;
     const parts = splitName(user.name);
     const num = pad2(user.order + 1);
+    win.dataset.userId = user.userId;
     win.querySelector('.win-badge').textContent = num;
     win.querySelector('.win-name').textContent = parts.role ? `${parts.short} · ${parts.role}` : parts.short;
-    const info = windowStateInfo(user, c);
+    const caseEl = win.querySelector('.win-case');
+    if (caseEl) caseEl.textContent = c.caseId;
+    const info = windowStateInfo(c);
     const stateEl = win.querySelector('.win-state');
     stateEl.textContent = info.stateText;
     stateEl.dataset.state = info.cls;
     const goalEl = win.querySelector('.win-goal');
-    goalEl.textContent = c ? (c.title || c.goal || '等待任务') : '等待分配任务';
-    goalEl.title = c && c.goal ? c.goal : '';
-    const isFocused = S.focusedUserId === uid;
+    goalEl.textContent = c.title || c.goal || '等待任务';
+    goalEl.title = c.goal ? `${c.caseId} · ${c.goal}` : c.caseId;
+    const isFocused = S.focusedCaseId === caseId;
     const focusBtn = win.querySelector('.win-focus');
     focusBtn.setAttribute('aria-pressed', String(isFocused));
     const zoomBtn = win.querySelector('.win-zoom');
     zoomBtn.hidden = !isFocused;
-    const zoomed = isFocused && S.zoomedUserId === uid;
+    const zoomed = isFocused && S.zoomedCaseId === caseId;
     zoomBtn.textContent = zoomed ? '适配画面' : '原尺寸';
     zoomBtn.setAttribute('aria-pressed', String(zoomed));
 
-    const obs = c && c.obs ? c.obs : null;
+    const obs = c.obs || null;
     const vp = obs ? obs.viewport : null;
     const src = obs ? frameSrc(obs) : '';
     const img = win.querySelector('.frame-img');
     const fit = win.querySelector('.frame-fit');
     const empty = win.querySelector('.stage-empty');
-    const imgFailed = !!(c && c.imgState && c.imgState.src === src && c.imgState.status === 'error');
+    const imgFailed = !!(c.imgState && c.imgState.src === src && c.imgState.status === 'error');
     const showFrame = !!(obs && obs.app_state === 'open' && obs.screenshot && !imgFailed);
     if (showFrame) {
       fit.hidden = false;
@@ -756,12 +793,12 @@
       if (img.getAttribute('src') !== src) {
         if (c.imgState && c.imgState.src !== src) c.imgState = null;
         img.setAttribute('src', src);
-        img.alt = `真实浏览器画面：${parts.short} 第 ${c.step} 步`;
+        img.alt = `真实浏览器画面：${parts.short} ${c.caseId} 第 ${c.step} 步`;
       }
     } else {
       fit.hidden = true;
       empty.hidden = false;
-      const ph = stagePlaceholder(user, c, imgFailed);
+      const ph = stagePlaceholder(c, imgFailed);
       win.querySelector('.stage-empty-main').textContent = ph.main;
       win.querySelector('.stage-empty-sub').textContent = ph.sub;
     }
@@ -770,7 +807,7 @@
     const focusBox = win.querySelector('.focus-box');
     const scrollEl = win.querySelector('.scroll-ind');
     const canOverlay = !!(showFrame && vp);
-    const vis = c ? c.visual : null;
+    const vis = c.visual;
     if (canOverlay && vis && vis.cursor) {
       cursorEl.hidden = false;
       const pos = pct(vis.cursor, vp);
@@ -784,7 +821,10 @@
     } else {
       cursorEl.hidden = true;
     }
-    if (canOverlay && vis && vis.focus && vis.focus.box) {
+    // F-04: focus frame is shown only while the latest action is a fill with focus.
+    const focusValid = !!(canOverlay && vis && vis.focus && vis.focus.box &&
+      c.lastAction && c.lastAction.type === 'fill');
+    if (focusValid) {
       focusBox.hidden = false;
       const b = vis.focus.box;
       focusBox.style.left = `${(b.x / vp.width) * 100}%`;
@@ -804,15 +844,15 @@
     }
 
     const stepEl = win.querySelector('.win-step');
-    stepEl.textContent = c && (c.started || c.step > 0 || c.obs) ? `第 ${c.step} 步` : '等待开始';
+    stepEl.textContent = c.started || c.step > 0 || c.obs ? `第 ${c.step} 步` : '等待开始';
     const actionEl = win.querySelector('.win-action');
-    const line = windowFooterLine(user, c);
+    const line = windowFooterLine(c);
     actionEl.textContent = line;
     actionEl.title = line;
-    actionEl.classList.toggle('is-error', !!(c && c.lastAction && !c.lastAction.ok));
-    win.querySelector('.win-time').textContent = c && c.lastUpdateTs ? clock(c.lastUpdateTs) : '';
+    actionEl.classList.toggle('is-error', !!(c.lastAction && !c.lastAction.ok));
+    win.querySelector('.win-time').textContent = c.lastUpdateTs ? clock(c.lastUpdateTs) : '';
     const verdictEl = win.querySelector('.win-verdict');
-    if (c && c.verdict) {
+    if (c.verdict) {
       const result = c.verdict.result;
       verdictEl.hidden = false;
       verdictEl.textContent = `${RESULT_SYMBOL[result] || ''} ${RESULT_TEXT[result] || result}`.trim();
@@ -823,18 +863,17 @@
       verdictEl.textContent = '';
       verdictEl.title = '';
     }
-    win.setAttribute('aria-label', `${num} ${parts.short} 的浏览器窗口`);
+    win.setAttribute('aria-label', `${num} ${parts.short}${multi ? ` · ${c.caseId}` : ''} 的浏览器窗口`);
   }
 
   function renderWindows() {
-    for (const uid of S.userOrder) renderWindow(uid);
+    for (const caseId of S.windowOrder) renderWindow(caseId);
   }
 
   function layoutFrame(win) {
     if (!win) return;
-    const uid = win.dataset.userId;
-    const user = S.users.get(uid);
-    const c = user && user.caseId ? S.cases.get(user.caseId) : null;
+    const caseId = win.dataset.caseId;
+    const c = S.cases.get(caseId);
     const obs = c && c.obs;
     const stage = win.querySelector('.stage');
     const fit = win.querySelector('.frame-fit');
@@ -847,7 +886,7 @@
       vh = img.naturalHeight || 0;
     }
     if (!vw || !vh) return;
-    const zoomed = S.focusedUserId === uid && S.zoomedUserId === uid;
+    const zoomed = S.focusedCaseId === caseId && S.zoomedCaseId === caseId;
     stage.classList.toggle('zoomed', zoomed);
     if (zoomed) {
       fit.style.left = '0px';
@@ -987,7 +1026,7 @@
   }
 
   function renderStatePanel() {
-    if (S.users.size > 0) {
+    if (S.windowOrder.length > 0) {
       $('#state-panel').hidden = true;
       return;
     }
@@ -1036,26 +1075,27 @@
     const replayGroup = $('.bar-replay');
     if (liveGroup) liveGroup.hidden = replay;
     if (replayGroup) replayGroup.hidden = !replay;
-    const hasUsers = S.userOrder.length > 0;
-    const selectedUser = S.selectedUserId ? S.users.get(S.selectedUserId) : null;
-    const selectedCase = selectedUser && selectedUser.caseId ? S.cases.get(selectedUser.caseId) : null;
+    const hasWindows = S.windowOrder.length > 0;
+    const selectedCase = S.selectedCaseId ? S.cases.get(S.selectedCaseId) : null;
+    const selectedUser = identityForCase(selectedCase);
     const liveRunning = !replay && !S.runFinished && S.stream !== 'unavailable' && S.stream !== 'error' && !!S.runId;
     const overview = $('#btn-overview');
-    overview.disabled = !hasUsers;
-    overview.setAttribute('aria-pressed', String(!S.focusedUserId));
+    overview.disabled = !hasWindows;
+    overview.setAttribute('aria-pressed', String(!S.focusedCaseId));
     const focusBtn = $('#btn-focus');
-    focusBtn.disabled = !selectedUser;
-    focusBtn.setAttribute('aria-pressed', String(!!S.focusedUserId && S.focusedUserId === S.selectedUserId));
-    $('#btn-trace').disabled = !selectedUser;
+    focusBtn.disabled = !selectedCase;
+    focusBtn.setAttribute('aria-pressed', String(!!S.focusedCaseId && S.focusedCaseId === S.selectedCaseId));
+    $('#btn-trace').disabled = !selectedCase;
     const stopUser = $('#btn-stop-user');
     stopUser.disabled = !selectedCase || !liveRunning;
-    if (selectedUser) {
+    if (selectedCase && selectedUser) {
       const short = splitName(selectedUser.name).short;
+      const multi = mustCountForUser(selectedUser.userId) > 1;
       stopUser.textContent = `停止${short}`;
-      stopUser.setAttribute('aria-label', `停止 ${short} 的试用`);
+      stopUser.setAttribute('aria-label', `停止 ${short}${multi ? `（${selectedCase.caseId}）` : ''} 的用例`);
     } else {
       stopUser.textContent = '停止此人';
-      stopUser.setAttribute('aria-label', '停止当前用户的试用');
+      stopUser.setAttribute('aria-label', '停止当前会话的用例');
     }
     const stopAll = $('#btn-stop-all');
     stopAll.disabled = !liveRunning || !S.runId;
@@ -1064,33 +1104,37 @@
   function renderUserSwitch() {
     const wrap = $('#user-switch');
     if (!wrap) return;
-    const wanted = new Set(S.userOrder);
-    for (const [uid, btn] of Array.from(switchEls.entries())) {
-      if (!wanted.has(uid)) {
+    const wanted = new Set(S.windowOrder);
+    for (const [caseId, btn] of Array.from(switchEls.entries())) {
+      if (!wanted.has(caseId)) {
         btn.remove();
-        switchEls.delete(uid);
+        switchEls.delete(caseId);
       }
     }
-    for (const uid of S.userOrder) {
-      const user = S.users.get(uid);
-      if (!user) continue;
-      let btn = switchEls.get(uid);
+    for (const caseId of S.windowOrder) {
+      const c = S.cases.get(caseId);
+      const user = identityForCase(c);
+      if (!c || !user) continue;
+      let btn = switchEls.get(caseId);
       if (!btn) {
         btn = document.createElement('button');
         btn.type = 'button';
-        btn.dataset.switchUser = uid;
         const dot = el('span', 'u-dot');
         dot.setAttribute('aria-hidden', 'true');
         btn.appendChild(dot);
         btn.appendChild(el('span', 'user-btn-label'));
-        btn.addEventListener('click', () => selectUser(uid));
-        switchEls.set(uid, btn);
+        btn.addEventListener('click', () => selectCase(caseId));
+        switchEls.set(caseId, btn);
       }
       btn.className = `user-btn u-c${user.colorIndex + 1}`;
+      btn.dataset.switchUser = user.userId;
+      btn.dataset.switchCase = caseId;
       const parts = splitName(user.name);
-      btn.querySelector('.user-btn-label').textContent = `${pad2(user.order + 1)} ${parts.short}`;
-      btn.setAttribute('aria-pressed', String(S.selectedUserId === uid));
-      btn.setAttribute('aria-label', `查看 ${pad2(user.order + 1)} ${parts.short} 的窗口`);
+      const multi = mustCountForUser(user.userId) > 1;
+      const label = `${pad2(user.order + 1)} ${parts.short}${multi ? ` · ${caseId}` : ''}`;
+      btn.querySelector('.user-btn-label').textContent = label;
+      btn.setAttribute('aria-pressed', String(S.selectedCaseId === caseId));
+      btn.setAttribute('aria-label', `查看 ${label} 的窗口`);
       wrap.appendChild(btn);
     }
   }
@@ -1098,28 +1142,28 @@
   function renderMobileStrip() {
     const strip = $('#mobile-strip');
     if (!strip) return;
-    if (!S.userOrder.length) {
+    if (!S.windowOrder.length) {
       strip.hidden = true;
       strip.textContent = '';
       stripEls.clear();
       return;
     }
     strip.hidden = false;
-    const wanted = new Set(S.userOrder);
-    for (const [uid, btn] of Array.from(stripEls.entries())) {
-      if (!wanted.has(uid)) {
+    const wanted = new Set(S.windowOrder);
+    for (const [caseId, btn] of Array.from(stripEls.entries())) {
+      if (!wanted.has(caseId)) {
         btn.remove();
-        stripEls.delete(uid);
+        stripEls.delete(caseId);
       }
     }
-    for (const uid of S.userOrder) {
-      const user = S.users.get(uid);
-      if (!user) continue;
-      let btn = stripEls.get(uid);
+    for (const caseId of S.windowOrder) {
+      const c = S.cases.get(caseId);
+      const user = identityForCase(c);
+      if (!c || !user) continue;
+      let btn = stripEls.get(caseId);
       if (!btn) {
         btn = document.createElement('button');
         btn.type = 'button';
-        btn.dataset.thumbUser = uid;
         const top = el('span', 'thumb-top');
         const dot = el('span', 'thumb-dot');
         dot.setAttribute('aria-hidden', 'true');
@@ -1132,21 +1176,24 @@
         btn.appendChild(shot);
         btn.appendChild(state);
         btn.addEventListener('click', () => {
-          S.selectedUserId = uid;
-          if (S.focusedUserId) S.focusedUserId = uid;
-          S.zoomedUserId = null;
+          if (!S.windowOrder.includes(caseId)) return;
+          S.selectedCaseId = caseId;
+          if (S.focusedCaseId) S.focusedCaseId = caseId;
+          S.zoomedCaseId = null;
           renderAll();
         });
-        stripEls.set(uid, btn);
+        stripEls.set(caseId, btn);
       }
       btn.className = `thumb u-c${user.colorIndex + 1}`;
+      btn.dataset.thumbCase = caseId;
+      btn.dataset.thumbUser = user.userId;
       const parts = splitName(user.name);
-      const selected = S.selectedUserId === uid;
-      btn.querySelector('.thumb-label').textContent = `${pad2(user.order + 1)} ${parts.short}${selected ? ' · 已选' : ''}`;
-      const c = user.caseId ? S.cases.get(user.caseId) : null;
-      const obs = c && c.obs ? c.obs : null;
+      const multi = mustCountForUser(user.userId) > 1;
+      const selected = S.selectedCaseId === caseId;
+      btn.querySelector('.thumb-label').textContent = `${pad2(user.order + 1)} ${parts.short}${multi ? ` · ${caseId}` : ''}${selected ? ' · 已选' : ''}`;
+      const obs = c.obs || null;
       const src = frameSrc(obs);
-      const failed = !!(c && c.imgState && c.imgState.src === src && c.imgState.status === 'error');
+      const failed = !!(c.imgState && c.imgState.src === src && c.imgState.status === 'error');
       const wantImg = !!(obs && obs.app_state === 'open' && obs.screenshot && !failed);
       const shot = btn.querySelector('.thumb-shot');
       if (wantImg) {
@@ -1159,7 +1206,7 @@
           shot.dataset.src = src;
         }
       } else {
-        const emptyText = c && c.started ? '等待画面' : (S.runFinished ? '未运行' : '等待');
+        const emptyText = c.started ? '等待画面' : (S.runFinished ? '未运行' : '等待');
         let span = shot.querySelector('.thumb-shot-empty');
         if (shot.dataset.src !== '' || !span) {
           shot.textContent = '';
@@ -1169,7 +1216,7 @@
         }
         span.textContent = emptyText;
       }
-      const info = windowStateInfo(user, c);
+      const info = windowStateInfo(c);
       btn.querySelector('.thumb-state').textContent = info.stateText;
       btn.setAttribute('aria-pressed', String(selected));
       strip.appendChild(btn);
@@ -1222,8 +1269,9 @@
       head.appendChild(el('span', '', `${pad2(u.order + 1)} ${u.name}`));
       head.appendChild(el('span', 'plan-pill', u.userId));
       li.appendChild(head);
-      const c = u.caseId ? S.cases.get(u.caseId) : null;
-      li.appendChild(el('div', 'plan-item-goal', c ? (c.goal || c.title || '等待任务') : '等待分配任务'));
+      const mine = [...S.cases.values()].filter((c) => c.userId === uid);
+      const goals = mine.map((c) => `${c.caseId}${c.scope === 'explore' ? '（探索）' : ''}：${c.goal || c.title || ''}`).join('；');
+      li.appendChild(el('div', 'plan-item-goal', goals || '等待分配任务'));
       ul.appendChild(li);
     }
     usersSec.appendChild(ul);
@@ -1289,20 +1337,22 @@
 
   function renderTraceDrawer() {
     if (!S.traceOpen) return;
-    const uid = S.traceUserId;
-    const user = uid ? S.users.get(uid) : null;
+    const caseId = S.traceCaseId;
+    const c = caseId ? S.cases.get(caseId) : null;
+    const user = c ? identityForCase(c) : null;
     const parts = user ? splitName(user.name) : { short: '' };
-    $('#trace-title').textContent = user ? `${pad2(user.order + 1)} ${parts.short} 的操作轨迹` : '操作轨迹';
+    const multi = user ? mustCountForUser(user.userId) > 1 : false;
+    $('#trace-title').textContent = (c && user)
+      ? `${pad2(user.order + 1)} ${parts.short}${multi ? ` · ${caseId}` : ''} 的操作轨迹`
+      : '操作轨迹';
     $('#btn-trace-close').textContent = S.replayMode ? '关闭' : '返回实时';
     const body = $('#trace-body');
     body.textContent = '';
-    if (!user) {
+    if (!c || !user) {
       body.appendChild(el('p', 'trace-empty', '暂无操作记录'));
       return;
     }
-    const caseIds = new Set();
-    for (const c of S.cases.values()) if (c.userId === uid) caseIds.add(c.caseId);
-    const events = S.events.filter((ev) => ev && ev.case_id && caseIds.has(ev.case_id));
+    const events = S.events.filter((ev) => ev && ev.case_id === caseId);
     if (!events.length) {
       body.appendChild(el('p', 'trace-empty', '暂无操作记录'));
       return;
@@ -1346,10 +1396,10 @@
     }
   }
 
-  function openTrace(uid) {
-    if (!uid || !S.users.has(uid)) return;
+  function openTrace(caseId) {
+    if (!caseId || !S.cases.has(caseId) || !S.windowOrder.includes(caseId)) return;
     S.traceOpen = true;
-    S.traceUserId = uid;
+    S.traceCaseId = caseId;
     S.traceTrigger = document.activeElement;
     $('#trace-drawer').hidden = false;
     $('#trace-scrim').hidden = false;
@@ -1363,39 +1413,39 @@
     S.traceOpen = false;
     $('#trace-drawer').hidden = true;
     $('#trace-scrim').hidden = true;
-    const target = S.traceTrigger && document.contains(S.traceTrigger) ? S.traceTrigger : windowEl(S.selectedUserId);
+    const target = S.traceTrigger && document.contains(S.traceTrigger) ? S.traceTrigger : windowEl(S.selectedCaseId);
     if (target && typeof target.focus === 'function') target.focus();
     S.traceTrigger = null;
   }
 
-  function selectUser(uid) {
-    if (!S.users.has(uid)) return;
-    S.selectedUserId = uid;
-    if (S.focusedUserId) S.focusedUserId = uid;
-    S.zoomedUserId = null;
+  function selectCase(caseId) {
+    if (!S.windowOrder.includes(caseId)) return;
+    S.selectedCaseId = caseId;
+    if (S.focusedCaseId) S.focusedCaseId = caseId;
+    S.zoomedCaseId = null;
     renderAll();
   }
 
-  function focusUser(uid) {
-    if (!S.users.has(uid)) return;
-    S.selectedUserId = uid;
-    S.focusedUserId = uid;
-    S.zoomedUserId = null;
+  function focusCase(caseId) {
+    if (!S.windowOrder.includes(caseId)) return;
+    S.selectedCaseId = caseId;
+    S.focusedCaseId = caseId;
+    S.zoomedCaseId = null;
     renderAll();
   }
 
   function clearFocus() {
-    if (!S.focusedUserId) return;
-    S.focusedUserId = null;
-    S.zoomedUserId = null;
+    if (!S.focusedCaseId) return;
+    S.focusedCaseId = null;
+    S.zoomedCaseId = null;
     renderAll();
-    const win = windowEl(S.selectedUserId);
+    const win = windowEl(S.selectedCaseId);
     if (win && typeof win.focus === 'function') win.focus({ preventScroll: true });
   }
 
-  function toggleZoom(uid) {
-    if (S.focusedUserId !== uid) return;
-    S.zoomedUserId = S.zoomedUserId === uid ? null : uid;
+  function toggleZoom(caseId) {
+    if (S.focusedCaseId !== caseId) return;
+    S.zoomedCaseId = S.zoomedCaseId === caseId ? null : caseId;
     renderAll();
   }
 
@@ -1876,15 +1926,13 @@
     }
     $('#btn-overview').addEventListener('click', clearFocus);
     $('#btn-focus').addEventListener('click', () => {
-      if (S.selectedUserId) focusUser(S.selectedUserId);
+      if (S.selectedCaseId) focusCase(S.selectedCaseId);
     });
     $('#btn-trace').addEventListener('click', () => {
-      if (S.selectedUserId) openTrace(S.selectedUserId);
+      if (S.selectedCaseId) openTrace(S.selectedCaseId);
     });
     $('#btn-stop-user').addEventListener('click', () => {
-      const u = S.selectedUserId ? S.users.get(S.selectedUserId) : null;
-      const c = u && u.caseId ? S.cases.get(u.caseId) : null;
-      if (c) requestStop(c.caseId);
+      if (S.selectedCaseId && S.cases.has(S.selectedCaseId)) requestStop(S.selectedCaseId);
     });
     $('#btn-stop-all').addEventListener('click', () => requestStop(null));
     $('#btn-motion').addEventListener('click', () => {
@@ -1914,7 +1962,7 @@
       }
       const planDlg = $('#plan-dialog');
       if (planDlg && planDlg.open) return;
-      if (S.focusedUserId) {
+      if (S.focusedCaseId) {
         event.preventDefault();
         clearFocus();
       }
