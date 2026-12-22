@@ -181,3 +181,49 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
   `test_live_t066_page_key_change_reveals_authority_snapshot_early`；
   `tests/web/live_stub_server.py` 增加可选 `sample_root` 以提供真实样例文件。
   既有 T-062/R2/R9 断言已更新为“停留后接替”语义。
+
+
+## T-069 增补（T-030R3 R11：过滤缩放/错位 CDP screencast 活动帧）
+
+- 背景：T-030R3 预验运行 `r-20261222T135912Z-2e33`（N-02 第 5 步点击
+  「采购 茶叶」）中，`live/frames/N-02/f-000009.jpg`（1280×800，11309 bytes，
+  明显小于相邻 ~21KB）页面内容被缩到左上约半幅，橙色指针与点击涟漪落在空白
+  区域；该异常活动帧被实况显示约 503ms（10.40–10.80s 约 11 帧，10.84s 恢复），
+  与正常 1280×800 的 `evidence/N-02/step-0005.png` 内容比例不一致（事件
+  seq 78–81：action → frame f-000008 → frame f-000009 → observation）。
+  根因是 Chrome `Page.screencastFrame` 的 `metadata.pageScaleFactor` 瞬时
+  非 1（或 `deviceWidth/deviceHeight` 与视口不一致）导致该帧按缩放渲染。
+- 执行器过滤（`tapjury/web/executor.py`）：`_on_screencast_frame()` 对所有帧
+  先发送 `Page.screencastFrameAck`；`_save_screencast_frame()` 在保存/去重/
+  节流/回调之前检查 `params["metadata"]`（dict 时）：
+  - `pageScaleFactor` 存在时必须为有限数值且 `abs(v - 1.0) <= 0.01`，否则丢弃；
+  - `deviceWidth`/`deviceHeight` 存在时必须为正有限数值且与当前会话视口
+    `self._viewport_w × self._viewport_h`（默认 1280×800，±0.5px）一致，否则丢弃；
+  - `offsetTop`/`scrollOffsetX`/`scrollOffsetY` 忽略（避免误杀滚动帧）；
+  - metadata 或字段缺失/`None` 时兼容接受，但存在即严格校验；
+  - 额外解析 JPEG SOF（SOF0–SOF15，排除 DHT/JPG/DAC）实际宽高，与视口不一致
+    也丢弃（无法解析 SOF 时兼容接受）。
+  被丢弃帧不写文件、不回调、不增加 `_frame_saved`，不更新
+  `_frame_last_bytes`/`_frame_last_saved_mono`，并累计 `_frames_skipped` 与
+  `_frames_skipped_reasons`；正常帧的去重/200ms 节流/400 帧上限/回调不变。
+- 实况页防御（`web/live/live.js`）：活动帧 `new Image()` 预加载 `onload` 后
+  校验 `naturalWidth/naturalHeight` 与期望视口（当前 open observation 视口，
+  缺省 1280×800）误差 ≤2%（至少 1px）；不符则按加载失败处理
+  （`rejectFramePreload()` 保留现画面/已折叠 observation 回退，不推进帧
+  序号/计数/时序属性）；`S.hasFrames` 改为在 `commitFrameDisplay()` 实际
+  显示帧时才置位。同尺寸但内容缩放的 R11 帧依赖执行器 metadata 过滤，不由
+  前端尺寸校验兜底。
+- 测试：`tests/web/test_web_executor.py` 新增
+  `test_screencast_frame_metadata_filter_drops_bad_frames_unit` 与
+  `test_screencast_frame_missing_metadata_compatible_and_viewport_follows_session_unit`
+  （scale 0.5/0.75/1.2、deviceWidth/Height 640×400/1024/600、非法值、SOF
+  640×400 丢弃且仍 Ack；缺失 metadata/空 dict/仅滚动字段兼容；跳过不污染
+  序号/去重/节流，随后正常帧立即保存；视口跟随 `_viewport_w/_viewport_h`），
+  并在真实 Chrome 活动帧用例断言正常采集 `_frames_skipped == 0`。
+  `tests/web/test_live_page.py` 新增
+  `test_live_t069_mismatched_frame_dimensions_rejected_keep_previous_picture`
+  （640×400 帧被拒、原快照/原有效帧保留、计数/时序/徽标不变、随后有效帧
+  正常显示）；`tests/web/live_stub_server.py` 将占位 JPEG 改为真实 1280×800
+  （新增 `_SHOT_JPG_SMALL` 640×400 供 `small-*` 用例）。
+  验收：`TAPJURY_HEADLESS=1 uv run pytest tests/web/test_web_executor.py -q`
+  → 49 passed；`tests/web -q` → 155 passed, 1 skipped。

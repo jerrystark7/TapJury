@@ -213,6 +213,22 @@
   `TAPJURY_LIVE_TESTS=1` 且设置 `JEV_API_KEY` 时运行。完整核对结论、实测数据与
   残余边界见 `docs/web/cursor-and-jev.md`。
 
+## 活动帧过滤（T-069，修复 T-030R3 R11）
+
+- CDP `Page.screencastFrame` 收到帧后始终先 Ack；`_save_screencast_frame`
+  在保存前校验 `metadata`：`pageScaleFactor` 存在时须为 1±0.01，
+  `deviceWidth/deviceHeight` 存在时须与当前会话视口（`_viewport_w`/`_viewport_h`，
+  默认 1280×800）一致，`offsetTop`/`scrollOffsetX/Y` 不限制；metadata 或字段
+  缺失/`None` 兼容接受，存在即严格校验。另解析 JPEG SOF 实际宽高，与视口
+  不一致同样丢弃。被丢弃帧不落盘、不回调、不推进 `_frame_saved`、不更新
+  去重/节流状态，累计 `_frames_skipped` 与原因 `_frames_skipped_reasons`，
+  保证活动帧与步骤快照/指针/涟漪保持同一比例坐标；正常帧行为不变。
+  实况页 `web/live/live.js` 另对预加载活动帧做视口尺寸校验（不符则保留现画面）。
+- 测试：`tests/web/test_web_executor.py` 新增 metadata/SOF 过滤单测（Ack
+  仍发送、跳过帧不污染序号/去重/节流、缺失 metadata 兼容、视口跟随会话）；
+  `tests/web/test_live_page.py` 新增前端尺寸防御用例。完整说明与 R11 证据见
+  `docs/web/live-b1-b4.md` 的 T-069 增补。
+
 ## 验证
 
 ```bash

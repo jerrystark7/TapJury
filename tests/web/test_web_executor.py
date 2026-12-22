@@ -1500,6 +1500,7 @@ def test_activity_frames_real_chrome_files_timing_and_static_dedupe(server, tmp_
         session.act(Action(type="wait"), 3)
         session.act(Action(type="wait"), 4)
         assert len(static_frames) == baseline, f"static wait produced repeated frames: {static_frames}"
+        assert session._frames_skipped == 0, session._frames_skipped_reasons
     assert not list((static_dir / "evidence").rglob("*.jpg"))
     assert not list((static_dir / "browser").rglob("*.jpg"))
 
@@ -1517,6 +1518,7 @@ def test_activity_frames_real_chrome_files_timing_and_static_dedupe(server, tmp_
         session.observe(0)
         for step in range(1, 6):
             session.act(Action(type="wait"), step)
+        assert session._frames_skipped == 0, session._frames_skipped_reasons
     assert len(frames) >= 2, f"expected >=2 activity frames, got {frames}"
     assert all(magic == b"\xff\xd8" for *_rest, magic in frames)
     rels = [rel for _case, rel, _ts, _magic in frames]
@@ -1637,3 +1639,254 @@ def test_web_executor_on_frame_must_be_callable_unit(tmp_path):
     target = Target(name="本地测试页", entry="http://127.0.0.1:8765/", version="A", platform="web")
     with pytest.raises(WebExecutorError):
         WebExecutor(tmp_path, target, on_frame="not-callable")  # type: ignore[arg-type]
+
+
+# ---------------------- T-069 (T-030R3 R11): screencast frame metadata guard
+
+def _fake_screencast_jpeg(width: int, height: int, *, tag: bytes = b"") -> bytes:
+    """Synthetic JPEG header with a real SOF0 geometry (parser-level unit)."""
+    sof = (
+        b"\xff\xc0"
+        + (17).to_bytes(2, "big")
+        + b"\x08"
+        + height.to_bytes(2, "big")
+        + width.to_bytes(2, "big")
+        + b"\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01"
+    )
+    return b"\xff\xd8" + sof + tag + b"\xff\xd9"
+
+
+_NORMAL_FRAME_META = {
+    "offsetTop": 0,
+    "pageScaleFactor": 1,
+    "deviceWidth": 1280,
+    "deviceHeight": 800,
+    "scrollOffsetX": 0,
+    "scrollOffsetY": 0,
+}
+
+
+class _FakeScreencastCDP:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict]] = []
+
+    def send(self, method, params):
+        self.sent.append((method, params))
+
+
+def _screencast_params(
+    raw: bytes,
+    *,
+    metadata: dict | None = None,
+    include_metadata: bool = True,
+    session_id: int = 7,
+) -> dict:
+    params = {
+        "data": base64.b64encode(raw).decode("ascii"),
+        "sessionId": session_id,
+    }
+    if include_metadata:
+        params["metadata"] = metadata if metadata is not None else dict(_NORMAL_FRAME_META)
+    return params
+
+
+def _make_unit_session(tmp_path: Path, run_name: str, case_id: str, frames: list):
+    target = Target(name="本地测试页", entry="http://127.0.0.1:8765/", version="A", platform="web")
+    run_dir = tmp_path / run_name
+    session = WebSession(
+        run_dir=run_dir,
+        target=target,
+        case_id=case_id,
+        on_frame=lambda c, r, t: frames.append((c, r, t)),
+    )
+    return session, run_dir
+
+
+def test_screencast_frame_metadata_filter_drops_bad_frames_unit(tmp_path):
+    from tapjury.web.executor import (
+        _jpeg_sof_dimensions,
+        _screencast_metadata_reject_reason,
+    )
+
+    assert _jpeg_sof_dimensions(_fake_screencast_jpeg(1280, 800)) == (1280, 800)
+    assert _jpeg_sof_dimensions(_fake_screencast_jpeg(640, 400)) == (640, 400)
+    # Progressive JPEG (SOF2) carries the same geometry fields.
+    prog = bytearray(_fake_screencast_jpeg(1280, 800))
+    prog[3] = 0xC2
+    assert _jpeg_sof_dimensions(bytes(prog)) == (1280, 800)
+    assert _jpeg_sof_dimensions(b"\xff\xd8\xff\xd9") is None
+    assert _jpeg_sof_dimensions(b"not-a-jpeg") is None
+    assert _screencast_metadata_reject_reason(_NORMAL_FRAME_META, 1280, 800) is None
+    assert _screencast_metadata_reject_reason(None, 1280, 800) is None
+    assert _screencast_metadata_reject_reason({}, 1280, 800) is None
+    assert _screencast_metadata_reject_reason({"pageScaleFactor": 0.5}, 1280, 800) == "page_scale_factor"
+    assert _screencast_metadata_reject_reason({"pageScaleFactor": 0.995}, 1280, 800) is None
+    assert _screencast_metadata_reject_reason({"pageScaleFactor": 1.005}, 1280, 800) is None
+    assert _screencast_metadata_reject_reason({"pageScaleFactor": 1.02}, 1280, 800) == "page_scale_factor"
+    assert _screencast_metadata_reject_reason({"deviceWidth": 640}, 1280, 800) == "deviceWidth"
+    assert _screencast_metadata_reject_reason({"deviceHeight": 400}, 1280, 800) == "deviceHeight"
+
+    frames: list[tuple[str, str, int]] = []
+    session, run_dir = _make_unit_session(tmp_path, "run-filter", "F-69", frames)
+    cdp = _FakeScreencastCDP()
+    session._cdp = cdp
+    try:
+        bad_cases: list[tuple[bytes, dict]] = [
+            # R11 evidence shape: page content rendered at 0.5 scale.
+            (_fake_screencast_jpeg(1280, 800, tag=b"r11"), {**_NORMAL_FRAME_META, "pageScaleFactor": 0.5}),
+            (_fake_screencast_jpeg(1280, 800, tag=b"a"), {**_NORMAL_FRAME_META, "pageScaleFactor": 0.75}),
+            (_fake_screencast_jpeg(1280, 800, tag=b"b"), {**_NORMAL_FRAME_META, "pageScaleFactor": 1.2}),
+            (_fake_screencast_jpeg(1280, 800, tag=b"c"), {"pageScaleFactor": 1, "deviceWidth": 640, "deviceHeight": 400}),
+            (_fake_screencast_jpeg(1280, 800, tag=b"d"), {**_NORMAL_FRAME_META, "deviceWidth": 1024}),
+            (_fake_screencast_jpeg(1280, 800, tag=b"e"), {**_NORMAL_FRAME_META, "deviceHeight": 600}),
+            (_fake_screencast_jpeg(1280, 800, tag=b"f"), {**_NORMAL_FRAME_META, "pageScaleFactor": "zoom"}),
+            (_fake_screencast_jpeg(1280, 800, tag=b"g"), {**_NORMAL_FRAME_META, "deviceWidth": 0}),
+            # Same-size JPEG but metadata valid; the decoded SOF size is wrong.
+            (_fake_screencast_jpeg(640, 400, tag=b"h"), dict(_NORMAL_FRAME_META)),
+        ]
+        for index, (raw, meta) in enumerate(bad_cases, start=1):
+            before = len(cdp.sent)
+            session._on_screencast_frame(
+                cdp, _screencast_params(raw, metadata=meta, session_id=100 + index)
+            )
+            # Chrome must still receive the Ack or it stops sending frames.
+            assert cdp.sent[before:] == [
+                ("Page.screencastFrameAck", {"sessionId": 100 + index})
+            ], (index, meta)
+        assert frames == [], frames
+        assert session._frame_saved == 0
+        assert session._frame_last_bytes is None
+        assert session._frame_last_saved_mono == 0.0
+        assert session._frames_skipped == len(bad_cases)
+        assert sum(session._frames_skipped_reasons.values()) == len(bad_cases)
+        assert session._frames_skipped_reasons.get("page_scale_factor") == 4
+        assert session._frames_skipped_reasons.get("jpeg_dimensions") == 1
+        assert not (run_dir / "live" / "frames" / "F-69").exists()
+
+        # A normal frame saves immediately after the skipped frames: skips did
+        # not advance the sequence, consume throttle time or pollute dedupe.
+        raw1 = _fake_screencast_jpeg(1280, 800, tag=b"normal-1")
+        session._on_screencast_frame(cdp, _screencast_params(raw1, session_id=201))
+        assert len(frames) == 1, frames
+        assert frames[0][0] == "F-69"
+        assert frames[0][1] == "live/frames/F-69/f-000001.jpg"
+        assert session._frame_saved == 1
+        assert session._frame_last_bytes == raw1
+        saved_path = run_dir / "live" / "frames" / "F-69" / "f-000001.jpg"
+        assert saved_path.is_file() and saved_path.read_bytes() == raw1
+        stamp_after_normal = session._frame_last_saved_mono
+        assert stamp_after_normal > 0.0
+
+        # A skipped frame in between leaves dedupe/throttle state untouched.
+        raw2 = _fake_screencast_jpeg(1280, 800, tag=b"normal-2")
+        session._on_screencast_frame(
+            cdp,
+            _screencast_params(raw2, metadata={**_NORMAL_FRAME_META, "pageScaleFactor": 0.5}, session_id=202),
+        )
+        assert session._frame_saved == 1
+        assert session._frame_last_bytes == raw1
+        assert session._frame_last_saved_mono == stamp_after_normal
+        assert len(frames) == 1
+        assert session._frames_skipped == len(bad_cases) + 1
+
+        # Bypass only the 200ms throttle timer to prove the dedupe state is
+        # preserved: the previously saved bytes are still dropped as a repeat.
+        session._frame_last_saved_mono = 0.0
+        session._on_screencast_frame(cdp, _screencast_params(raw1, session_id=203))
+        assert session._frame_saved == 1 and len(frames) == 1
+
+        # The next distinct normal frame saves promptly as sequence 2.
+        session._on_screencast_frame(cdp, _screencast_params(raw2, session_id=204))
+        assert session._frame_saved == 2 and len(frames) == 2
+        assert frames[1][1] == "live/frames/F-69/f-000002.jpg"
+        assert (run_dir / "live" / "frames" / "F-69" / "f-000002.jpg").read_bytes() == raw2
+
+        # Direct _save_screencast_frame calls get the same guard.
+        before_skips = session._frames_skipped
+        session._save_screencast_frame(
+            _screencast_params(
+                _fake_screencast_jpeg(1280, 800, tag=b"direct"),
+                metadata={**_NORMAL_FRAME_META, "pageScaleFactor": 0.5},
+            ),
+            int(time.time() * 1000),
+        )
+        assert session._frames_skipped == before_skips + 1
+        assert session._frame_saved == 2 and len(frames) == 2
+    finally:
+        session._cdp = None
+        session.close()
+
+
+def test_screencast_frame_missing_metadata_compatible_and_viewport_follows_session_unit(tmp_path):
+    frames: list[tuple[str, str, int]] = []
+    session, run_dir = _make_unit_session(tmp_path, "run-compat", "F-70", frames)
+    cdp = _FakeScreencastCDP()
+    session._cdp = cdp
+    try:
+        # Metadata missing entirely / empty dict / only scroll fields: accepted.
+        raw1 = _fake_screencast_jpeg(1280, 800, tag=b"m1")
+        session._on_screencast_frame(
+            cdp, _screencast_params(raw1, include_metadata=False, session_id=301)
+        )
+        raw2 = _fake_screencast_jpeg(1280, 800, tag=b"m2")
+        session._frame_last_saved_mono = 0.0
+        session._on_screencast_frame(cdp, _screencast_params(raw2, metadata={}, session_id=302))
+        raw3 = _fake_screencast_jpeg(1280, 800, tag=b"m3")
+        session._frame_last_saved_mono = 0.0
+        session._on_screencast_frame(
+            cdp,
+            _screencast_params(
+                raw3,
+                metadata={
+                    "offsetTop": 24,
+                    "scrollOffsetX": 0,
+                    "scrollOffsetY": 240,
+                },
+                session_id=303,
+            ),
+        )
+        assert [rel for _case, rel, _ts in frames] == [
+            "live/frames/F-70/f-000001.jpg",
+            "live/frames/F-70/f-000002.jpg",
+            "live/frames/F-70/f-000003.jpg",
+        ]
+        assert session._frames_skipped == 0
+        assert session._frame_saved == 3
+        assert all((run_dir / rel).is_file() for _case, rel, _ts in frames)
+
+        # The expected viewport follows the session's current viewport.
+        session._viewport_w, session._viewport_h = 1024, 768
+        session._frame_last_saved_mono = 0.0
+        session._on_screencast_frame(
+            cdp,
+            _screencast_params(
+                _fake_screencast_jpeg(1280, 800, tag=b"old-vp"),
+                metadata=dict(_NORMAL_FRAME_META),
+                session_id=304,
+            ),
+        )
+        assert session._frames_skipped == 1
+        assert session._frame_saved == 3
+        session._frame_last_saved_mono = 0.0
+        raw4 = _fake_screencast_jpeg(1024, 768, tag=b"new-vp")
+        session._on_screencast_frame(
+            cdp,
+            _screencast_params(
+                raw4,
+                metadata={
+                    "pageScaleFactor": 1,
+                    "deviceWidth": 1024,
+                    "deviceHeight": 768,
+                    "offsetTop": 0,
+                    "scrollOffsetX": 0,
+                    "scrollOffsetY": 0,
+                },
+                session_id=305,
+            ),
+        )
+        assert session._frame_saved == 4
+        assert frames[-1][1] == "live/frames/F-70/f-000004.jpg"
+        assert (run_dir / "live" / "frames" / "F-70" / "f-000004.jpg").read_bytes() == raw4
+    finally:
+        session._cdp = None
+        session.close()
