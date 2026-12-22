@@ -1,6 +1,7 @@
 """Shared fixtures for TapJury CLI unit tests (非实机证据 / NOT real-device evidence)."""
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -20,6 +21,13 @@ ENV_NAMES = (
     "ANTHROPIC_MODEL",
     "TAPJURY_LLM_TIMEOUT",
 )
+
+# Snapshot taken before the autouse fixture clears the LLM environment. Only
+# the explicitly gated real-model e2e test (TAPJURY_LIVE_TESTS=1) restores
+# these values; every other CLI test keeps the isolated empty environment.
+ORIGINAL_LLM_ENV: dict[str, str] = {
+    name: os.environ[name] for name in ENV_NAMES if name in os.environ
+}
 
 
 @pytest.fixture(autouse=True)

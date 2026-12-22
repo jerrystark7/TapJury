@@ -26,7 +26,16 @@ from cli_fakes import (
 from tapjury import cli
 from tapjury.shared.models import Plan
 
-SUMMARY_KEYS = {"run_id", "run_dir", "report_json", "report_md", "counts", "exit_code"}
+SUMMARY_KEYS = {
+    "run_id",
+    "run_dir",
+    "report_json",
+    "report_md",
+    "counts",
+    "exit_code",
+    "live_url",
+    "report_url",
+}
 
 
 def _install_fake_reports(
@@ -192,6 +201,46 @@ def test_retest_derives_plan_calls_report_and_leaves_original_bytes_untouched(
     assert sorted(p.name for p in (tmp_path / "runs").iterdir()) == ["r-orig", "r-retest"]
 
 
+def test_retest_rejects_runs_dir_equal_to_or_inside_original_run_m02(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    original_dir, harness, recorder, _ = _setup_original_run(tmp_path, monkeypatch)
+    capsys.readouterr()
+    original_manifest = file_manifest(original_dir)
+    original_tree = sorted(
+        str(path.relative_to(original_dir)) for path in original_dir.rglob("*")
+    )
+    calls_before = len(harness.calls)
+    retest_calls_before = list(recorder.retest_calls)
+    nested_runs_dir = original_dir / "nested" / "runs"
+    textual_self = original_dir / ".." / original_dir.name
+
+    for runs_dir in (original_dir, nested_runs_dir, textual_self):
+        code = cli.main(
+            _retest_args(
+                original_dir,
+                cases=["N-03"],
+                runs_dir=runs_dir,
+                run_id="r-should-not-exist",
+            )
+        )
+        captured = capsys.readouterr()
+        assert code == 3
+        assert "--runs-dir" in captured.err and "原运行目录" in captured.err
+        assert not (original_dir / "r-should-not-exist").exists()
+        assert not nested_runs_dir.exists()
+
+    # Rejected before run_plan / report builder and without touching the original run.
+    assert len(harness.calls) == calls_before
+    assert recorder.retest_calls == retest_calls_before
+    assert file_manifest(original_dir) == original_manifest
+    assert sorted(
+        str(path.relative_to(original_dir)) for path in original_dir.rglob("*")
+    ) == original_tree
+
+
 def test_retest_json_summary_fields_and_entry_override(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -225,6 +274,8 @@ def test_retest_json_summary_fields_and_entry_override(
     assert summary["report_json"] == str(new_dir / "report.json")
     assert summary["report_md"] == str(new_dir / "report.md")
     assert summary["exit_code"] == 0
+    assert summary["live_url"] is None
+    assert summary["report_url"] is None
     assert summary["counts"] == {
         "must_total": 1,
         "attempted": 1,

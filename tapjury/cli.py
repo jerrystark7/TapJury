@@ -1,33 +1,51 @@
-"""TapJury unified CLI (T-007).
+"""TapJury unified CLI (T-007 + T-017 live web additions).
 
-Implements docs/contracts.md sections 9-12:
+Implements docs/contracts.md sections 9-12 and docs/contracts-live.md section 8:
 
 - ``run``, ``retest``, ``report``, ``handle``, ``stop``, ``status``,
-  ``--version`` and ``--help``;
+  ``serve``, ``--version`` and ``--help``;
+- ``tapjury serve`` forwards to ``tapjury.server.app.run_server`` with the
+  contract defaults/exit codes;
+- ``run --live`` / ``retest --live`` ensure a healthy local service (starting
+  ``tapjury serve`` in the background when needed), print ``run_id``,
+  ``live_url`` and ``report_url`` immediately, stream one-line per-user
+  progress from ``live/events.jsonl`` while polling the run API, and derive the
+  exit code from the final report counts (closing any server they started);
 - default ``--runs-dir .tapjury/runs``;
 - exit codes 0 / 1 / 2 / 3 / 4 for ``run`` and ``retest`` (0 for successful
-  other subcommands, 3 for usage/target errors);
+  other subcommands, 3 for usage/target errors, 3/4 for serve parameter/bind errors);
 - SIGINT is equivalent to ``stop_all`` and still produces a report;
-- ``tapjury.report.build`` and ``tapjury.web`` are imported lazily so that the
-  CLI, its unit tests and the rest of the package work while those modules are
-  absent (or replaced by test doubles).
+- ``tapjury.report.build``, ``tapjury.web`` and ``tapjury.server.app`` are
+  imported lazily so that the CLI, its unit tests and the rest of the package
+  work while those modules are absent (or replaced by test doubles).
 """
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import secrets
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
 from tapjury import __version__
+from tapjury.shared.live import (
+    DEFAULT_SERVER_HOST,
+    DEFAULT_SERVER_PORT,
+    read_events,
+)
 from tapjury.shared.models import Plan, PlanError, Scope
-from tapjury.shared.paths import RunPaths, utc_now
+from tapjury.shared.paths import RunPaths, is_safe_run_id, utc_now
 
 DEFAULT_RUNS_DIR = ".tapjury/runs"
 DEFAULT_MAX_STEPS = 20
@@ -40,6 +58,15 @@ COUNT_KEYS = (
     "blocked",
     "not_run",
 )
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_LIVE_REPLAY_DIR = REPO_ROOT / "samples" / "replay-demo"
+LIVE_POLL_INTERVAL = 0.25
+REPORT_POLL_INTERVAL = 0.1
+SERVER_START_TIMEOUT = 5.0
+REPORT_WAIT_TIMEOUT = 5.0
+HEALTH_TIMEOUT = 1.0
+HTTP_TIMEOUT = 10.0
+FINAL_RUN_STATUSES = ("completed", "stopped", "error")
 
 
 class _CliError(Exception):
@@ -72,7 +99,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="command",
         parser_class=_ArgumentParser,
         title="子命令",
-        metavar="{run,retest,report,handle,stop,status}",
+        metavar="{run,retest,report,handle,stop,status,serve}",
     )
 
     run_p = subparsers.add_parser(
@@ -99,6 +126,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_STEPS,
         metavar="N",
         help=f"每个 case 的最大步数（默认 {DEFAULT_MAX_STEPS}）",
+    )
+    run_p.add_argument(
+        "--live",
+        action="store_true",
+        help=(
+            "通过本地 tapjury serve 实况运行：立即输出 run_id、live_url 与 report_url，"
+            "随后打印逐人进度并按报告计数返回退出码（未指定服务时自动在后台启动）"
+        ),
     )
     run_p.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
 
@@ -151,6 +186,14 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=f"每个 case 的最大步数（默认 {DEFAULT_MAX_STEPS}）",
     )
+    retest_p.add_argument(
+        "--live",
+        action="store_true",
+        help=(
+            "通过本地 tapjury serve 发起实况复测：由 --run 目录 basename 取原 run_id，"
+            "立即输出新 run_id、live_url 与 report_url，随后打印逐人进度并按报告计数返回退出码"
+        ),
+    )
     retest_p.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
 
     report_p = subparsers.add_parser(
@@ -192,6 +235,44 @@ def _build_parser() -> argparse.ArgumentParser:
     status_p.add_argument("--run", required=True, metavar="DIR", help="运行目录")
     status_p.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
 
+    serve_p = subparsers.add_parser(
+        "serve",
+        help="启动本地 Web 服务（实况页、报告页与 /api/*）",
+        description=(
+            "启动 TapJury 本地 Web 服务：默认仅绑定 127.0.0.1，提供官网、实况页、报告页与本地 API。"
+        ),
+    )
+    serve_p.add_argument(
+        "--host",
+        default=DEFAULT_SERVER_HOST,
+        metavar="HOST",
+        help=f"监听地址，仅允许回环地址（默认 {DEFAULT_SERVER_HOST}）",
+    )
+    serve_p.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_SERVER_PORT,
+        metavar="PORT",
+        help=f"监听端口（默认 {DEFAULT_SERVER_PORT}）",
+    )
+    serve_p.add_argument(
+        "--runs-dir",
+        default=DEFAULT_RUNS_DIR,
+        metavar="DIR",
+        help=f"运行目录根（默认 {DEFAULT_RUNS_DIR}）",
+    )
+    serve_p.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="显式允许非回环目标 URL（默认仅允许本地回环目标）",
+    )
+    serve_p.add_argument(
+        "--replay-dir",
+        default=str(DEFAULT_LIVE_REPLAY_DIR),
+        metavar="DIR",
+        help="回放快照目录（默认仓库内 samples/replay-demo；传空字符串禁用）",
+    )
+
     return parser
 
 
@@ -217,6 +298,12 @@ def _call_build_retest_report(
     from tapjury.report.build import build_retest_report
 
     return build_retest_report(new_run_dir, original_run_dir)
+
+
+def _call_run_server(**kwargs: Any) -> int:
+    from tapjury.server.app import run_server
+
+    return run_server(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +468,8 @@ def _build_summary(
         "report_md": str(paths.report_md),
         "counts": counts,
         "exit_code": 0,
+        "live_url": None,
+        "report_url": None,
     }
 
 
@@ -507,12 +596,515 @@ def _execute_plan_command(
 
 
 # ---------------------------------------------------------------------------
+# Live web service helpers (tapjury serve + --live)
+# ---------------------------------------------------------------------------
+
+class _TransportError(RuntimeError):
+    """A local TapJury service request could not be completed."""
+
+
+def _http_json(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float = HTTP_TIMEOUT,
+) -> tuple[int, dict[str, Any]]:
+    """Send one local JSON request (proxy env bypassed); return status/body."""
+    data: bytes | None = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    status = 0
+    raw = b""
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            status = int(status)
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        try:
+            raw = exc.read()
+        except Exception:
+            raw = b""
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+        reason = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
+        raise _TransportError(f"{method} {url} 失败：{reason}") from None
+    body: dict[str, Any] = {}
+    if raw:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            body = parsed
+        else:
+            text = raw.decode("utf-8", errors="replace").strip()
+            if text:
+                body = {"error": text[:500]}
+    return status, body
+
+
+def _api_failure_detail(status: int, body: dict[str, Any]) -> str:
+    parts = [f"HTTP {status}"]
+    code = body.get("code")
+    if isinstance(code, str) and code.strip():
+        parts.append(code.strip())
+    detail = "；".join(parts)
+    error = body.get("error")
+    if isinstance(error, str) and error.strip():
+        detail += f"：{error.strip()}"
+    return detail
+
+
+def _live_health(base_url: str, *, timeout: float = HEALTH_TIMEOUT) -> bool:
+    try:
+        status, body = _http_json("GET", base_url + "/api/health", timeout=timeout)
+    except _TransportError:
+        return False
+    return status == 200 and body.get("ok") is True
+
+
+def _spawn_live_server(cmd: list[str]) -> subprocess.Popen[Any]:
+    env = dict(os.environ)
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    return subprocess.Popen(
+        cmd,
+        cwd=str(REPO_ROOT),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+    )
+
+
+def _stop_live_server(proc: Any) -> None:
+    if proc is None:
+        return
+    try:
+        poll = getattr(proc, "poll", None)
+        alive = True if not callable(poll) else poll() is None
+        if not alive:
+            return
+        terminate = getattr(proc, "terminate", None)
+        if callable(terminate):
+            terminate()
+        wait = getattr(proc, "wait", None)
+        if callable(wait):
+            try:
+                wait(timeout=3.0)
+            except TypeError:
+                wait()
+            except subprocess.TimeoutExpired:
+                kill = getattr(proc, "kill", None)
+                if callable(kill):
+                    kill()
+                try:
+                    wait(timeout=3.0)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _live_base_url() -> str:
+    env_url = os.environ.get("TAPJURY_SERVER_URL", "").strip()
+    if env_url:
+        parsed = urllib.parse.urlsplit(env_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise _CliError(f"TAPJURY_SERVER_URL 不是有效的 http(s) 地址：{env_url}")
+        try:
+            parsed.port
+        except ValueError:
+            raise _CliError(f"TAPJURY_SERVER_URL 端口无效：{env_url}") from None
+        return env_url.rstrip("/")
+    port_raw = os.environ.get("TAPJURY_SERVER_PORT", "").strip()
+    if port_raw:
+        try:
+            port = int(port_raw)
+        except ValueError:
+            raise _CliError(f"TAPJURY_SERVER_PORT 不是有效整数：{port_raw}") from None
+        if not 1 <= port <= 65535:
+            raise _CliError(f"TAPJURY_SERVER_PORT 必须在 1-65535 之间：{port_raw}")
+    else:
+        port = DEFAULT_SERVER_PORT
+    return f"http://{DEFAULT_SERVER_HOST}:{port}"
+
+
+def _ensure_live_server(
+    base_url: str,
+    runs_dir_abs: Path,
+    *,
+    allow_remote: bool,
+) -> Any:
+    """Return a spawned server process, or None when an existing server is healthy."""
+    if _live_health(base_url):
+        return None
+    parsed = urllib.parse.urlsplit(base_url)
+    host = parsed.hostname or ""
+    if parsed.scheme != "http" or host not in {"127.0.0.1", "localhost", "::1"}:
+        raise _CliError(
+            f"TapJury 本地服务不可用（{base_url}），且该地址不是可自动启动的本机回环 "
+            "http 地址；请先手动运行 tapjury serve 或设置可用的 TAPJURY_SERVER_URL"
+        )
+    try:
+        port = parsed.port
+    except ValueError:
+        raise _CliError(f"服务地址端口无效：{base_url}") from None
+    if port is None:
+        port = 80
+    if not 1 <= port <= 65535:
+        raise _CliError(f"服务端口无效：{port}")
+    cmd = [
+        sys.executable,
+        "-m",
+        "tapjury",
+        "serve",
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--runs-dir",
+        str(runs_dir_abs),
+    ]
+    if allow_remote:
+        cmd.append("--allow-remote")
+    try:
+        proc = _spawn_live_server(cmd)
+    except Exception as exc:
+        raise _CliError(
+            f"无法启动本地 tapjury serve：{type(exc).__name__}: {exc}"
+        ) from None
+    deadline = time.monotonic() + SERVER_START_TIMEOUT
+    while True:
+        poll = getattr(proc, "poll", None)
+        if callable(poll):
+            try:
+                code = poll()
+            except Exception:
+                code = None
+            if code is not None:
+                raise _CliError(f"本地 tapjury serve 启动失败（退出码 {code}）：{base_url}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if _live_health(base_url, timeout=min(HEALTH_TIMEOUT, max(0.05, remaining))):
+            return proc
+        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+    _stop_live_server(proc)
+    raise _CliError(f"本地 tapjury serve 在 {SERVER_START_TIMEOUT:g} 秒内未就绪：{base_url}")
+
+
+def _full_live_url(base_url: str, value: Any, fallback_path: str) -> str:
+    if isinstance(value, str) and value.strip():
+        candidate = value.strip()
+        if candidate.startswith("http://") or candidate.startswith("https://"):
+            return candidate
+        return base_url.rstrip("/") + "/" + candidate.lstrip("/")
+    return base_url.rstrip("/") + fallback_path
+
+
+def _load_plan_for_live(path: Path) -> tuple[dict[str, Any], Plan]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise PlanError(f"cannot read plan {path}: {exc.strerror or exc}") from None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise PlanError(f"plan is not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise PlanError("plan must be a JSON object")
+    plan = Plan.from_dict(data)
+    plan.validate()
+    if plan.target is None:  # pragma: no cover - validate rejects
+        raise PlanError("target is required")
+    if plan.target.platform != "web":
+        raise PlanError(f"平台 {plan.target.platform!r} 尚未支持/未验证；当前仅支持 web")
+    return data, plan
+
+
+def _reject_runs_dir_inside_original(original_dir: Path, runs_dir: Path) -> None:
+    try:
+        original_resolved = original_dir.resolve()
+        runs_resolved = runs_dir.resolve()
+    except OSError as exc:
+        raise _CliError(f"无法解析路径：{exc}") from None
+    if runs_resolved == original_resolved or runs_resolved.is_relative_to(original_resolved):
+        raise _CliError(
+            f"--runs-dir 不能等于或位于原运行目录内：{runs_dir}（原运行目录 {original_dir}）"
+        )
+
+
+def _live_counts_from_report(report: dict[str, Any] | None) -> dict[str, int] | None:
+    if not isinstance(report, dict):
+        return None
+    raw = report.get("counts")
+    if not isinstance(raw, dict):
+        return None
+    counts: dict[str, int] = {}
+    for key in COUNT_KEYS:
+        if key in raw:
+            value = raw.get(key)
+            if isinstance(value, bool):
+                return None
+            try:
+                counts[key] = int(value)
+            except (TypeError, ValueError):
+                return None
+        else:
+            counts[key] = 0
+    total_results = counts["pass"] + counts["fail"] + counts["blocked"] + counts["not_run"]
+    if counts["must_total"] <= 0 and total_results > 0:
+        counts["must_total"] = total_results
+    if counts["must_total"] < total_results:
+        counts["must_total"] = total_results
+    return counts
+
+
+def _live_exit_code(counts: dict[str, int] | None, run_status: str) -> int:
+    if run_status == "error":
+        return 4
+    if counts is None or counts["must_total"] <= 0:
+        return 4
+    if counts["fail"] > 0:
+        return 1
+    if counts["blocked"] > 0 or counts["not_run"] > 0:
+        return 2
+    if counts["pass"] == counts["must_total"]:
+        return 0
+    return 4
+
+
+def _emit_live_progress_events(
+    run_dir: Path,
+    last_seq: int,
+    stream: Any,
+    last_status: dict[str, tuple[str, str]],
+) -> int:
+    events = read_events(run_dir, since=last_seq)
+    for event in events:
+        seq = event.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq > last_seq:
+            last_seq = seq
+        event_type = event.get("type")
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        case_id = event.get("case_id") or data.get("case_id") or "?"
+        line = ""
+        if event_type == "case_started":
+            user_name = data.get("user_name") or data.get("user_id") or ""
+            title = data.get("title") or ""
+            line = f"[{case_id}] {user_name} 开始：{title}".rstrip("：")
+        elif event_type == "status":
+            state = str(data.get("state") or "")
+            label = str(data.get("label") or state)
+            key = (state, label)
+            if last_status.get(str(case_id)) == key:
+                continue
+            last_status[str(case_id)] = key
+            line = f"[{case_id}] {state or 'status'}：{label}"
+        elif event_type == "verdict":
+            result = str(data.get("result") or "")
+            reason = str(data.get("reason") or "")
+            issue = data.get("issue") if isinstance(data.get("issue"), dict) else None
+            suffix = ""
+            if issue:
+                pri = str(issue.get("priority") or "")
+                title = str(issue.get("title") or "")
+                if pri or title:
+                    suffix = " [" + " ".join(part for part in (pri, title) if part) + "]"
+            line = f"[{case_id}] 结论：{result}{suffix}"
+            if reason:
+                line += f"（{reason}）"
+        if line:
+            print(line, file=stream, flush=True)
+    return last_seq
+
+
+def _fetch_live_report(
+    base_url: str,
+    run_id: str,
+    *,
+    run_status: str,
+) -> dict[str, Any] | None:
+    url = f"{base_url}/api/runs/{urllib.parse.quote(run_id, safe='')}/report"
+    if run_status == "error":
+        try:
+            status, body = _http_json("GET", url, timeout=HTTP_TIMEOUT)
+        except _TransportError as exc:
+            raise _CliError(f"TapJury 服务请求失败：{exc}") from None
+        return body if status == 200 and body else None
+    deadline = time.monotonic() + REPORT_WAIT_TIMEOUT
+    while True:
+        try:
+            status, body = _http_json("GET", url, timeout=HTTP_TIMEOUT)
+        except _TransportError as exc:
+            raise _CliError(f"TapJury 服务请求失败：{exc}") from None
+        if status == 200:
+            return body
+        if status == 404:
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(REPORT_POLL_INTERVAL)
+            continue
+        raise _CliError(f"获取运行报告失败（{_api_failure_detail(status, body)}）")
+
+
+def _poll_live_run(
+    base_url: str,
+    run_id: str,
+    run_dir: Path,
+    *,
+    stream: Any,
+    stop_event: threading.Event,
+) -> tuple[str, dict[str, Any]]:
+    quoted = urllib.parse.quote(run_id, safe="")
+    detail_url = f"{base_url}/api/runs/{quoted}"
+    stop_url = f"{base_url}/api/runs/{quoted}/stop"
+    last_seq = 0
+    last_status: dict[str, tuple[str, str]] = {}
+    stop_sent = False
+    while True:
+        if stop_event.is_set() and not stop_sent:
+            try:
+                status, body = _http_json(
+                    "POST", stop_url, {"case_id": None}, timeout=HTTP_TIMEOUT
+                )
+                if status == 200:
+                    stop_sent = True
+                elif status != 404:
+                    stop_sent = True
+                    print(
+                        f"tapjury: 停止请求失败（{_api_failure_detail(status, body)}）",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except _TransportError as exc:
+                stop_sent = True
+                print(f"tapjury: 停止请求失败：{exc}", file=sys.stderr, flush=True)
+        try:
+            status, detail = _http_json("GET", detail_url, timeout=HTTP_TIMEOUT)
+        except _TransportError as exc:
+            raise _CliError(f"查询运行状态失败：{exc}") from None
+        if status == 404:
+            raise _CliError(f"TapJury 服务找不到运行：{run_id}")
+        if status != 200:
+            raise _CliError(f"查询运行状态失败（{_api_failure_detail(status, detail)}）")
+        last_seq = _emit_live_progress_events(run_dir, last_seq, stream, last_status)
+        run_status = detail.get("status")
+        if not isinstance(run_status, str) or not run_status:
+            raise _CliError("TapJury 服务返回的运行状态缺少 status 字段")
+        if run_status in FINAL_RUN_STATUSES:
+            _emit_live_progress_events(run_dir, last_seq, stream, last_status)
+            return run_status, detail
+        time.sleep(LIVE_POLL_INTERVAL)
+
+
+def _execute_live_request(
+    *,
+    base_url: str,
+    runs_dir: Path,
+    allow_remote: bool,
+    request_path: str,
+    payload: dict[str, Any],
+    as_json: bool,
+) -> int:
+    runs_dir_abs = runs_dir.resolve()
+    proc = _ensure_live_server(base_url, runs_dir_abs, allow_remote=allow_remote)
+    stop_event = threading.Event()
+    restore = _install_sigint_handler(stop_event)
+    stream = sys.stderr if as_json else sys.stdout
+    try:
+        try:
+            status, data = _http_json(
+                "POST", base_url + request_path, payload, timeout=HTTP_TIMEOUT
+            )
+        except _TransportError as exc:
+            raise _CliError(f"TapJury 服务请求失败：{exc}") from None
+        if status not in (200, 201, 202):
+            raise _CliError(
+                f"TapJury 服务拒绝了请求（{_api_failure_detail(status, data)}）"
+            )
+        run_id = data.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise _CliError("TapJury 服务响应缺少 run_id")
+        run_id = run_id.strip()
+        if not is_safe_run_id(run_id):
+            raise _CliError(f"TapJury 服务返回了无效的 run_id：{run_id!r}")
+        live_url = _full_live_url(base_url, data.get("live_url"), f"/live/{run_id}")
+        report_url = _full_live_url(base_url, data.get("report_url"), f"/report/{run_id}")
+        print(f"run_id: {run_id}", file=stream, flush=True)
+        print(f"live_url: {live_url}", file=stream, flush=True)
+        print(f"report_url: {report_url}", file=stream, flush=True)
+
+        run_dir = runs_dir / run_id
+        run_status, _detail = _poll_live_run(
+            base_url, run_id, run_dir, stream=stream, stop_event=stop_event
+        )
+        report = _fetch_live_report(base_url, run_id, run_status=run_status)
+        counts = _live_counts_from_report(report)
+        exit_code = _live_exit_code(counts, run_status)
+        if counts is None:
+            counts = {key: 0 for key in COUNT_KEYS}
+        if report is None:
+            print(
+                "tapjury: 运行结束但未能获取 report（报告可能尚未生成或生成失败）",
+                file=sys.stderr,
+                flush=True,
+            )
+        paths = RunPaths(run_dir)
+        summary = {
+            "run_id": run_id,
+            "run_dir": str(run_dir),
+            "report_json": str(paths.report_json),
+            "report_md": str(paths.report_md),
+            "counts": counts,
+            "exit_code": exit_code,
+            "live_url": live_url,
+            "report_url": report_url,
+        }
+        if as_json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(f"run_id: {summary['run_id']}")
+            print(f"run_dir: {summary['run_dir']}")
+            print(f"report_md: {summary['report_md']}")
+            print(f"report_json: {summary['report_json']}")
+            print(f"report_url: {summary['report_url']}")
+            print(f"live_url: {summary['live_url']}")
+            print("counts: " + " ".join(f"{key}={counts[key]}" for key in COUNT_KEYS))
+        return exit_code
+    finally:
+        restore()
+        _stop_live_server(proc)
+
+
+# ---------------------------------------------------------------------------
 # Subcommands
 # ---------------------------------------------------------------------------
 
 def _cmd_run(args: argparse.Namespace) -> int:
     if args.max_steps < 1:
         raise _CliError("--max-steps 必须为正整数")
+    if getattr(args, "live", False):
+        if args.run_id is not None:
+            raise _CliError("--live 模式下 run_id 由本地服务生成，不能使用 --run-id")
+        plan_doc, plan = _load_plan_for_live(Path(args.plan))
+        return _execute_live_request(
+            base_url=_live_base_url(),
+            runs_dir=Path(args.runs_dir),
+            allow_remote=bool(plan.safety.allow_remote),
+            request_path="/api/runs",
+            payload={"plan": plan_doc},
+            as_json=bool(args.json),
+        )
     return _execute_plan_command(
         Path(args.plan),
         Path(args.runs_dir),
@@ -525,12 +1117,83 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_retest_live(
+    args: argparse.Namespace,
+    original_dir: Path,
+    runs_dir: Path,
+) -> int:
+    raw_cases = args.case if isinstance(args.case, list) else [args.case]
+    requested: list[str] = []
+    for raw in raw_cases:
+        case_id = str(raw).strip()
+        if not case_id:
+            raise _CliError("--case 不能为空")
+        if case_id not in requested:
+            requested.append(case_id)
+    if not requested:  # pragma: no cover - argparse requires --case
+        raise _CliError("至少需要选择一个原计划必测 case")
+    if len(requested) > 1:
+        raise _CliError("--live 每次仅支持一个 --case（服务端每次复测单项）")
+    case_id = requested[0]
+    target_version = str(args.target_version).strip()
+    if not target_version:
+        raise _CliError("--target-version 不能为空")
+    entry: str | None = None
+    if args.entry is not None:
+        entry = str(args.entry).strip()
+        if not entry:
+            raise _CliError("--entry 不能为空")
+    original_run_id = original_dir.resolve().name
+    if not is_safe_run_id(original_run_id):
+        raise _CliError(f"无法从 --run 目录名得到合法 run_id：{original_dir}")
+
+    allow_remote = False
+    plan_path = original_dir / "plan.json"
+    if plan_path.is_file():
+        original_plan = Plan.load(plan_path)
+        try:
+            case = original_plan.case(case_id)
+        except KeyError:
+            raise _CliError(f"--case {case_id} 不在原计划中") from None
+        if case.scope != Scope.MUST.value:
+            raise _CliError(f"--case {case_id} 不是原计划必测（must）case")
+        allow_remote = bool(original_plan.safety.allow_remote)
+        if entry is not None:
+            parsed_entry = urllib.parse.urlsplit(entry)
+            if parsed_entry.scheme not in ("http", "https") or not parsed_entry.hostname:
+                raise _CliError("--entry 必须是 http(s) URL")
+            if parsed_entry.hostname not in {"localhost", "127.0.0.1", "::1"} and not allow_remote:
+                raise _CliError(
+                    "复测入口主机不是本地回环地址；需要原计划显式 allow_remote=true 或使用本地入口"
+                )
+    request_path = f"/api/runs/{urllib.parse.quote(original_run_id, safe='')}/retest"
+    return _execute_live_request(
+        base_url=_live_base_url(),
+        runs_dir=runs_dir,
+        allow_remote=allow_remote,
+        request_path=request_path,
+        payload={
+            "case_id": case_id,
+            "target_version": target_version,
+            "entry": entry,
+        },
+        as_json=bool(args.json),
+    )
+
+
 def _cmd_retest(args: argparse.Namespace) -> int:
     if args.max_steps < 1:
         raise _CliError("--max-steps 必须为正整数")
 
     original_dir = Path(args.run)
     _ensure_dir(original_dir, "原运行目录")
+    runs_dir = Path(args.runs_dir)
+    _reject_runs_dir_inside_original(original_dir, runs_dir)
+    if getattr(args, "live", False):
+        if args.run_id is not None:
+            raise _CliError("--live 模式下新 run_id 由本地服务生成，不能使用 --run-id")
+        return _cmd_retest_live(args, original_dir, runs_dir)
+
     required = (
         ("plan.json", original_dir / "plan.json"),
         ("run.json", original_dir / "run.json"),
@@ -615,7 +1278,7 @@ def _cmd_retest(args: argparse.Namespace) -> int:
         derived.dump(derived_plan_path)
         return _execute_plan_command(
             derived_plan_path,
-            Path(args.runs_dir),
+            runs_dir,
             run_id=args.run_id,
             max_steps=args.max_steps,
             retest_of=retest_of,
@@ -843,6 +1506,18 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    replay = args.replay_dir
+    replay_arg = None if replay in (None, "") else replay
+    return _call_run_server(
+        host=args.host,
+        port=args.port,
+        runs_dir=args.runs_dir,
+        allow_remote=bool(args.allow_remote),
+        replay_dir=replay_arg,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -854,6 +1529,7 @@ _HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
     "handle": _cmd_handle,
     "stop": _cmd_stop,
     "status": _cmd_status,
+    "serve": _cmd_serve,
 }
 
 

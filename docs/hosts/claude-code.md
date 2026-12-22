@@ -1,10 +1,12 @@
 # TapJury × Claude Code 接入说明
 
-> **状态声明：接入说明已准备，各宿主实际调用尚未逐一实测/未验收。**
+> **状态声明**
 >
-> - **已准备**：统一 CLI（`tapjury run/retest/report/handle/stop/status`）、Agent Skill 源文件 `skills/tapjury/SKILL.md`（含 `name`/`description` frontmatter）、本接入说明与可复制安装/撤销命令。
-> - **已在本仓库验证（仅限单元测试，非实机/非宿主实测）**：CLI `--version`/`--help`、子命令参数与退出码行为由 `tests/cli/**` 使用假执行器、假模型、假报告构建器与真实核心 runner 验证；`uv run pytest tests/cli -q` 通过不代表真实 Chrome、真实模型或 Claude Code 宿主已验收。
-> - **未验证/未验收**：Claude Code 宿主对 `.claude/skills/` 的自动发现与触发、Claude Code 在真实会话中按本 Skill 调用 CLI、符号链接安装兼容性、真实 Chrome + 真实模型的端到端 CLI 验收（待 T-004 `tapjury.web` 与 T-006 `tapjury.report.build` 合入后补跑）。每个宿主的实际调用需单独实测并留记录后才可宣称验收。
+> - **已准备**：统一 CLI（`tapjury serve/run/retest/report/handle/stop/status`，含 `run --live` / `retest --live`）、Agent Skill 源文件 `skills/tapjury/SKILL.md`（含 `name`/`description` frontmatter）、本接入说明与可复制安装/撤销命令。
+> - **本仓库已自动验证（非宿主实测）**：`tests/cli/**` 使用本地 stub HTTP 服务、假执行器/假模型/假报告构建器以及真实本地 `tapjury serve`（未配置模型的阻塞路径）验证 `serve` 参数转发与退出码、`run --live` 立即输出 `run_id`/`live_url`/`report_url` 与轮询进度、退出码映射、`retest --live` 请求体、m-02 拒绝规则和后台服务清理；`uv run pytest tests/cli -q` 通过不代表真实 Chrome、真实模型或 Claude Code 宿主已验收。
+> - **真实 Chrome + 真实模型端到端 CLI（非宿主实测）**：2026-12-22 在本机运行 `TAPJURY_LIVE_TESTS=1 uv run pytest tests/cli/test_e2e_pending.py -q` 通过（2 passed，59.83s；真实 Chrome 无头模式 `TAPJURY_HEADLESS=1` + 本机默认模型，本地 `samples/notes-app` 的 `run --live` 与 `retest --live`，含退出码 0/1 与报告/对比生成）。该记录证明 CLI live 流程与本地服务/Chrome/模型可联调，**不等于**该宿主的真实会话实测。
+> - **宿主内实测：未实测**。本机没有在 Claude Code 真实会话中记录到 Skill 自动发现/触发、按 Skill 调用 CLI 或内嵌实况页面的实际调用记录，因此 Claude Code 宿主接入**未实测/未验收**，不能宣称已验收。
+> - **实况页前端说明**：`tapjury serve` 的 `/live/<run_id>` 路由按冻结契约提供实况页静态文件；若候选仓库尚未包含 `web/live/**`，该页面路由可能返回 404。此时 CLI 仍会立即输出 `run_id` 与 `live_url`、持续打印终端逐人进度，并在结束后给出报告链接与结构化结果；不得把页面未就绪当作测试通过或失败。
 
 ## 1. 统一 CLI 调用方式
 
@@ -14,18 +16,48 @@
 uv run tapjury --version
 uv run tapjury --help
 
+# 本地 Web 服务（实况页、报告页与 /api/*）；默认仅绑定回环地址 127.0.0.1:8790
+uv run tapjury serve [--host 127.0.0.1] [--port 8790] [--runs-dir DIR] [--allow-remote] \
+  [--replay-dir samples/replay-demo]
+
+# 实时实况运行（自动检查/拉起本地服务；立即输出 run_id 与可点击地址）
+uv run tapjury run --plan <plan.json> [--runs-dir DIR] --live [--json]
+
+# 非 live 运行（不启动服务，直接调用 runner 与报告构建器）
 uv run tapjury run --plan <plan.json> [--runs-dir DIR] [--run-id ID] [--max-steps N] [--json]
+
+# live 复测（由 --run 目录 basename 取原 run_id，经本地服务创建新运行；每次一个 --case）
+uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <VER> \
+  [--entry URL] [--runs-dir DIR] --live [--json]
+
+# 非 live 复测（可重复 --case；原运行目录不被修改）
 uv run tapjury retest --run <原 run 目录> --case <case_id> [--case <case_id> ...] \
   --target-version <VER> [--entry URL] [--runs-dir DIR] [--run-id ID] [--max-steps N] [--json]
+
 uv run tapjury report --run <run 目录> [--json]
 uv run tapjury handle --run <run 目录> --issue <I-01|U-01> [--undo] [--json]
 uv run tapjury stop   --run <run 目录> [--case <case_id>] [--json]
 uv run tapjury status --run <run 目录> [--json]
 ```
 
-- 退出码（`run`/`retest`）：`0` 全部必测 PASS；`1` 至少一个必测 FAIL；`2` 无 FAIL 但有 BLOCKED/NOT_RUN；`3` 用法/计划/配置错误；`4` 运行期基础设施错误（含报告无法生成）。
-- `--json` 在 `run`/`retest` 完成后输出摘要字段：`run_id`、`run_dir`、`report_json`、`report_md`、`counts`、`exit_code`。
-- 真实行为与判据以 `report.json` 为准；`skills/tapjury/SKILL.md` 指导 Agent 按退出码、报告与 `comparison` 行动。模拟、Mock、dry-run、AI 自述均不能算实机通过。
+### 1.1 `serve` 与 `--live` 行为
+
+- `tapjury serve` 参数：`--host`（仅回环 `127.0.0.1`/`localhost`/`::1`，默认 `127.0.0.1`）、`--port`（默认 `8790`）、`--runs-dir`（默认 `.tapjury/runs`）、`--allow-remote`（仅显式授权非回环目标时使用）、`--replay-dir`（默认仓库内 `samples/replay-demo`）。非回环 `--host` 或参数错误退出码 3，端口绑定失败退出码 4。
+- `--live` 服务基址取 `TAPJURY_SERVER_URL`，否则默认 `http://127.0.0.1:${TAPJURY_SERVER_PORT:-8790}`。CLI 先 `GET /api/health`；不可用时在后台用同一 `--runs-dir` 拉起 `tapjury serve` 并等待最多 5 秒；本次命令自动拉起的服务在运行结束后会被关闭（已在运行的外部服务不受影响）。
+- `run --live` 读取 `--plan` 内容并 `POST /api/runs {"plan": …}`；`retest --live` 由 `--run <目录>` basename 取原 `run_id` 并 `POST /api/runs/<原 run_id>/retest {"case_id","target_version","entry"}`。
+- 请求被受理后 CLI **立即**输出 `run_id`、完整可点击 `live_url`（`{base}/live/<run_id>`）与 `report_url`（`{base}/report/<run_id>`），不等待运行结束；随后轮询 `GET /api/runs/<id>`（≤1 秒）并从 `<runs_dir>/<id>/live/events.jsonl` 输出逐人一行式进度（仅 `case_started`/`status`/`verdict`，不打印任何模型思考或原始输出）；结束后按 `GET /api/runs/<id>/report` 的 `counts` 返回退出码并打印报告路径与 URL。
+- `--json` 摘要字段：`run_id`、`run_dir`、`report_json`、`report_md`、`counts`、`exit_code`、`live_url`、`report_url`（非 live 时后两项为 `null`）；`--live --json` 时 stdout 只输出最终 JSON，即时行与逐人进度写到 stderr。
+- 退出码（`run`/`retest`，含 `--live`）：`0` 全部必测 PASS；`1` 至少一个必测 FAIL；`2` 无 FAIL 但有 BLOCKED/NOT_RUN；`3` 用法/计划/配置/服务错误（含 `--runs-dir` 位于原运行目录内、非回环 `serve --host`）；`4` 运行期基础设施错误（运行 error 且无终态、报告无法生成等）。
+- 实况地址只在本机/有权访问的环境有效；不部署公网、不推送、不发布。真实行为与判据以 `report.json` 为准；模拟、Mock、dry-run、测试替身、AI 自述均不能算实机通过。
+
+### 1.2 宿主内实况流程
+
+1. 启动 `run --live`（或 `retest --live`）后，**第一响应立即**在对话中给出：真实 `run_id`、可点击 `live_url`、结束后的 `report_url`、查看进度与停止方式；不得等结束才发链接。
+2. 运行中可查看：Claude Code 终端/IDE 中展示可点击链接；若运行环境支持内嵌或外部浏览器，可打开同一实况页，否则以终端逐人进度为准。**Claude Code 内嵌实况未实测。** 终端同时输出逐人 `case_started`/`status`/`verdict` 进度；无图形环境仍可读 `--json`/`status`/报告文件。
+3. 可停止：`POST /api/runs/<run_id>/stop`（body `{"case_id": null}` 或 `{"case_id":"N-03"}`）或 `uv run tapjury stop --run <runs_dir>/<run_id> [--case <case_id>]`；停止后不再发起新动作，已成立结果保留，未完成记 BLOCKED/NOT_RUN。
+4. 结束或中断后回复：可点击报告地址、同一 `run_id`、结构化计数、首要问题与证据、未测范围与恢复条件、单项复测入口（`uv run tapjury retest --run <run 目录> --case <case_id> --target-version <新标签> --runs-dir <runs_dir> --live`）。
+5. 未获明确修复授权不得修改被测产品；获授权后只改授权范围并按原 `case_id` 复测，再给出新实况与报告，注明原运行与前后结论。
+6. 平台声明边界：Web 结论仅限本轮真实 Chrome 实测范围；桌面/Android/iOS 一律 `not_verified`/未支持，不以网页结果或模拟器冒充。
 
 ## 2. Skill 源文件与安装位置
 
@@ -97,34 +129,39 @@ mv "$DEST" "$DEST.bak-$(date +%Y%m%d%H%M%S)"
 
 ### 2.3 读取方式
 
-Claude Code 是否自动发现并触发 `.claude/skills/tapjury/SKILL.md` 取决于宿主版本与配置；**尚未在 Claude Code 中实测**。若未自动触发，在会话中明确要求 Agent：“先读取本项目 `.claude/skills/tapjury/SKILL.md` 并按其流程使用 `tapjury` CLI”（本仓库不假定任何未经验证的显式调用方式）。
+Claude Code 是否自动发现并触发 `.claude/skills/tapjury/SKILL.md` 取决于宿主版本与配置；**尚未在 Claude Code 中实测（未实测）**。若未自动触发，在任务提示中明确要求 Agent：“先读取本项目 `.claude/skills/tapjury/SKILL.md` 并按其流程使用 `tapjury` CLI”。
 
 ### 2.4 可选：项目交付规则样例（选择加入，不强制）
 
-以下片段**仅在用户明确同意后**追加到项目自己的 `CLAUDE.md` 或团队约定的规则文件，不是安装脚本的一部分，也不会由本仓库自动写入用户项目。**自动触发仍依赖 Claude Code 对 skill/规则的支持，尚未在 Claude Code 实测。**
+以下片段**仅在用户明确同意后**追加到项目自己的规则文件（项目自己的 `CLAUDE.md` 或团队约定的规则文件），不是安装脚本的一部分，也不会由本仓库自动写入用户项目。**自动触发仍依赖 Claude Code 对 skill/规则的支持，尚未在 Claude Code 实测。**
 
 ```markdown
 ## TapJury（可选规则样例）
-当用户要求用 TapJury 测试本地产品、查看 TapJury 报告或复测修复时：
+当用户要求用 TapJury 测试本地产品、观看实况/停止运行、查看 TapJury 报告或复测修复时：
 1. 先读取本项目的 `.claude/skills/tapjury/SKILL.md` 并遵循其中流程。
-2. 顺序：确认范围 → `tapjury run` → 读取退出码与 report.json 的 PASS/FAIL/BLOCKED/NOT_RUN 与证据 → 获得明确修复授权后才修改被测产品 → `tapjury retest` 同一 case_id → 读取 comparison 汇报。
-3. 只把真实 Chrome 与真实模型产生的实机证据当作通过依据；模拟、Mock、dry-run、测试替身与 AI 自述不算通过。
-4. 不覆盖或改动项目已有规则；范围仅限本地测试环境与合成测试数据。
+2. 启动 `tapjury run --plan <plan.json> --live` 后，第一响应立即给出真实 run_id、可点击实况地址与报告地址；不得等待运行结束才给链接。
+3. 运行中提供查看与停止方式（`POST /api/runs/<id>/stop` 或 `tapjury stop`）；结束后汇报报告链接、主要问题、未测范围、恢复条件与单项复测入口。
+4. 只有获得明确修复授权后才修改被测产品；按原 case_id 用 `tapjury retest --live` 复测并对比前后证据。
+5. 只把真实 Chrome 与真实模型产生的实机证据当作通过依据；模拟、Mock、dry-run、测试替身、脚本回放与 AI 自述不算通过；平台声明不越界。
+6. 不覆盖或改动项目已有规则；范围仅限本地测试环境与合成测试数据。
 ```
 
 ## 3. 验证清单
 
 - [ ] `uv run tapjury --version` 输出 `tapjury 0.1.0`。
-- [ ] `uv run tapjury --help` 列出 `run`、`retest`、`report`、`handle`、`stop`、`status`。
+- [ ] `uv run tapjury --help` 列出 `run`、`retest`、`report`、`handle`、`stop`、`status`、`serve`。
+- [ ] `uv run tapjury serve --help` 展示 `--host`、`--port`、`--runs-dir`、`--allow-remote`、`--replay-dir`；非回环 `--host` 返回 3，绑定失败返回 4。
 - [ ] Skill 已安装到 `<project>/.claude/skills/tapjury/SKILL.md`；内容与 `TAPJURY_HOME/skills/tapjury/SKILL.md` 一致（复制安装可用 `shasum -a 256` 比对；符号链接可用 `readlink .claude/skills/tapjury` 确认）。
 - [ ] 安装前若已存在同名 skill，已由用户选择备份/合并/取消，未静默覆盖。
 - [ ] 撤销命令只移除本次安装的副本或链接，重新安装可恢复；源仓库文件不受影响。
-- [ ] `uv run pytest tests/cli -q` 通过（**仅为单元测试/非实机证据**，不得据此宣称 Claude Code 宿主或实机验收）。
-- [ ] 在真实 Claude Code 会话中人工验证 skill 是否被自动发现/触发，以及是否按 Skill 调用 CLI 并正确读取报告；**当前尚未执行，待补测并记录**。
-- [ ] 真实 Chrome + 真实模型的端到端 CLI 验收待 T-004/T-006 合入后补跑，并另行记录。
+- [ ] `uv run pytest tests/cli -q` 通过（**仅为单元/stub/本地服务测试，非宿主实测、非真实模型实机证据**，不得据此宣称 Claude Code 宿主或实机验收）。
+- [x] 真实 Chrome + 真实模型端到端（显式开启，默认 skip）：本机已运行 `TAPJURY_LIVE_TESTS=1 uv run pytest tests/cli/test_e2e_pending.py -q` → `2 passed in 59.83s`（真实 Chrome 无头 + 本机默认模型，notes-app；仍非宿主会话实测）。
+- [ ] 在真实 Claude Code 会话中人工验证 skill 是否被自动发现/触发、是否立即给出实况链接、运行中能否查看/停止并正确读取报告与复测；**当前未实测，待补测并记录**。
+- [ ] Claude Code 内实况页面内嵌/外链行为与外部浏览器链接的访问条件**未实测**。
 
 ## 4. 当前未验证与遗留
 
-- Claude Code 宿主内的实际 Skill 加载、自动触发与 CLI 调用尚未实测/未验收；本页只准备接入说明。
-- 符号链接在受权限限制环境中的行为未验证，优先使用复制安装。
-- `tapjury.web.WebExecutor`（T-004）与 `tapjury.report.build`（T-006）合入前，真实运行端到端不可执行；缺失时 CLI 会明确报错并返回 3/4，不构成成功。
+- Claude Code 宿主内的实际 Skill 加载、自动触发、实况内嵌与 CLI 调用**尚未实测/未验收**；本页只准备接入说明。
+- Claude Code 宿主对 `.claude/skills/` 的自动发现与触发取决于宿主版本与配置，本机未实测；若未自动触发，需在会话中显式要求读取。
+- 符号链接在 Windows 或受权限限制环境中的行为未验证，优先使用复制安装。
+- 实况页前端 `web/live/**` 由独立任务交付；若候选仓库尚未包含该前端，`live_url` 页面可能暂不可打开，但 CLI 立即输出的链接、终端逐人进度、报告链接与结构化结果仍按契约工作，不得以静态页面或脚本回放冒充实况。
