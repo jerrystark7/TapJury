@@ -7,6 +7,7 @@ Chrome missing -> skipped with an explicit reason (never mocked).
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -796,6 +797,241 @@ def test_live_page_old_run_without_live_events_shows_snapshot_notice(browser):
             # no synthetic cursors or windows are fabricated for old runs
             assert page.locator(".cursor").count() == 0
             assert srv.state.sse_sinces == []
+            assert errors == [], f"page errors: {errors}"
+
+
+# ------------------------------------------------- T-021 F-02 / F-04 regressions
+
+
+@requires_chrome
+def test_live_windows_follow_must_cases_only_explore_user_has_no_window(browser):
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        users = [
+            {"user_id": "U1", "name": "小禾·新手", "color_index": 0},
+            {"user_id": "U2", "name": "阿迅·急性子", "color_index": 1},
+            {"user_id": "U3", "name": "小岚·回访者", "color_index": 2},
+            {"user_id": "U4", "name": "阿简·熟练用户", "color_index": 3},
+        ]
+        cases = [
+            {"case_id": "N-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建中文笔记", "priority": "P1", "scope": "must", "goal": "新建并再次读到"},
+            {"case_id": "N-02", "user_id": "U2", "user_name": "阿迅·急性子", "title": "快速连续编辑", "priority": "P0", "scope": "must", "goal": "连续修改并切换"},
+            {"case_id": "N-03", "user_id": "U3", "user_name": "小岚·回访者", "title": "关闭重开", "priority": "P0", "scope": "must", "goal": "关闭后重新打开核对"},
+            {"case_id": "E-01", "user_id": "U4", "user_name": "阿简·熟练用户", "title": "探索查找资料", "priority": "P2", "scope": "explore", "goal": "找出蓝伞记录"},
+        ]
+        start = make_event(1, "run_started", {
+            "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "B", "platform": "web"},
+            "users": users, "cases": cases, "must_total": 3, "explore_total": 1,
+        }, run_id=RUN_ID)
+        srv.state.set_events([start], hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(3)
+            assert page.locator(".window").evaluate_all("els => els.map(e => e.dataset.caseId)") == ["N-01", "N-02", "N-03"]
+            assert page.locator('.window[data-user-id="U4"]').count() == 0
+            assert page.locator('[data-case-id="E-01"]').count() == 0
+            expect(page.locator("#stat-active")).to_have_text("活跃 0")
+            expect(page.locator("#stat-queued")).to_have_text("排队 3")
+            expect(page.locator("#stat-verified")).to_have_text("已验证 0/3")
+            expect(page.locator('.window[data-case-id="N-01"]')).to_have_class(re.compile(r"\bu-c1\b"))
+            expect(page.locator('.window[data-case-id="N-02"]')).to_have_class(re.compile(r"\bu-c2\b"))
+            expect(page.locator('.window[data-case-id="N-03"]')).to_have_class(re.compile(r"\bu-c3\b"))
+            assert page.locator('.window[data-case-id="N-01"] .win-case').inner_text() == "N-01"
+            assert page.locator('.window[data-case-id="N-01"] .win-goal').inner_text() == "创建中文笔记"
+            b1 = _bbox(page.locator('.window[data-case-id="N-01"]'))
+            b2 = _bbox(page.locator('.window[data-case-id="N-02"]'))
+            b3 = _bbox(page.locator('.window[data-case-id="N-03"]'))
+            assert b1["width"] > b2["width"] * 1.5
+            assert b1["height"] > b2["height"] * 1.5
+            assert b3["y"] > b2["y"] + 20
+
+            srv.state.push(make_event(2, "case_started", {
+                "case_id": "N-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "新建并再次读到",
+                "priority": "P1", "title": "创建中文笔记",
+            }, case_id="N-01", ts=iso_at(1), run_id=RUN_ID))
+            expect(page.locator("#stat-active")).to_have_text("活跃 1")
+            expect(page.locator("#stat-queued")).to_have_text("排队 2")
+            expect(page.locator(".window")).to_have_count(3)
+            assert page.locator('.window[data-user-id="U4"]').count() == 0
+            assert errors == [], f"page errors: {errors}"
+
+
+@requires_chrome
+def test_live_same_user_two_must_cases_get_separate_windows(browser):
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        users = [{"user_id": "U1", "name": "小禾·新手", "color_index": 0}]
+        cases = [
+            {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建笔记", "priority": "P1", "scope": "must", "goal": "创建一条笔记"},
+            {"case_id": "A-02", "user_id": "U1", "user_name": "小禾·新手", "title": "完成切换", "priority": "P1", "scope": "must", "goal": "完成状态切换"},
+        ]
+        events: list[dict[str, Any]] = []
+        seq = 0
+
+        def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+            nonlocal seq
+            seq += 1
+            events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+        add("run_started", {"target": {"name": "本地待办", "entry": "http://127.0.0.1:8766/", "version": "auto", "platform": "web"}, "users": users, "cases": cases, "must_total": 2, "explore_total": 0})
+        add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建一条笔记", "priority": "P1", "title": "创建笔记"}, "A-01")
+        add("case_started", {"case_id": "A-02", "user_id": "U1", "user_name": "小禾·新手", "goal": "完成状态切换", "priority": "P1", "title": "完成切换"}, "A-02")
+        add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01")
+        add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-02")
+        add("observation", _obs_data(0, "A-01"), "A-01")
+        add("observation", _obs_data(0, "A-02"), "A-02")
+        add("action", {"step": 1, "type": "click", "ok": True, "error": None, "description": "点击「新建笔记」", "target": {"id": "e1", "role": "button", "name": "新建笔记"}, "hit": {"x": 640, "y": 400}, "focus": None, "scroll": None, "element_box": {"x": 560, "y": 376, "width": 160, "height": 48}}, "A-01")
+        add("observation", _obs_data(1, "A-01"), "A-01")
+        add("action", {"step": 1, "type": "fill", "ok": True, "error": None, "description": "在「正文」输入：买牛奶", "target": {"id": "e2", "role": "textbox", "name": "正文"}, "hit": None, "focus": {"x": 320, "y": 240}, "scroll": None, "element_box": {"x": 200, "y": 200, "width": 240, "height": 80}}, "A-02")
+        add("observation", _obs_data(1, "A-02"), "A-02")
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(2)
+            assert page.locator(".window").evaluate_all("els => els.map(e => e.dataset.caseId)") == ["A-01", "A-02"]
+            assert page.locator(".window").evaluate_all("els => els.map(e => e.dataset.userId)") == ["U1", "U1"]
+            expect(page.locator('.window[data-case-id="A-01"]')).to_have_class(re.compile(r"\bu-c1\b"))
+            expect(page.locator('.window[data-case-id="A-02"]')).to_have_class(re.compile(r"\bu-c1\b"))
+            assert page.locator('.window[data-case-id="A-01"] .win-case').inner_text() == "A-01"
+            assert page.locator('.window[data-case-id="A-02"] .win-case').inner_text() == "A-02"
+            assert page.locator('.window[data-case-id="A-01"] .win-goal').inner_text() == "创建笔记"
+            assert page.locator('.window[data-case-id="A-02"] .win-goal').inner_text() == "完成切换"
+            # actions, cursor and focus stay inside their own session window
+            expect(page.locator('.window[data-case-id="A-01"] .win-action')).to_contain_text("点击「新建笔记」")
+            expect(page.locator('.window[data-case-id="A-02"] .win-action')).to_contain_text("在「正文」输入")
+            expect(page.locator('.window[data-case-id="A-01"] .cursor')).to_be_visible()
+            expect(page.locator('.window[data-case-id="A-01"] .focus-box')).to_be_hidden()
+            expect(page.locator('.window[data-case-id="A-02"] .focus-box')).to_be_visible()
+            expect(page.locator('.window[data-case-id="A-02"] .cursor')).to_be_hidden()
+            assert page.locator("#user-switch .user-btn").evaluate_all("els => els.map(e => e.dataset.switchCase)") == ["A-01", "A-02"]
+            assert "A-01" in page.locator('[data-switch-case="A-01"]').inner_text()
+            assert "A-02" in page.locator('[data-switch-case="A-02"]').inner_text()
+
+            # stopping "this user" stops the selected must session only
+            page.click('[data-switch-case="A-01"]')
+            page.click("#btn-stop-user")
+            expect(page.locator("#notice")).to_contain_text("已请求停止 小禾")
+            deadline = time.time() + 3
+            while time.time() < deadline and len(srv.state.stop_bodies) < 1:
+                page.wait_for_timeout(50)
+            assert srv.state.stop_bodies[0] == {"case_id": "A-01"}
+            page.click('[data-switch-case="A-02"]')
+            page.click("#btn-stop-user")
+            expect(page.locator("#notice")).to_contain_text("已请求停止 小禾")
+            deadline = time.time() + 3
+            while time.time() < deadline and len(srv.state.stop_bodies) < 2:
+                page.wait_for_timeout(50)
+            assert srv.state.stop_bodies[1] == {"case_id": "A-02"}
+
+            page.click('.window[data-case-id="A-02"] .win-trace')
+            drawer = page.locator("#trace-drawer")
+            expect(drawer).to_be_visible()
+            trace_text = drawer.inner_text()
+            assert "在「正文」输入" in trace_text
+            assert "点击「新建笔记」" not in trace_text
+            page.click("#btn-trace-close")
+            assert errors == [], f"page errors: {errors}"
+
+
+@requires_chrome
+def test_live_focus_box_only_shown_for_latest_fill_action(browser):
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        events: list[dict[str, Any]] = []
+        seq = 0
+
+        def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+            nonlocal seq
+            seq += 1
+            events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+        add("run_started", {
+            "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "B", "platform": "web"},
+            "users": [{"user_id": "U1", "name": "小禾·新手", "color_index": 0}],
+            "cases": [{"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建笔记", "priority": "P1", "scope": "must", "goal": "创建一条笔记"}],
+            "must_total": 1, "explore_total": 0,
+        })
+        add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建一条笔记", "priority": "P1", "title": "创建笔记"}, "A-01")
+        add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01")
+        add("observation", _obs_data(0, "A-01"), "A-01")
+
+        def push_event(etype: str, data: dict[str, Any]) -> None:
+            nonlocal seq
+            seq += 1
+            srv.state.push(make_event(seq, etype, data, case_id="A-01", ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(1)
+            focus_box = page.locator('.window[data-case-id="A-01"] .focus-box')
+            expect(focus_box).to_be_hidden()
+
+            # fill action -> focus frame appears; its paired observation (same step) keeps it
+            push_event("action", {"step": 1, "type": "fill", "ok": True, "error": None, "description": "在「正文」输入：第一段", "target": {"id": "e2", "role": "textbox", "name": "正文"}, "hit": None, "focus": {"x": 320, "y": 240}, "scroll": None, "element_box": {"x": 200, "y": 200, "width": 240, "height": 80}})
+            expect(focus_box).to_be_visible()
+            push_event("observation", _obs_data(1, "A-01"))
+            expect(focus_box).to_be_visible()
+
+            # a new click action clears the old focus frame immediately
+            push_event("action", {"step": 2, "type": "click", "ok": True, "error": None, "description": "点击「保存」", "target": {"id": "e1", "role": "button", "name": "保存"}, "hit": {"x": 500, "y": 300}, "focus": None, "scroll": None, "element_box": {"x": 460, "y": 280, "width": 80, "height": 40}})
+            expect(focus_box).to_be_hidden()
+            push_event("observation", _obs_data(2, "A-01"))
+
+            # a new fill shows a new focus frame at the new field box
+            push_event("action", {"step": 3, "type": "fill", "ok": True, "error": None, "description": "在「标题」输入：新标题", "target": {"id": "e1", "role": "textbox", "name": "标题"}, "hit": None, "focus": {"x": 200, "y": 100}, "scroll": None, "element_box": {"x": 100, "y": 80, "width": 200, "height": 40}})
+            expect(focus_box).to_be_visible()
+            fit = _bbox(page.locator('.window[data-case-id="A-01"] .frame-fit'))
+            fbox = _bbox(focus_box)
+            fx, fy = _mapped(fit, (1280, 800), (100, 80))
+            _assert_close(fbox["x"], fx)
+            _assert_close(fbox["y"], fy)
+
+            # wait action clears focus; paired observation does not bring it back
+            push_event("action", {"step": 4, "type": "wait", "ok": True, "error": None, "description": "等待", "target": None, "hit": None, "focus": None, "scroll": None, "element_box": None})
+            expect(focus_box).to_be_hidden()
+            push_event("observation", _obs_data(4, "A-01"))
+            expect(focus_box).to_be_hidden()
+
+            # fill at step 5 stays visible for observation step 5, but a newer observation clears it
+            push_event("action", {"step": 5, "type": "fill", "ok": True, "error": None, "description": "在「正文」输入：第二段", "target": {"id": "e2", "role": "textbox", "name": "正文"}, "hit": None, "focus": {"x": 320, "y": 240}, "scroll": None, "element_box": {"x": 200, "y": 200, "width": 240, "height": 80}})
+            expect(focus_box).to_be_visible()
+            push_event("observation", _obs_data(5, "A-01"))
+            expect(focus_box).to_be_visible()
+            push_event("observation", _obs_data(6, "A-01"))
+            expect(focus_box).to_be_hidden()
+            assert errors == [], f"page errors: {errors}"
+
+
+@requires_chrome
+def test_live_replay_demo_keeps_three_must_windows_and_replay_badge(browser):
+    events_path = REPO_ROOT / "samples" / "replay-demo" / "live" / "events.jsonl"
+    assert events_path.is_file(), "samples/replay-demo snapshot missing"
+    raw_events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    verdicts = [ev for ev in raw_events if ev.get("type") == "verdict"]
+    verified_expected = sum(
+        1 for ev in verdicts if (ev.get("data") or {}).get("result") in ("PASS", "FAIL")
+    )
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.meta.update({"status": "completed", "source": "replay", "report_available": True})
+        srv.state.set_events(raw_events, hold_open=False)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}?replay=1")
+            expect(page.locator("#replay-badge")).to_be_visible()
+            expect(page.locator("#replay-badge")).to_have_text("回放")
+            expect(page.locator(".window")).to_have_count(3)
+            assert page.locator(".window").evaluate_all("els => els.map(e => e.dataset.caseId)") == ["N-01", "N-02", "N-03"]
+            assert page.locator('.window[data-user-id="U4"]').count() == 0
+            expect(page.locator("#replay-slider")).to_be_enabled()
+            if page.locator("#btn-replay-toggle").inner_text() == "暂停":
+                page.click("#btn-replay-toggle")
+            page.eval_on_selector("#replay-slider", "el => { el.value = el.max; el.dispatchEvent(new Event('input', {bubbles: true})); }")
+            expect(page.locator(".window")).to_have_count(3)
+            assert page.locator(".window").evaluate_all("els => els.map(e => e.dataset.caseId)") == ["N-01", "N-02", "N-03"]
+            assert page.locator('.window[data-user-id="U4"]').count() == 0
+            expect(page.locator("#stat-verified")).to_have_text(f"已验证 {verified_expected}/3")
+            expect(page.locator("#report-link")).to_be_visible()
             assert errors == [], f"page errors: {errors}"
 
 

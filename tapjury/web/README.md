@@ -181,10 +181,12 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q              # 真实 Chrome 无�
   `target=_blank` 越界/允许弹窗创建即关闭且目的端 0 请求、跨站 iframe/OOPIF
   内越界图片拦截且允许 iframe 正常渲染；其余为纯单元测试（含 CDP 请求守卫对
   ftp/file/chrome-extension/ws/wss 与 about/data/blob 的判定、修饰键识别）。
-- `tests/web/test_live_page.py`：8 个真实 Chrome 实况页测试 + 2 个静态/helper
+- `tests/web/test_live_page.py`：12 个真实 Chrome 实况页测试 + 2 个静态/helper
   单元测试（本地 `live_stub_server.py` 提供脚本化真实事件、SSE、停止端点与
-  真实 PNG 截图）：3 人左大右双小布局、5 人平铺/聚焦/总览、手机主窗+缩略条、
-  光标/焦点框/涟漪按真实坐标校准、切页清旧指针、轨迹抽屉与计划弹窗、停止
-  请求与失败重试、`since` 断线重连不重复、回放徽标/拖动/倍速/无停止按钮、
+  真实 PNG 截图）：3 must + 1 explore 仅 3 窗（U4 不成窗）、同用户 2 个 must
+  各占一窗且动作/轨迹/停止互不串窗、5 must→5 窗平铺/聚焦/总览、3 人左大右双小
+  布局、手机主窗+缩略条、光标/焦点/涟漪按真实坐标校准、fill 后新动作/新观察
+  清除焦点框、切页清旧指针、轨迹抽屉与计划弹窗、停止请求与失败重试、`since`
+  断线重连不重复、回放徽标/拖动/倍速/无停止按钮与 `replay-demo` 真实回放三窗、
   减弱动效静态命中环、旧运行步骤快照提示。
 - 仅当本机缺少真实 Chrome 时才跳过实机测试并显示原因。
