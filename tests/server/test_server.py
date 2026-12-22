@@ -1199,3 +1199,118 @@ def test_run_detail_reports_actual_runtime_model_mode(env) -> None:
         assert status == 200
         expected = "deepseek+jev" if run_id.endswith("bbbb") else "deepseek"
         assert detail["runtime"] == {"executor": "local-chrome", "model_mode": expected}
+
+
+def test_public_governance_pending_rate_retest_self_target_steps_and_cleanup(public_env, monkeypatch) -> None:
+    from tapjury.core import models as core_models
+
+    monkeypatch.setattr(server_app, "_validate_public_target", lambda url: True)
+    monkeypatch.setattr(
+        core_models,
+        "test_connection",
+        lambda kind, config, **kw: {"ok": True, "status": "connected", "message": "ok", "http_status": 200, "latency_ms": 1},
+    )
+    monkeypatch.setitem(sys.modules, "tapjury.core.planner", _fake_planner(Plan.from_dict(_public_plan_dict())))
+    server = public_env.server
+    runs_dir = public_env.runs_dir
+    mc = {"deepseek": {"api_key": "sk-USER-A-KEY-000000000000"}}
+
+    # N-02: pending entries are reclaimed once the run dir exists or after timeout.
+    rid = "r-20261222T130000Z-aaaa"
+    server.register_pending(rid, owner="sess-a")
+    assert server.count_active_runs() == 1
+    _write_json(runs_dir / rid / "run.json", {"schema_version": 1, "run_id": rid, "status": "completed", "finished_at": "2026-12-22T13:01:00Z", "cases_planned": ["N-01"]})
+    assert server.count_active_runs() == 0
+    assert server.pending_entry(rid) is None
+    server.register_pending("r-20261222T130001Z-bbbb", owner="sess-a")
+    server._pending["r-20261222T130001Z-bbbb"]["queued_ts"] = time.time() - 10_000
+    assert server.count_active_runs() == 0
+    # A running on-disk run plus its own pending entry must count once.
+    running = "r-20261222T130003Z-dddd"
+    _write_json(runs_dir / running / "run.json", {"schema_version": 1, "run_id": running, "status": "running", "cases_planned": ["N-01"]})
+    server.register_pending(running, owner="sess-a")
+    assert server.count_active_runs() == 1
+    _write_json(runs_dir / running / "run.json", {"schema_version": 1, "run_id": running, "status": "completed", "finished_at": "2026-12-22T13:03:00Z", "cases_planned": ["N-01"]})
+    assert server.count_active_runs() == 0
+
+    # N-03: per-IP + per-session rate limiting; cookie-less rotation cannot bypass.
+    public_env.config.public_rate_limit = 1
+    headers_ip = {
+        "Content-Type": "application/json",
+        "Origin": "https://tap.example.com",
+        "Sec-Fetch-Site": "same-origin",
+        "X-Forwarded-Proto": "https",
+        "X-Real-IP": "203.0.113.10",
+    }
+    status, _h, raw = _raw_request(public_env, "POST", "/api/analyze", {"url": "https://example.com/", "model_config": mc}, headers=headers_ip)
+    assert status == 200, raw
+    status, _h, raw = _raw_request(public_env, "POST", "/api/analyze", {"url": "https://example.com/", "model_config": mc}, headers=headers_ip)
+    assert status == 429 and json.loads(raw)["code"] == "rate_limited"
+    status, _h, _raw = _raw_request(public_env, "POST", "/api/analyze", {"url": "https://example.com/", "model_config": mc}, headers={**headers_ip, "X-Real-IP": "203.0.113.11"})
+    assert status == 200
+    models_headers = {**headers_ip, "X-Real-IP": "203.0.113.20"}
+    models_body = {"kind": "deepseek", "config": {"api_key": "sk-USER-A-KEY-000000000000", "model": "deepseek-chat"}}
+    status, _h, _raw = _raw_request(public_env, "POST", "/api/models/test", models_body, headers=models_headers)
+    assert status == 200
+    status, _h, raw = _raw_request(public_env, "POST", "/api/models/test", models_body, headers=models_headers)
+    assert status == 429 and json.loads(raw)["code"] == "rate_limited"
+    public_env.config.public_rate_limit = 50
+
+    # N-04: /retest entry override must not target the TapJury public service itself.
+    a = _Browser(public_env)
+    a.get("/")
+    orig = runs_dir / "r-20261222T131000Z-aaaa"
+    _write_json(orig / "run.json", {"schema_version": 1, "run_id": orig.name, "status": "completed", "finished_at": "2026-12-22T13:11:00Z", "cases_planned": ["N-01"]})
+    _write_json(orig / "report.json", {"schema_version": 1, "run_id": orig.name, "counts": {"must_total": 1}, "issues": [], "ux_findings": [], "comparison": []})
+    plan_meta = _public_plan_dict()
+    plan_meta["safety"]["require_public_ips"] = True
+    _write_json(orig / "plan.json", plan_meta)
+    server.record_owner(orig.name, a.cookie.split("=", 1)[1].split(".", 1)[0])
+    spawned_retest: list = []
+    monkeypatch.setattr(server_app, "spawn_retest_run", lambda *args, **kwargs: spawned_retest.append(args))
+    status, data = a.post(f"/api/runs/{orig.name}/retest", {"case_id": "N-01", "target_version": "C", "entry": "https://tap.example.com/", "model_config": mc})
+    assert status == 400 and data["code"] == "target_not_allowed"
+    assert spawned_retest == []
+
+    # N-08: omitted max_steps still respects a smaller public cap.
+    seen_steps: list = []
+    monkeypatch.setattr(server_app, "spawn_plan_run", lambda config, plan_path, run_id, max_steps=None, env_extra=None: seen_steps.append(max_steps))
+    public_env.config.public_max_steps = 5
+    status, data = a.post("/api/runs", {"plan": _public_plan_dict(), "model_config": mc})
+    assert status == 202 and seen_steps == [5]
+    server.clear_pending(data["run_id"])
+    # N-09: spawn failure leaves no orphan analyses/<run_id>.plan.json.
+    analyses_dir = public_env.config.analyses_dir
+    before = set(analyses_dir.glob("r-*.plan.json")) if analyses_dir.is_dir() else set()
+
+    def broken_spawn(config, plan_path, run_id, max_steps=None, env_extra=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server_app, "spawn_plan_run", broken_spawn)
+    status, data = a.post("/api/runs", {"plan": _public_plan_dict(), "model_config": mc})
+    assert status == 500 and data["code"] == "spawn_failed"
+    after = set(analyses_dir.glob("r-*.plan.json")) if analyses_dir.is_dir() else set()
+    assert after == before
+    # Expired logs are removed by TTL cleanup.
+    log_file = public_env.config.logs_dir / "old-run.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text("old", encoding="utf-8")
+    old_time = time.time() - 48 * 3600
+    os.utime(log_file, (old_time, old_time))
+    server.cleanup_expired()
+    assert not log_file.exists()
+
+
+def test_public_target_rejects_backslash_and_userinfo(monkeypatch) -> None:
+    def fake_getaddrinfo(host, *_args, **_kwargs):
+        if host == "public.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        raise OSError("unknown host")
+
+    monkeypatch.setattr(server_app.socket, "getaddrinfo", fake_getaddrinfo)
+    assert server_app._validate_public_target("https://public.test/") is True
+    assert server_app._validate_public_target("https://public.test\\@evil.com/") is False
+    assert server_app._validate_public_target("http://127.0.0.1\\@evil.com/") is False
+    assert server_app._validate_public_target("https://user@public.test/") is False
+    assert server_app._validate_public_target("https://public.test/\x00") is False
+    assert server_app._validate_public_target(" https://public.test/") is False

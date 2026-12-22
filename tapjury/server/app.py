@@ -131,6 +131,8 @@ class ServerConfig:
         self.public_rate_limit = max(1, _env_int("TAPJURY_PUBLIC_RATE_LIMIT", 8))
         self.public_rate_window = max(10, _env_int("TAPJURY_PUBLIC_RATE_WINDOW", 300))
         self.public_run_ttl_hours = max(0.1, _env_float("TAPJURY_PUBLIC_RUN_TTL_HOURS", 12.0))
+        self.public_max_analyze = max(1, _env_int("TAPJURY_PUBLIC_MAX_ANALYZE", 1))
+        self.public_pending_timeout = max(30, _env_int("TAPJURY_PUBLIC_PENDING_TIMEOUT", 600))
 
     @property
     def public_hosts(self) -> frozenset[str]:
@@ -326,7 +328,16 @@ def _validate_public_model_config(
 
 
 def _validate_public_target(url: str) -> bool:
-    parsed = urlsplit(url)
+    if not isinstance(url, str):
+        return False
+    raw = url.strip()
+    if not raw or raw != url or "\\" in raw:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw):
+        return False
+    parsed = urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
     try:
@@ -640,7 +651,8 @@ class TapJuryServer(ThreadingHTTPServer):
         self._handle_lock = threading.Lock()
         self._analysis_runs: dict[str, str] = {}
         self._pending_stops: dict[str, str | None] = {}
-        self._rate: dict[tuple[str, str], list[float]] = {}
+        self._rate: dict[tuple[Any, ...], list[float]] = {}
+        self._active_analyzes = 0
         env_secret = os.environ.get("TAPJURY_SESSION_SECRET", "").strip()
         self.session_secret = env_secret.encode("utf-8") if env_secret else secrets.token_bytes(32)
         super().__init__((config.host, config.port), TapJuryHandler)
@@ -666,11 +678,28 @@ class TapJuryServer(ThreadingHTTPServer):
             pass
 
     # -- v3.1 public-mode resource governance (T-032 V-04) ------------------
+    def _rate_events(self, key: tuple[Any, ...], now: float, window: float) -> list[float]:
+        return [t for t in self._rate.get(key, []) if now - t < window]
+
+    def _prune_rate_locked(self, now: float, window: float) -> None:
+        horizon = max(window, float(self.config.public_rate_window))
+        for key in list(self._rate.keys()):
+            events = [t for t in self._rate[key] if now - t < horizon]
+            if events:
+                self._rate[key] = events
+            else:
+                self._rate.pop(key, None)
+        # Defensive cap: never let the rate table grow without bound (N-03).
+        if len(self._rate) > 4096:
+            ordered = sorted(self._rate.items(), key=lambda kv: max(kv[1]) if kv[1] else 0.0)
+            for key, _events in ordered[: len(self._rate) - 4096]:
+                self._rate.pop(key, None)
+
     def allow_rate(self, session_id: str, bucket: str, limit: int, window: float) -> bool:
         now = time.monotonic()
         key = (session_id or "anon", bucket)
         with self._lock:
-            events = [t for t in self._rate.get(key, []) if now - t < window]
+            events = self._rate_events(key, now, window)
             if len(events) >= limit:
                 self._rate[key] = events
                 return False
@@ -678,7 +707,67 @@ class TapJuryServer(ThreadingHTTPServer):
             self._rate[key] = events
             return True
 
+    def allow_rate_client(
+        self,
+        session_id: str,
+        client_ip: str,
+        bucket: str,
+        limit: int,
+        window: float,
+    ) -> bool:
+        """Rate-limit by both session and real client IP (N-03).
+
+        Cookie-less or cookie-rotating clients still share the per-IP bucket,
+        so rotating cookies cannot multiply a client's request budget.
+        """
+        now = time.monotonic()
+        keys: list[tuple[Any, ...]] = []
+        if session_id:
+            keys.append(("sess", session_id, bucket))
+        if client_ip:
+            keys.append(("ip", client_ip, bucket))
+        if not keys:
+            keys = [("anon", bucket)]
+        with self._lock:
+            self._prune_rate_locked(now, window)
+            observed: list[tuple[tuple[Any, ...], list[float]]] = []
+            for key in keys:
+                events = self._rate_events(key, now, window)
+                if len(events) >= limit:
+                    self._rate[key] = events
+                    return False
+                observed.append((key, events))
+            for key, events in observed:
+                events.append(now)
+                self._rate[key] = events
+            return True
+
+    def acquire_analyze_slot(self) -> bool:
+        with self._lock:
+            if self._active_analyzes >= self.config.public_max_analyze:
+                return False
+            self._active_analyzes += 1
+            return True
+
+    def release_analyze_slot(self) -> None:
+        with self._lock:
+            self._active_analyzes = max(0, self._active_analyzes - 1)
+
+    def reconcile_pending(self, now: float | None = None) -> None:
+        """Reclaim pending entries whose run dir exists or that went stale (N-02)."""
+        current = time.time() if now is None else now
+        timeout = float(self.config.public_pending_timeout)
+        with self._lock:
+            for pending_id, entry in list(self._pending.items()):
+                if _run_dir_for(self.config, pending_id) is not None:
+                    self._pending.pop(pending_id, None)
+                    continue
+                queued_ts = entry.get("queued_ts")
+                if isinstance(queued_ts, (int, float)) and current - float(queued_ts) > timeout:
+                    self._pending.pop(pending_id, None)
+
     def count_active_runs(self) -> int:
+        self.reconcile_pending()
         with self._lock:
             active = len(self._pending)
         try:
@@ -699,7 +788,9 @@ class TapJuryServer(ThreadingHTTPServer):
         if not config.public_mode:
             return 0
         current = time.time() if now is None else now
+        self.reconcile_pending(current)
         cutoff = current - config.public_run_ttl_hours * 3600.0
+        running_grace = 3600.0
         removed = 0
         try:
             run_dirs = list(config.runs_dir.iterdir()) if config.runs_dir.is_dir() else []
@@ -709,8 +800,12 @@ class TapJuryServer(ThreadingHTTPServer):
             if not child.is_dir() or not is_safe_run_id(child.name):
                 continue
             try:
-                if child.stat().st_mtime >= cutoff:
+                mtime = child.stat().st_mtime
+                if mtime >= cutoff:
                     continue
+                meta = _read_json(child / "run.json")
+                if meta and _derive_status(meta) == "running" and mtime >= cutoff - running_grace:
+                    continue  # still running within grace; never delete live runs (N-09)
                 shutil.rmtree(child, ignore_errors=True)
                 removed += 1
                 for extra in (
@@ -726,9 +821,10 @@ class TapJuryServer(ThreadingHTTPServer):
             except OSError:
                 pass
         for directory, patterns in (
-            (config.analyses_dir, ("an-*.json",)),
+            (config.analyses_dir, ("an-*.json", "r-*.plan.json")),
             (config.secrets_dir, ("r-*.json",)),
             (config.sessions_dir, ("r-*.json",)),
+            (config.logs_dir, ("*.log",)),
         ):
             try:
                 files = list(directory.iterdir()) if directory.is_dir() else []
@@ -863,6 +959,7 @@ class TapJuryServer(ThreadingHTTPServer):
             self._pending[run_id] = {
                 "run_id": run_id,
                 "queued_at": utc_now(),
+                "queued_ts": time.time(),
                 "owner": owner or "",
             }
 
@@ -909,6 +1006,34 @@ class TapJuryHandler(BaseHTTPRequestHandler):
 
     def _session(self) -> str:
         return getattr(self, "_session_id", "") or ""
+
+    def _client_ip(self) -> str:
+        """Real client IP for rate limiting (N-03).
+
+        Public mode sits behind the local reverse proxy, so prefer the
+        proxy-set X-Real-IP or the right-most X-Forwarded-For hop; otherwise
+        fall back to the socket peer address.
+        """
+        def _valid_ip(value: str) -> bool:
+            try:
+                ipaddress.ip_address(value)
+                return True
+            except ValueError:
+                return False
+
+        if self.cfg.public_mode:
+            real = (self.headers.get("X-Real-IP") or "").strip()
+            if real and _valid_ip(real):
+                return real
+            forwarded = (self.headers.get("X-Forwarded-For") or "").strip()
+            if forwarded:
+                hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+                if hops and _valid_ip(hops[-1]):
+                    return hops[-1]
+        try:
+            return str(self.client_address[0]) if self.client_address else ""
+        except Exception:
+            return ""
 
     def _init_session(self) -> None:
         self._session_id = ""
@@ -1431,6 +1556,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         denied = _validate_public_model_config({kind: cleaned}, cfg)
         if denied is not None:
             return self._error(*denied)
+        if cfg.public_mode and not self.server.allow_rate_client(self._session(), self._client_ip(), "models_test", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
+            return self._error(429, "rate_limited", "请求过于频繁，请稍后再试")
         cleaned["provider"] = kind
         try:
             models = importlib.import_module("tapjury.core.models")
@@ -1491,7 +1618,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         denied_cfg = _validate_public_model_config(model_config, cfg)
         if denied_cfg is not None:
             return self._error(*denied_cfg)
-        if cfg.public_mode and not self.server.allow_rate(self._session(), "analyze", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
+        if cfg.public_mode and not self.server.allow_rate_client(self._session(), self._client_ip(), "analyze", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
             return self._error(429, "rate_limited", "请求过于频繁，请稍后再试")
         user_count = body.get("user_count", 3)
         if isinstance(user_count, bool) or not isinstance(user_count, int) or not 1 <= user_count <= 5:
@@ -1519,15 +1646,21 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             plan_kwargs: dict[str, Any] = {}
             if cfg.public_mode:
                 plan_kwargs["require_public_ips"] = True
-            plan = planner.auto_plan(
-                url,
-                user_count=user_count,
-                include=include,
-                exclude=exclude,
-                allow_remote=(cfg.allow_remote or cfg.public_mode),
-                model_config=deepseek_cfg,
-                **plan_kwargs,
-            )
+            if cfg.public_mode and not self.server.acquire_analyze_slot():  # type: ignore[attr-defined]
+                return self._error(429, "too_many_analyze", "当前已有分析任务在进行，请稍后再试")
+            try:
+                plan = planner.auto_plan(
+                    url,
+                    user_count=user_count,
+                    include=include,
+                    exclude=exclude,
+                    allow_remote=(cfg.allow_remote or cfg.public_mode),
+                    model_config=deepseek_cfg,
+                    **plan_kwargs,
+                )
+            finally:
+                if cfg.public_mode:
+                    self.server.release_analyze_slot()  # type: ignore[attr-defined]
         except planner.PlannerBlocked as exc:  # type: ignore[attr-defined]
             return self._error(503, "planner_blocked", str(exc))
         except planner.PlannerError as exc:  # type: ignore[attr-defined]
@@ -1656,7 +1789,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 return self._error(400, "plan_too_large", f"公网模式最多允许 {cfg.public_max_users} 名用户")
             if len(plan.must_cases()) > cfg.public_max_cases or len(plan.cases) > cfg.public_max_total_cases:
                 return self._error(400, "plan_too_large", "公网模式任务数量超出上限")
-            if not self.server.allow_rate(self._session(), "run", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
+            if not self.server.allow_rate_client(self._session(), self._client_ip(), "run", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
                 return self._error(429, "rate_limited", "请求过于频繁，请稍后再试")
             if self.server.count_active_runs() >= cfg.public_max_runs:  # type: ignore[attr-defined]
                 return self._error(429, "too_many_runs", "当前已有运行在进行，请稍后再试")
@@ -1671,6 +1804,9 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             return self._error(400, "invalid_max_steps", max_steps_error)
         if cfg.public_mode and max_steps is not None and max_steps > cfg.public_max_steps:
             return self._error(400, "invalid_max_steps", f"公网模式 max_steps 上限为 {cfg.public_max_steps}")
+        if cfg.public_mode and max_steps is None and cfg.public_max_steps < 20:
+            # Enforce a smaller public env cap even when the client omits max_steps (N-08).
+            max_steps = cfg.public_max_steps
         # Idempotency: resubmitting the same analysis must not start a second run (F-03).
         clean_analysis_id = analysis_id if isinstance(analysis_id, str) else None
         owner = self._session() if cfg.public_mode else None
@@ -1735,6 +1871,11 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                     secrets_path.unlink()
                 except OSError:
                     pass
+            try:
+                if plan_path.is_file():
+                    plan_path.unlink()
+            except OSError:
+                pass
             return self._error(500, "spawn_failed", f"cannot start run: {type(exc).__name__}")
         return self._send_json(
             202,
@@ -1858,6 +1999,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             if cfg.public_mode:
                 if not isinstance(entry, str) or not _validate_public_target(entry):
                     return self._error(400, "target_not_allowed", "复测入口必须为公网 http(s) 地址")
+                if (urlsplit(entry).hostname or "").lower() in cfg.public_hosts:
+                    return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
             elif not isinstance(entry, str) or not _is_loopback_url(entry):
                 if not (isinstance(entry, str) and cfg.allow_remote and urlsplit(entry).hostname and urlsplit(entry).scheme in ("http", "https")):
                     return self._error(400, "invalid_entry", "entry must be a local http(s) URL")
@@ -1896,7 +2039,13 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
             if not plan.safety.require_public_ips:
                 return self._error(403, "remote_not_allowed", "公网复测要求原计划启用 require_public_ips")
-            if not self.server.allow_rate(self._session(), "run", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
+            for origin in plan.safety.allowed_origins:
+                origin_url = str(origin).rstrip("/") + "/"
+                if not _validate_public_target(origin_url):
+                    return self._error(400, "target_not_allowed", "allowed_origins 仅允许公网地址")
+                if (urlsplit(origin_url).hostname or "").lower() in cfg.public_hosts:
+                    return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
+            if not self.server.allow_rate_client(self._session(), self._client_ip(), "run", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
                 return self._error(429, "rate_limited", "请求过于频繁，请稍后再试")
             if self.server.count_active_runs() >= cfg.public_max_runs:  # type: ignore[attr-defined]
                 return self._error(429, "too_many_runs", "当前已有运行在进行，请稍后再试")
@@ -1909,6 +2058,9 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             return self._error(400, "invalid_max_steps", max_steps_error)
         if cfg.public_mode and max_steps is not None and max_steps > cfg.public_max_steps:
             return self._error(400, "invalid_max_steps", f"公网模式 max_steps 上限为 {cfg.public_max_steps}")
+        if cfg.public_mode and max_steps is None and cfg.public_max_steps < 20:
+            # Enforce a smaller public env cap even when the client omits max_steps (N-08).
+            max_steps = cfg.public_max_steps
         new_id = new_run_id()
         owner = self._session() if cfg.public_mode else None
         self.server.register_pending(new_id, owner=owner)  # type: ignore[attr-defined]
