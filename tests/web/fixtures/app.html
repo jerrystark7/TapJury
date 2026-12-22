@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>本地存储样例</title>
+</head>
+<body>
+  <h1>本地存储样例</h1>
+  <div>
+    <label for="note-input">笔记内容</label>
+    <input id="note-input" value="">
+  </div>
+  <button id="save-btn" type="button">保存</button>
+  <div id="status">尚未保存</div>
+  <div id="stored">已存：无</div>
+  <script>
+    const input = document.getElementById('note-input');
+    const status = document.getElementById('status');
+    const stored = document.getElementById('stored');
+    function render() {
+      const value = localStorage.getItem('fixture.note');
+      stored.textContent = '已存：' + (value === null ? '无' : value);
+    }
+    document.getElementById('save-btn').addEventListener('click', () => {
+      localStorage.setItem('fixture.note', input.value);
+      status.textContent = '已保存';
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>
