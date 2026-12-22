@@ -148,10 +148,13 @@ def _is_missing_chrome_error(message: str) -> bool:
     return any(needle in lowered for needle in needles)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def chrome_browser():
+    # Keep the Playwright driver lifecycle inside this module: when the module's
+    # tests finish, browser.close() and sync_playwright()'s exit run, so later
+    # modules (e.g. tests/web) can start their own sync Playwright session.
+    options = _chrome_launch_options()
     with sync_playwright() as playwright:
-        options = _chrome_launch_options()
         try:
             browser = playwright.chromium.launch(**options)
         except PlaywrightError as exc:
@@ -161,8 +164,10 @@ def chrome_browser():
                     "跳过真实浏览器黑盒测试"
                 )
             raise
-        yield browser
-        browser.close()
+        try:
+            yield browser
+        finally:
+            browser.close()
 
 
 @pytest.fixture()
