@@ -17,7 +17,8 @@
  *   - 不自动发起真实测试；仅“本次会话使用”确认后才启用配置。
  *
  * 公开 API（window.TapJuryModelSettings）：
- *   open(options?)    options 可为 {reason, context} 或直接传 context 对象
+ *   open(options?)    options 可为 {reason, context} 或直接传 context 对象；
+ *                     context 也可为字符串（如“返回网页测试 · 已保留…”）
  *   close()
  *   isReady()         DeepSeek 已连接且已“本次会话使用”；勾选 Jev 时 Jev 也须已验证启用
  *   getModelConfig()  就绪时返回 {deepseek:{api_key, model}, jev:{api_key, model, endpoint}|null}，
@@ -97,6 +98,7 @@
   let titleEl = null;
   const ui = {};
   let lastTrigger = null;
+  let documentKeydownBound = false;
   let lastReady = false;
   let lastEmittedKey = "";
   let healthToken = 0;
@@ -759,13 +761,32 @@
     return attention ? "needs-attention" : "needs-config";
   }
 
+  function normalizeContext(value) {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      return trimmed ? trimmed : null;
+    }
+    if (value && typeof value === "object") return value;
+    return null;
+  }
+
   function renderContext() {
     if (!ui.context) return;
-    const ctx = state.context && typeof state.context === "object" ? state.context : null;
-    const show = Boolean(ctx) || state.reason === "need-model";
+    const hasString = typeof state.context === "string" && state.context.trim() !== "";
+    const ctx =
+      state.context && typeof state.context === "object" ? state.context : null;
+    const show = Boolean(ctx) || hasString || state.reason === "need-model";
     if (!show) {
       ui.context.hidden = true;
       ui.context.textContent = "";
+      return;
+    }
+    if (hasString) {
+      const value = state.context.trim();
+      ui.context.textContent = value.indexOf("返回网页测试") === 0
+        ? value
+        : "返回网页测试 · " + value;
+      ui.context.hidden = false;
       return;
     }
     const bits = [];
@@ -1082,8 +1103,17 @@
     ui.globalClear.disabled = false;
   }
 
+  function focusIsInsidePanel() {
+    const active = document.activeElement;
+    if (!active || !panelEl || !panelEl.contains(active)) return false;
+    if (active.closest("[hidden]")) return false;
+    return true;
+  }
+
   function render() {
     if (!initialized || !rootEl) return;
+    const restoreFocus =
+      state.open && panelEl && panelEl.contains(document.activeElement);
     rootEl.hidden = !state.open;
     rootEl.setAttribute("aria-hidden", state.open ? "false" : "true");
     ui.readonly.hidden = state.secure;
@@ -1094,6 +1124,13 @@
     renderCredentialNotice();
     renderFooter();
     renderTopbar({ ready: isReady(), status: computeStatus(), mode: currentMode() });
+    if (restoreFocus && !focusIsInsidePanel() && titleEl) {
+      try {
+        titleEl.focus();
+      } catch (error) {
+        /* ignore focus failures */
+      }
+    }
   }
 
   function updateTopbar(payload) {
@@ -1599,7 +1636,8 @@
     announce("已启用测试用户模型（本次会话）");
     render();
     emitChange();
-    if (ui.deepseekReplace && !ui.deepseekReplace.disabled) ui.deepseekReplace.focus();
+    const preferred = ui.deepseekReplace && !ui.deepseekReplace.disabled ? ui.deepseekReplace : null;
+    focusPanelTarget(preferred);
   }
 
   function useJev() {
@@ -1621,7 +1659,8 @@
     announce("已启用 Jev Ultrafast（本次会话）");
     render();
     emitChange();
-    if (ui.jevReplace && !ui.jevReplace.disabled) ui.jevReplace.focus();
+    const preferred = ui.jevReplace && !ui.jevReplace.disabled ? ui.jevReplace : null;
+    focusPanelTarget(preferred);
   }
 
   function replaceDeepseek() {
@@ -1771,23 +1810,28 @@
   function open(options) {
     ensureInitialized();
     if (!initialized) return;
-    const opts = options && typeof options === "object" ? options : {};
+    const raw = options;
+    const opts = raw && typeof raw === "object" ? raw : null;
     const wasOpen = state.open;
     if (!wasOpen) {
       const active = document.activeElement;
       lastTrigger = active && active !== document.body && active !== document.documentElement ? active : null;
     }
-    if ("reason" in opts || "context" in opts) {
+    if (opts && ("reason" in opts || "context" in opts)) {
       state.reason = typeof opts.reason === "string" ? opts.reason : null;
-      state.context = opts.context && typeof opts.context === "object" ? opts.context : null;
-    } else if (Object.keys(opts).length > 0) {
+      state.context = normalizeContext(opts.context);
+    } else if (opts && Object.keys(opts).length > 0) {
       state.reason = null;
       state.context = opts;
+    } else if (typeof raw === "string") {
+      state.reason = null;
+      state.context = normalizeContext(raw);
     } else {
       state.reason = null;
       state.context = null;
     }
     state.open = true;
+    attachDocumentKeydown();
     render();
     fetchHealth();
     if (state.reason === "need-model") {
@@ -1801,6 +1845,7 @@
     if (!initialized || !state.open) return;
     const opts = options || {};
     state.open = false;
+    detachDocumentKeydown();
     render();
     const trigger = lastTrigger;
     lastTrigger = null;
@@ -1830,8 +1875,38 @@
     });
   }
 
+  function focusPanelTarget(preferred) {
+    if (preferred && typeof preferred.focus === "function") {
+      try {
+        preferred.focus();
+      } catch (error) {
+        /* ignore focus failures */
+      }
+      if (focusIsInsidePanel()) return;
+    }
+    if (titleEl) {
+      try {
+        titleEl.focus();
+      } catch (error) {
+        /* ignore focus failures */
+      }
+    }
+  }
+
+  function attachDocumentKeydown() {
+    if (documentKeydownBound) return;
+    document.addEventListener("keydown", handleKeydown, true);
+    documentKeydownBound = true;
+  }
+
+  function detachDocumentKeydown() {
+    if (!documentKeydownBound) return;
+    document.removeEventListener("keydown", handleKeydown, true);
+    documentKeydownBound = false;
+  }
+
   function handleKeydown(event) {
-    if (!state.open) return;
+    if (!state.open || event.isComposing) return;
     if (event.key === "Escape") {
       event.preventDefault();
       close();
@@ -1937,7 +2012,6 @@
     rootEl.addEventListener("click", function (event) {
       if (event.target === rootEl) close();
     });
-    panelEl.addEventListener("keydown", handleKeydown);
 
     const openButton = document.getElementById("tj-model-settings-open");
     if (openButton) {
