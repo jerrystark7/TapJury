@@ -6,6 +6,7 @@
 - 符合冻结 Executor/Session 协议的**适配器骨架**：`tapjury/device/freefall.py`、`tapjury/device/__init__.py`
 - 仅使用假后端（fake backend）的**单元测试**：`tests/device/test_freefall_adapter_unit.py`（测试名均以 `_unit` 结尾，测试文件头明确标注不是实机证据）
 - T-018 增量：设备能力状态接口 `tapjury/device/capabilities.py`（`capabilities()`，供 `GET /api/apps/capabilities` 使用）与假探测单元测试 `tests/device/test_capabilities_unit.py`（见第 10 节）
+- T-029 v2 增量：在 T-018 字段基础上新增 `missing` / `next_step` / `details` / `verified` 与顶层 `local_executor` 纯数据（见第 10.6 节与 `docs/device/capabilities.md`）
 - 本核对报告
 
 v0.1 只有 Web 在真实 Chrome 中实测（`tested_in_this_run`）；桌面 / Android / iOS 一律保持 `not_verified`（桌面当前为 `blocked`）。本报告、代码、测试均不声称桌面已验证。
@@ -280,7 +281,7 @@ uv run pytest tests/device -q
 
 ### 10.1 返回结构与字段
 
-`capabilities()` 返回三个平台条目，每个条目严格只有 `status`、`via`、`reason`、`recovery` 四个字符串字段：
+`capabilities()` 返回三个平台条目，每个条目严格只有 `status`、`via`、`reason`、`recovery` 四个字符串字段（T-029 v2 在此之上新增字段，旧字段保持不变；见第 10.6 节与 `docs/device/capabilities.md`）：
 
 ```json
 {
@@ -339,3 +340,18 @@ uv run pytest tests/device -q
 - T-018 后 `uv run pytest tests/device -q` → `45 passed`（T-010 适配器骨架 28 个 + T-018 capabilities 17 个；全部为假后端/假探测单元测试，**不是实机或真实设备证据**）。
 - `uv run pytest tests/shared -q` → `35 passed`（未修改共享契约，无回归）。
 - T-018 未新增依赖（无 `pillow`/`mcp`），未修改根配置，未进行任何真实桌面/移动设备操作；桌面状态 `blocked`/`not_verified`，Android/iOS `not_verified`。
+
+### 10.6 T-029 v2：App / 设备状态结构化与本地执行器连接语义
+
+完整数据契约见 `docs/device/capabilities.md`；此处仅记录与 T-018 的差异：
+
+- 三个平台条目在保留旧字段 `status` / `via` / `reason` / `recovery`（类型、取值、语义完全不变）的基础上新增：
+  - `missing: list[str]`：可渲染的具体缺项列表；桌面复用真实缺失前提（未安装 Freefall.app、缺少 readiness.json、Screen Recording / Accessibility / Input Monitoring 权限），Android/iOS 列出真实设备与授权、已签名并可信任的测试构建、Appium/驱动环境、真机执行器未接入；无阻塞项时为 `[]`。
+  - `next_step: str`：下一步可执行动作（`blocked`/`not_verified` 非空；`ready` 为“无需操作……”）。
+  - `details: str`：折叠区技术诊断（app 是否安装、readiness.json 状态、权限状态、problems、后端验证标记、探测阻塞项、提示），已脱敏，不含个人绝对路径或密钥。
+  - `verified: bool`：是否已有真实设备/真机运行证据；生产默认恒为 `false`（`FREE_FALL_BACKEND_VERIFIED=False`，Android/iOS 恒 `false`），仅单测注入的桌面假就绪分支为 `true`（明确标注为单元测试注入，**不是实机证据**）。
+- 新增顶层 `local_executor` 纯数据（与 `desktop`/`android`/`ios` 同级）：
+  - `required: true`、`note`、`detect` 使用 TJLead 指定文案：访客的 localhost、桌面 App 与真机只经访客本人连接的本地 TapJury 执行器运行，云服务不代访客访问本机目标；检测语义为本地 serve `GET /api/health` 的 `public=false` → 本地执行器、`public=true` → 云端执行器。
+  - 设备层只返回数据：不做网络检测、不实现云端—本地互联、不访问任何本机目标。
+- 仍为只读、幂等、无副作用；不启动 Freefall.app/freefall CLI、不调用任何 Freefall MCP 工具、不抓屏、不联网、不触发权限提示、不改系统授权。
+- 单测 `tests/device/test_capabilities_unit.py` 已覆盖新字段结构与类型、`local_executor` 精确键值/纯数据、假探测阻塞缺项与 `next_step`、假就绪分支、生产 `verified=False`、脱敏与新鲜副本；全部为假探测单元测试，**未进行真实桌面或真实设备验证**。本机生产输出仍为 desktop=`blocked`、Android/iOS=`not_verified`、三平台 `verified=false`。

@@ -8,7 +8,10 @@ backend and real run evidence exist); see ``docs/device/freefall.md`` for the
 pinned upstream commit, block evidence and recovery conditions.
 
 T-018 adds ``capabilities()``: the data source for ``GET /api/apps/capabilities``
-(contracts-live.md §8), read-only and side-effect free.
+(contracts-live.md §8), read-only and side-effect free. T-029 v2 extends each
+platform entry with ``missing`` / ``next_step`` / ``details`` / ``verified``
+and adds the top-level ``local_executor`` connection-semantics data (see
+``docs/device/capabilities.md``); production never reports ``verified=True``.
 """
 from .capabilities import (
     CAPABILITY_PLATFORMS,
