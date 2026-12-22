@@ -73,18 +73,20 @@ class ServerConfig:
     web_dir: Path = DEFAULT_WEB_DIR
 
     def __post_init__(self) -> None:
-        self.runs_dir = Path(self.runs_dir)
-        self.web_dir = Path(self.web_dir)
+        # Absolute paths: child processes use cwd=REPO_ROOT, so relative dirs
+        # must be resolved against the server's own cwd once (T-020 U-03).
+        self.runs_dir = Path(self.runs_dir).expanduser().resolve()
+        self.web_dir = Path(self.web_dir).expanduser().resolve()
         if self.replay_dir is not None:
-            self.replay_dir = Path(self.replay_dir)
+            self.replay_dir = Path(self.replay_dir).expanduser().resolve()
 
     @property
     def analyses_dir(self) -> Path:
-        return self.runs_dir.resolve().parent / "analyses"
+        return self.runs_dir.parent / "analyses"
 
     @property
     def logs_dir(self) -> Path:
-        return self.runs_dir.resolve().parent / "logs"
+        return self.runs_dir.parent / "logs"
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +154,56 @@ def _host_from_header(host_header: str) -> str:
 def _is_loopback_url(url: str) -> bool:
     parsed = urlsplit(url)
     return parsed.scheme in ("http", "https") and (parsed.hostname or "") in LOCAL_HOSTS
+
+
+def _origin_allowed(origin: str) -> bool:
+    """CSRF guard: only loopback origins may call the state-changing API."""
+    if not isinstance(origin, str) or not origin.strip() or origin == "null":
+        return False
+    parsed = urlsplit(origin.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if parsed.hostname not in LOCAL_HOSTS:
+        return False
+    return not (parsed.path not in ("", "/") or parsed.query or parsed.fragment)
+
+
+def _validate_max_steps(body: dict[str, Any]) -> tuple[int | None, str | None]:
+    value = body.get("max_steps")
+    if value is None:
+        return None, None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 200:
+        return None, "max_steps must be an integer between 1 and 200"
+    return value, None
+
+
+def _authorize_plan(plan: Plan, config: ServerConfig) -> tuple[int, str, str] | None:
+    """Reject remote targets when the server itself was not started with --allow-remote."""
+    if config.allow_remote:
+        return None
+    if plan.safety.allow_remote:
+        return (
+            403,
+            "remote_not_allowed",
+            "计划声明 safety.allow_remote=true，但服务端未启用 --allow-remote 授权",
+        )
+    target = plan.target
+    if target is not None:
+        hostname = urlsplit(target.entry).hostname or ""
+        if hostname not in LOCAL_HOSTS:
+            return (
+                403,
+                "remote_not_allowed",
+                "非回环目标需要在启动服务时显式传入 --allow-remote 授权",
+            )
+        for origin in plan.safety.allowed_origins:
+            if (urlsplit(origin).hostname or "") not in LOCAL_HOSTS:
+                return (
+                    403,
+                    "remote_not_allowed",
+                    "计划的 allowed_origins 含非回环来源，但服务端未启用 --allow-remote 授权",
+                )
+    return None
 
 
 def _run_rel_allowed(rel: str) -> bool:
@@ -229,7 +281,9 @@ def _detail_for(config: ServerConfig, run_dir: Path, source: str) -> dict[str, A
 # Subprocess spawning (module-level so tests can patch)
 # ---------------------------------------------------------------------------
 
-def spawn_plan_run(config: ServerConfig, plan_path: Path, run_id: str) -> None:
+def spawn_plan_run(
+    config: ServerConfig, plan_path: Path, run_id: str, max_steps: int | None = None
+) -> None:
     cmd = [
         sys.executable,
         "-m",
@@ -242,6 +296,8 @@ def spawn_plan_run(config: ServerConfig, plan_path: Path, run_id: str) -> None:
         "--run-id",
         run_id,
     ]
+    if max_steps is not None:
+        cmd.extend(["--max-steps", str(max_steps)])
     _spawn(config, run_id, cmd)
 
 
@@ -252,6 +308,7 @@ def spawn_retest_run(
     target_version: str,
     entry: str | None,
     run_id: str,
+    max_steps: int | None = None,
 ) -> None:
     cmd = [
         sys.executable,
@@ -271,6 +328,8 @@ def spawn_retest_run(
     ]
     if entry:
         cmd.extend(["--entry", entry])
+    if max_steps is not None:
+        cmd.extend(["--max-steps", str(max_steps)])
     _spawn(config, run_id, cmd)
 
 
@@ -309,6 +368,7 @@ class TapJuryServer(ThreadingHTTPServer):
         self.config = config
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self._handle_lock = threading.Lock()
         super().__init__((config.host, config.port), TapJuryHandler)
 
     def register_pending(self, run_id: str) -> None:
@@ -700,6 +760,16 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         try:
             if not self._host_ok():
                 return self._error(403, "forbidden_host", "Host header must be a loopback address")
+            # CSRF guard (T-020 U-01): JSON-only bodies, same-origin fetches only.
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+                return self._error(403, "forbidden_site", "cross-site requests are not allowed")
+            origin = self.headers.get("Origin")
+            if origin is not None and not _origin_allowed(origin):
+                return self._error(403, "forbidden_origin", "Origin must be a loopback TapJury page")
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                return self._error(415, "unsupported_media_type", "Content-Type must be application/json")
             split = urlsplit(self.path)
             path = split.path
             if not path.startswith("/api/"):
@@ -863,6 +933,12 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 "platform_not_supported",
                 f"平台 {plan.target.platform!r} 尚未支持/未验证；当前仅支持 web",
             )
+        denied = _authorize_plan(plan, cfg)
+        if denied is not None:
+            return self._error(*denied)
+        max_steps, max_steps_error = _validate_max_steps(body)
+        if max_steps_error:
+            return self._error(400, "invalid_max_steps", max_steps_error)
         run_id = new_run_id()
         try:
             cfg.analyses_dir.mkdir(parents=True, exist_ok=True)
@@ -872,7 +948,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             return self._error(500, "storage_error", "cannot store plan")
         self.server.register_pending(run_id)  # type: ignore[attr-defined]
         try:
-            spawn_plan_run(cfg, plan_path, run_id)
+            spawn_plan_run(cfg, plan_path, run_id, max_steps=max_steps)
         except Exception as exc:
             self.server.clear_pending(run_id)  # type: ignore[attr-defined]
             return self._error(500, "spawn_failed", f"cannot start run: {type(exc).__name__}")
@@ -895,6 +971,12 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         if case_id is not None:
             if not isinstance(case_id, str) or not is_safe_identifier(case_id):
                 return self._error(400, "invalid_case_id", "case_id is invalid")
+        meta = _read_json(found[0] / "run.json")
+        if _derive_status(meta) in FINAL_STATUSES:
+            # Already finished: harmless no-op, do not write control.json (U-10).
+            return self._send_json(
+                200, {"ok": True, "case_id": case_id, "already_finished": True}
+            )
         control = {
             "action": "stop_case" if case_id else "stop_all",
             "case_id": case_id,
@@ -912,7 +994,9 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         found = _run_dir_for(cfg, run_id)
         if not found:
             return self._error(404, "run_not_found", f"unknown run: {run_id}")
-        run_dir = found[0]
+        run_dir, source = found
+        if source != "run":
+            return self._error(400, "replay_read_only", "回放快照为只读，不能修改处理标记")
         issue_id = body.get("issue_id")
         handled = body.get("handled")
         if not isinstance(issue_id, str) or not ISSUE_ID_RE.fullmatch(issue_id):
@@ -930,16 +1014,27 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         if issue_id not in known_ids:
             return self._error(400, "unknown_issue", f"unknown issue id: {issue_id}")
         handled_path = run_dir / "handled.json"
-        state = _read_json(handled_path) or {}
-        state[issue_id] = {"handled": handled, "updated_at": utc_now()}
-        try:
-            _atomic_write_json(handled_path, state)
-        except OSError:
-            return self._error(500, "storage_error", "cannot write handled.json")
-        try:
-            rebuild_report(run_dir)
-        except Exception:
-            return self._error(500, "report_failed", "handled.json saved but report rebuild failed")
+        with self.server._handle_lock:  # type: ignore[attr-defined]
+            previous = handled_path.read_bytes() if handled_path.is_file() else None
+            state = _read_json(handled_path) or {}
+            state[issue_id] = {"handled": handled, "updated_at": utc_now()}
+            try:
+                _atomic_write_json(handled_path, state)
+            except OSError:
+                return self._error(500, "storage_error", "cannot write handled.json")
+            try:
+                rebuild_report(run_dir)
+            except Exception:
+                # Roll back handled.json so state and report stay consistent (U-12).
+                try:
+                    if previous is None:
+                        if handled_path.exists():
+                            handled_path.unlink()
+                    else:
+                        handled_path.write_bytes(previous)
+                except OSError:
+                    pass
+                return self._error(500, "report_failed", "报告重建失败，已回滚处理标记")
         return self._send_json(200, {"ok": True, "issue_id": issue_id, "handled": handled})
 
     def _post_retest(self, run_id: str, body: dict[str, Any]) -> None:
@@ -975,10 +1070,18 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             return self._error(400, "unknown_case", f"case {case_id!r} is not a must case of the original run")
         if case.scope != "must":
             return self._error(400, "unknown_case", f"case {case_id!r} is not a must case of the original run")
+        denied = _authorize_plan(plan, cfg)
+        if denied is not None:
+            return self._error(*denied)
+        max_steps, max_steps_error = _validate_max_steps(body)
+        if max_steps_error:
+            return self._error(400, "invalid_max_steps", max_steps_error)
         new_id = new_run_id()
         self.server.register_pending(new_id)  # type: ignore[attr-defined]
         try:
-            spawn_retest_run(cfg, original_dir, case_id, target_version.strip(), entry, new_id)
+            spawn_retest_run(
+                cfg, original_dir, case_id, target_version.strip(), entry, new_id, max_steps=max_steps
+            )
         except Exception as exc:
             self.server.clear_pending(new_id)  # type: ignore[attr-defined]
             return self._error(500, "spawn_failed", f"cannot start retest: {type(exc).__name__}")

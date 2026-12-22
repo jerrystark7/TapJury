@@ -317,7 +317,7 @@ def test_sse_unavailable_for_old_run_and_404(env) -> None:
 def test_post_runs_starts_pending_and_spawns(env, monkeypatch) -> None:
     spawned: list[tuple[Path, str]] = []
 
-    def fake_spawn(config, plan_path, run_id):
+    def fake_spawn(config, plan_path, run_id, max_steps=None):
         spawned.append((Path(plan_path), run_id))
 
     monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
@@ -437,16 +437,22 @@ def test_post_analyze_validation_and_success(env, monkeypatch) -> None:
 
 def test_stop_handle_retest_and_retests(env, monkeypatch) -> None:
     rid = "r-20261222T030000Z-aaaa"
-    status, data = _json(env, "POST", f"/api/runs/{rid}/stop", {"case_id": None})
+    running_id = "r-20261222T040000Z-bbbb"
+    # Running run: stop writes control.json.
+    status, data = _json(env, "POST", f"/api/runs/{running_id}/stop", {"case_id": None})
     assert status == 200 and data == {"ok": True, "case_id": None}
-    control = json.loads((env.completed / "control.json").read_text(encoding="utf-8"))
+    control = json.loads((env.running / "control.json").read_text(encoding="utf-8"))
     assert control["action"] == "stop_all" and control["case_id"] is None and control["source"] == "web"
-    status, data = _json(env, "POST", f"/api/runs/{rid}/stop", {"case_id": "N-01"})
+    status, data = _json(env, "POST", f"/api/runs/{running_id}/stop", {"case_id": "N-01"})
     assert status == 200
-    control = json.loads((env.completed / "control.json").read_text(encoding="utf-8"))
+    control = json.loads((env.running / "control.json").read_text(encoding="utf-8"))
     assert control["action"] == "stop_case" and control["case_id"] == "N-01"
-    status, data = _json(env, "POST", f"/api/runs/{rid}/stop", {"case_id": "../x"})
+    status, data = _json(env, "POST", f"/api/runs/{running_id}/stop", {"case_id": "../x"})
     assert status == 400
+    # Finished run: harmless no-op, no control.json written (U-10).
+    status, data = _json(env, "POST", f"/api/runs/{rid}/stop", {"case_id": None})
+    assert status == 200 and data.get("already_finished") is True
+    assert not (env.completed / "control.json").exists()
     status, data = _json(env, "POST", "/api/runs/replay-demo/stop", {"case_id": None})
     assert status == 404
 
@@ -466,7 +472,7 @@ def test_stop_handle_retest_and_retests(env, monkeypatch) -> None:
 
     spawned: list[dict] = []
 
-    def fake_retest(config, original_dir, case_id, target_version, entry, run_id):
+    def fake_retest(config, original_dir, case_id, target_version, entry, run_id, max_steps=None):
         spawned.append({"original_dir": Path(original_dir), "case_id": case_id, "target_version": target_version, "entry": entry, "run_id": run_id})
 
     monkeypatch.setattr(server_app, "spawn_retest_run", fake_retest)
@@ -514,3 +520,95 @@ def test_serve_main_rejects_non_loopback_host() -> None:
     with pytest.raises(ValueError):
         create_server(ServerConfig(host="0.0.0.0"))
     assert serve_main(["--port", "not-a-port"]) == 3
+
+
+def test_csrf_guards_on_post(env, monkeypatch) -> None:
+    monkeypatch.setattr(server_app, "spawn_plan_run", lambda *a, **k: None)
+    split = urlsplit(env.base)
+    conn = http.client.HTTPConnection(split.hostname, split.port, timeout=10)
+    payload = json.dumps({"plan": sample_plan_dict()}).encode()
+    try:
+        # text/plain body must be rejected before parsing (U-01).
+        conn.request("POST", "/api/runs", body=payload, headers={"Content-Type": "text/plain", "Origin": "https://evil.example"})
+        resp = conn.getresponse(); body = json.loads(resp.read()); assert resp.status == 403 and body["code"] == "forbidden_origin"
+    finally:
+        conn.close()
+    status, data = _request_json_raw(env, "/api/runs", payload, {"Content-Type": "text/plain"})
+    assert status == 415 and data["code"] == "unsupported_media_type"
+    status, data = _request_json_raw(env, "/api/runs", payload, {"Content-Type": "application/json", "Origin": "https://evil.example"})
+    assert status == 403 and data["code"] == "forbidden_origin"
+    status, data = _request_json_raw(env, "/api/runs", payload, {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"})
+    assert status == 403 and data["code"] == "forbidden_site"
+    status, data = _request_json_raw(env, "/api/runs", payload, {"Content-Type": "application/json", "Origin": "http://127.0.0.1:8799", "Sec-Fetch-Site": "same-origin"})
+    assert status == 202
+    status, data = _request_json_raw(env, "/api/runs", payload, {"Content-Type": "application/json; charset=utf-8", "Origin": env.base, "Sec-Fetch-Site": "none"})
+    assert status == 202
+
+
+def _request_json_raw(env, path: str, payload: bytes, headers: dict[str, str]):
+    split = urlsplit(env.base)
+    conn = http.client.HTTPConnection(split.hostname, split.port, timeout=10)
+    try:
+        conn.request("POST", path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read())
+    finally:
+        conn.close()
+
+
+def test_plan_allow_remote_bypass_is_rejected(env, monkeypatch) -> None:
+    monkeypatch.setattr(server_app, "spawn_plan_run", lambda *a, **k: None)
+    remote = sample_plan_dict()
+    remote["target"]["entry"] = "https://example.com/"
+    remote["safety"]["allow_remote"] = True
+    status, data = _json(env, "POST", "/api/runs", {"plan": remote})
+    assert status == 403 and data["code"] == "remote_not_allowed"
+    # Remote retest of a run whose plan declared allow_remote is also rejected.
+    run_dir = env.runs_dir / "r-20261222T080000Z-ffff"
+    _write_json(
+        run_dir / "run.json",
+        {"schema_version": 1, "run_id": run_dir.name, "finished_at": "2026-12-22T08:01:00Z", "status": "completed", "cases_planned": ["N-01"]},
+    )
+    _write_json(run_dir / "plan.json", remote)
+    _write_json(run_dir / "report.json", {"schema_version": 1, "run_id": run_dir.name, "counts": {"must_total": 1}, "issues": [], "ux_findings": [], "comparison": []})
+    monkeypatch.setattr(server_app, "spawn_retest_run", lambda *a, **k: None)
+    status, data = _json(env, "POST", f"/api/runs/{run_dir.name}/retest", {"case_id": "N-01", "target_version": "C"})
+    assert status == 403 and data["code"] == "remote_not_allowed"
+
+
+def test_server_config_resolves_relative_runs_dir(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    cfg = ServerConfig(runs_dir=Path("rel/runs"), replay_dir=Path("rel/replay"), web_dir=Path("web"))
+    assert cfg.runs_dir.is_absolute()
+    assert cfg.runs_dir == (tmp_path / "rel" / "runs").resolve()
+    assert cfg.analyses_dir == (tmp_path / "rel" / "analyses").resolve()
+    assert cfg.logs_dir == (tmp_path / "rel" / "logs").resolve()
+
+
+def test_replay_handle_read_only_and_handle_rollback(env, monkeypatch) -> None:
+    status, data = _json(env, "POST", "/api/runs/replay-demo/handle", {"issue_id": "I-01", "handled": True})
+    assert status == 400 and data["code"] == "replay_read_only"
+    assert not (env.replay / "handled.json").exists()
+    rid = "r-20261222T030000Z-aaaa"
+
+    def broken_rebuild(run_dir):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server_app, "rebuild_report", broken_rebuild)
+    status, data = _json(env, "POST", f"/api/runs/{rid}/handle", {"issue_id": "I-01", "handled": True})
+    assert status == 500 and data["code"] == "report_failed"
+    assert not (env.completed / "handled.json").exists()
+
+
+def test_max_steps_passed_to_spawn(env, monkeypatch) -> None:
+    seen: list[int | None] = []
+
+    def fake_spawn(config, plan_path, run_id, max_steps=None):
+        seen.append(max_steps)
+
+    monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
+    status, data = _json(env, "POST", "/api/runs", {"plan": sample_plan_dict(), "max_steps": 7})
+    assert status == 202 and seen == [7]
+    for bad in (0, 201, "5", True):
+        status, data = _json(env, "POST", "/api/runs", {"plan": sample_plan_dict(), "max_steps": bad})
+        assert status == 400 and data["code"] == "invalid_max_steps"

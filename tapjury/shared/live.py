@@ -132,9 +132,9 @@ class LiveJournal:
             if self._fh is None:
                 raise RuntimeError("LiveJournal is closed")
             self._seq += 1
-            payload = dict(data or {})
-            if self.literals:
-                payload = redact_obj(payload, self.literals)
+            # Always pass through shared redaction (built-in patterns apply even
+            # when no extra literals were configured) — T-020 U-11.
+            payload = redact_obj(dict(data or {}), self.literals)
             event: dict[str, Any] = {
                 "schema_version": LIVE_SCHEMA_VERSION,
                 "seq": self._seq,
