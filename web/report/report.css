@@ -1274,6 +1274,21 @@ textarea {
   display: none;
 }
 
+/* T-039: numbered short name + role stay visually distinct inside user chips. */
+.user-chip {
+  white-space: normal;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.user-chip-sep {
+  opacity: 0.72;
+}
+
+.user-chip-role {
+  font-weight: var(--font-weight-regular, 400);
+}
+
 @media (max-width: 1023px) {
   .detail-grid,
   .details-grid {

@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from tapjury.report.identity import identity_fields, resolve_user_identity
 from tapjury.report.render import render_markdown
 from tapjury.shared.models import (
     PRIORITY_BY_CATEGORY,
@@ -981,6 +982,7 @@ def _build_report_with_literals(run_dir: Path) -> tuple[dict[str, Any], tuple[st
         verdict = state.verdict
         operator = verdict.get("operator") if isinstance(verdict.get("operator"), dict) else {}
         acceptance = case.acceptance
+        user_short_name, user_role = resolve_user_identity(state.user_id, state.user_name)
         cases_out.append(
             {
                 "case_id": case_id,
@@ -990,6 +992,8 @@ def _build_report_with_literals(run_dir: Path) -> tuple[dict[str, Any], tuple[st
                 "priority": case.priority,
                 "user_id": state.user_id,
                 "user_name": state.user_name,
+                "user_short_name": user_short_name,
+                "user_role": user_role,
                 "result": state.result,
                 "reason": str(verdict.get("reason") or ""),
                 "missing": _str_list(verdict.get("missing")),
@@ -1060,10 +1064,20 @@ def _build_report_with_literals(run_dir: Path) -> tuple[dict[str, Any], tuple[st
             steps = state.trace.max_step()
         meta_user = meta.get("user_id")
         user_id = meta_user if isinstance(meta_user, str) and meta_user else state.user_id
+        session_profile = user_by_id.get(user_id)
+        session_user_name = (
+            session_profile.name
+            if session_profile is not None
+            else (state.user_name if user_id == state.user_id else "")
+        )
+        session_short_name, session_role = resolve_user_identity(user_id, session_user_name)
         sessions_out.append(
             {
                 "case_id": case_id,
                 "user_id": user_id,
+                "user_name": session_user_name,
+                "user_short_name": session_short_name,
+                "user_role": session_role,
                 "status": status,
                 "steps": int(steps),
                 "trace": (
@@ -1670,12 +1684,15 @@ def _apply_retest(
         if case_id in retested_case_ids:
             continue
         raw_issue_ids = orig_case.get("issue_ids")
+        not_retested_short, not_retested_role = identity_fields(orig_case)
         not_retested.append(
             {
                 "case_id": case_id,
                 "title": orig_case.get("title"),
                 "user_id": orig_case.get("user_id"),
                 "user_name": orig_case.get("user_name"),
+                "user_short_name": not_retested_short,
+                "user_role": not_retested_role,
                 "result": orig_case.get("result"),
                 "issue_ids": (
                     [str(item) for item in raw_issue_ids]

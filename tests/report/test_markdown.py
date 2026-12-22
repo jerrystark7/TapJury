@@ -56,7 +56,7 @@ def test_report_md_sections_scope_and_relative_links(tmp_path: Path) -> None:
     assert "实际：重开后同一条记录仍显示周六在东门集合。" in section01
     assert "修复目标：保证已确认保存的修改可在重开后读回。" in section01
     assert "影响范围：1 名用户 / 1 个任务 / 本轮观察到 1 次" in section01
-    assert "关联任务：N-03（回访者 U3，FAIL）" in section01
+    assert "关联任务：N-03（小岚（回访者，U3），FAIL）" in section01
     assert "[E08](evidence/N-03/step-0000.png)" in section01
     assert "[E09](evidence/N-03/step-0003.png)" in section01
     assert "[E10](evidence/N-03/step-0006.png)" in section01
@@ -72,9 +72,9 @@ def test_report_md_sections_scope_and_relative_links(tmp_path: Path) -> None:
     section03 = md.split("## 03 逐项结果", 1)[1].split("## 04", 1)[0]
     assert section03.index("N-03") < section03.index("N-02")
     assert "**FAIL**" not in section03  # no bold-only color/format reliance; raw text used
-    assert "N-03 · 回访者（U3）· FAIL" in section03
-    assert "N-01 · 新手（U1）· PASS" in section03
-    assert "N-02 · 高频用户（U2）· PASS" in section03
+    assert "N-03 · 小岚（回访者，U3）· FAIL" in section03
+    assert "N-01 · 小禾（新手，U1）· PASS" in section03
+    assert "N-02 · 阿迅（高频用户，U2）· PASS" in section03
 
     # 04 explore copy.
     section04 = md.split("## 04 探索与待确认范围", 1)[1].split("## 05", 1)[0]
