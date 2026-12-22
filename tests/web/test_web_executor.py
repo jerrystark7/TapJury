@@ -946,6 +946,95 @@ def test_cross_site_iframe_oopif_requests_are_guarded(server, tmp_path):
         iframe_host.stop()
 
 
+def _status_line(obs: Observation) -> str:
+    lines = [line for line in obs.text.splitlines() if line.startswith("鼠标事件：")]
+    assert lines, obs.text
+    return lines[-1]
+
+
+@requires_chrome
+def test_real_pointer_moves_millisecond_samples_and_hover_reverification(server, tmp_path):
+    executor = WebExecutor(tmp_path, make_target(server, "/motion"))
+    with open_session(executor, make_case("M-01"), make_user()) as session:
+        obs = session.observe(0)
+
+        button = find_element(obs, role="button", name="移动点击")
+        res = session.act(Action(type="click", target=button.id), 1)
+        assert res.ok, res.error
+        assert "点击：移动点击" in res.observation.text
+        meta = res.meta or {}
+        moves = meta["moves"]
+        assert 8 <= len(moves) <= 16
+        assert all(len(point) == 3 for point in moves)
+        assert moves[0][2] == 0
+        times = [point[2] for point in moves]
+        assert times == sorted(times) and all(isinstance(t, int) for t in times)
+        assert 100 <= times[-1] <= 500
+        hit = meta["hit"]
+        assert moves[-1][0] == hit["x"] and moves[-1][1] == hit["y"]
+        assert hit == pytest.approx({"x": 190.0, "y": 142.0})
+        assert meta["element_box"] == pytest.approx(
+            {"x": 120.0, "y": 120.0, "width": 140.0, "height": 44.0}
+        )
+        assert "最后：190,142" in _status_line(res.observation)
+        assert all(0 <= point[0] < 1280 and 0 <= point[1] < 800 for point in moves)
+        assert len({(point[0], point[1]) for point in moves}) >= 5
+        event_count = int(_status_line(res.observation).split("鼠标事件：")[1].split("|")[0])
+        assert event_count >= len(moves) - 1
+        prev_end = moves[-1][:2]
+
+        field = find_element(res.observation, role="textbox", name="移动输入")
+        res = session.act(Action(type="fill", target=field.id, text="移动测试"), 2)
+        assert res.ok, res.error
+        meta = res.meta or {}
+        moves = meta["moves"]
+        assert 8 <= len(moves) <= 16
+        assert moves[0][:2] == pytest.approx(prev_end)
+        assert moves[-1][:2] == pytest.approx([meta["focus"]["x"], meta["focus"]["y"]])
+        assert meta["focus"] == pytest.approx({"x": 220.0, "y": 238.0})
+        assert "hit" not in meta
+        assert "输入：移动测试" in res.observation.text
+        prev_end = moves[-1][:2]
+
+        select_el = find_element(res.observation, role="combobox", name="移动选择")
+        res = session.act(Action(type="select", target=select_el.id, value="two"), 3)
+        assert res.ok, res.error
+        meta = res.meta or {}
+        moves = meta["moves"]
+        assert moves[0][:2] == pytest.approx(prev_end)
+        assert moves[-1][:2] == pytest.approx([meta["hit"]["x"], meta["hit"]["y"]])
+        assert meta["hit"] == pytest.approx({"x": 200.0, "y": 316.0})
+        assert find_element(res.observation, role="combobox", name="移动选择").value == "two"
+        assert "选择：two" in res.observation.text
+        prev_end = moves[-1][:2]
+
+        # Hover layout shift: re-verify after moving, correct to the fresh center, then click.
+        hover_btn = find_element(res.observation, role="button", name="悬停位移按钮")
+        res = session.act(Action(type="click", target=hover_btn.id), 4)
+        assert res.ok, res.error
+        assert "点击：悬停位移按钮:1" in res.observation.text
+        meta = res.meta or {}
+        moves = meta["moves"]
+        assert moves[-1][:2] == pytest.approx([meta["hit"]["x"], meta["hit"]["y"]])
+        assert meta["hit"] == pytest.approx({"x": 670.0, "y": 202.0})
+        assert moves[0][:2] == pytest.approx(prev_end)
+
+        # Hover overlay: post-move re-verification detects coverage -> stale, no click.
+        cover_btn = find_element(res.observation, role="button", name="悬停遮挡按钮")
+        res = session.act(Action(type="click", target=cover_btn.id), 5)
+        assert not res.ok and (res.error or "").startswith("stale target:")
+        assert "covered" in (res.error or "")
+        assert "点击：悬停位移按钮:1" in _status_line(res.observation)
+        assert res.meta is not None and "hit" not in res.meta
+        assert_screenshot(executor, res.observation, "M-01")
+
+        # Hover removal: detached target -> stale, no click.
+        vanish_btn = find_element(res.observation, role="button", name="悬停消失按钮")
+        res = session.act(Action(type="click", target=vanish_btn.id), 6)
+        assert not res.ok and (res.error or "").startswith("stale target:")
+        assert "点击：悬停位移按钮:1" in _status_line(res.observation)
+
+
 @requires_chrome
 def test_geometry_meta_viewport_boxes_and_failed_actions(server, tmp_path):
     executor = WebExecutor(tmp_path, make_target(server, "/geometry"))

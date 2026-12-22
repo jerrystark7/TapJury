@@ -25,6 +25,24 @@ Upstream review (2026-12-22)
   and is not vendored or used. ``playwright==1.66.1`` is Apache-2.0
   (Microsoft Corporation).
 
+Real pointer movement and millisecond samples (T-023)
+--------------------------------------------------
+Before a targeted ``click`` / ``fill`` / ``select`` the real pointer is moved
+with CDP ``Input.dispatchMouseEvent`` (``mouseMoved``) along an
+``easeInOutCubic`` path from the true current pointer position (viewport centre
+for the first action of a session) to the target centre: 120-360 ms, 8-14
+segments plus the t=0 start sample (9-15 samples; hover-layout correction may
+append one or two real correction samples). After the move the target is
+re-verified (connected, visible, enabled, in viewport, ``elementFromPoint``);
+if a hover layout shift moved it, one real correction move is dispatched and
+re-verified, otherwise the action is not executed and returns ``stale target:
+...`` with a fresh observation. ``ActionResult.meta`` gains
+``moves: [[x, y, t_ms], ...]`` (relative milliseconds, monotonic, last point
+equals the real ``hit`` or ``focus``); click/select keep ``hit`` + ``element_box``,
+fill keeps ``focus`` + ``element_box`` (no ``hit``). The live page plays these
+samples by milliseconds and leaves old events without ``moves`` static at the
+real landing point.
+
 Live geometry and authorized origins (docs/contracts-live.md section 5, T-015)
 --------------------------------------------------------------------------
 * Every open observation carries ``viewport={"width","height"}`` from the real
@@ -120,6 +138,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import shutil
 import sys
@@ -441,6 +460,13 @@ def _popup_hint_from_info(info: Any) -> str | None:
     return href
 
 
+def _ease_in_out_cubic(t: float) -> float:
+    """Deterministic ease-in-out curve for the real pointer path (0..1 -> 0..1)."""
+    if t < 0.5:
+        return 4.0 * t * t * t
+    return 1.0 - ((-2.0 * t + 2.0) ** 3) / 2.0
+
+
 def _load_plan_safety(run_dir: Path) -> dict[str, Any]:
     """Read ``safety`` from ``<run_dir>/plan.json``; missing/broken -> ``{}``."""
     try:
@@ -533,6 +559,9 @@ class WebSession:
         self._ws_routes: list[Any] = []
         self._cdp: Any = None
         self._main_frame_id: str | None = None
+        self._pointer_pos: tuple[float, float] | None = None
+        self._viewport_w = VIEWPORT_WIDTH
+        self._viewport_h = VIEWPORT_HEIGHT
         self._child_sessions: dict[str, dict[str, Any]] = {}
         self._browser_cdp: Any = None
         self._popup_guard_ready = False
@@ -1109,6 +1138,8 @@ class WebSession:
             vh = int(data.get("h") or VIEWPORT_HEIGHT)
         except (TypeError, ValueError):
             vw, vh = VIEWPORT_WIDTH, VIEWPORT_HEIGHT
+        self._viewport_w = vw
+        self._viewport_h = vh
         return Observation(
             step=step,
             url=url,
@@ -1187,6 +1218,110 @@ class WebSession:
             )
         return ActionResult(ok=True, observation=observation, meta=meta)
 
+    def _dispatch_mouse_moved(self, x: float, y: float) -> None:
+        cdp = self._cdp
+        if cdp is None:
+            raise WebExecutorError("pointer move requires a live page CDP session")
+        cdp.send(
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mouseMoved",
+                "x": float(x),
+                "y": float(y),
+                "button": "none",
+                "buttons": 0,
+            },
+        )
+
+    def _move_timestamp(self, move_start: float, previous_ms: int) -> int:
+        elapsed = int(round((time.monotonic() - move_start) * 1000))
+        return max(elapsed, int(previous_ms) + 1)
+
+    def _move_pointer(self, target_x: float, target_y: float) -> tuple[list[list[Any]], float]:
+        """Move the real pointer via CDP mouseMoved samples; return [[x, y, t_ms], ...]."""
+        vw = float(self._viewport_w or VIEWPORT_WIDTH)
+        vh = float(self._viewport_h or VIEWPORT_HEIGHT)
+        if self._pointer_pos is None:
+            sx, sy = vw / 2.0, vh / 2.0
+        else:
+            sx, sy = self._pointer_pos
+        tx, ty = float(target_x), float(target_y)
+        dist = math.hypot(tx - sx, ty - sy)
+        duration_ms = int(round(min(360.0, max(120.0, 120.0 + dist * 0.18))))
+        segments = 8 if dist < 80 else 10 if dist < 250 else 12 if dist < 600 else 14
+        start = time.monotonic()
+        # moves[0] is the true current pointer position, dispatched as a real move.
+        self._dispatch_mouse_moved(sx, sy)
+        moves: list[list[Any]] = [[sx, sy, 0]]
+        for index in range(1, segments + 1):
+            target_time = start + (duration_ms / 1000.0) * (index / segments)
+            remaining = target_time - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            if index == segments:
+                px, py = tx, ty
+            else:
+                eased = _ease_in_out_cubic(index / segments)
+                px = sx + (tx - sx) * eased
+                py = sy + (ty - sy) * eased
+                px = min(max(px, 0.0), max(0.0, vw - 1.0))
+                py = min(max(py, 0.0), max(0.0, vh - 1.0))
+                px, py = round(px, 2), round(py, 2)
+            self._dispatch_mouse_moved(px, py)
+            t_ms = max(int(round((time.monotonic() - start) * 1000)), int(moves[-1][2]))
+            moves.append([px, py, t_ms])
+        self._pointer_pos = (tx, ty)
+        return moves, start
+
+    def _move_and_reverify(
+        self, page: Page, target: str, info: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, list[list[Any]] | None, str | None]:
+        """Move to the target center, then re-check the real DOM/hit target.
+
+        Hover-triggered menus/layout shifts must never cause a click at a stale
+        position: if the element moved, dispatch a real correction move to the
+        fresh center and verify once more; otherwise return a stale-target error.
+        """
+        x, y = float(info["x"]), float(info["y"])
+        try:
+            moves, move_start = self._move_pointer(x, y)
+        except (PlaywrightError, WebExecutorError) as exc:
+            return None, None, f"stale target: pointer move failed: {_short(exc)}"
+        verified: dict[str, Any] | None = None
+        for attempt in range(2):
+            try:
+                recheck = self._resolve_target(page, target)
+            except PlaywrightError as exc:
+                return None, None, f"stale target: {_short(exc)}"
+            if recheck is None or recheck.get("error"):
+                reason = recheck.get("error") if isinstance(recheck, dict) else "target could not be resolved"
+                return None, None, f"stale target: {reason}"
+            fx, fy = float(recheck["x"]), float(recheck["y"])
+            lx, ly = float(moves[-1][0]), float(moves[-1][1])
+            dx, dy = abs(fx - lx), abs(fy - ly)
+            if dx <= 0.5 and dy <= 0.5:
+                if dx > 1e-6 or dy > 1e-6:
+                    try:
+                        self._dispatch_mouse_moved(fx, fy)
+                    except (PlaywrightError, WebExecutorError) as exc:
+                        return None, None, f"stale target: pointer move failed: {_short(exc)}"
+                    moves.append([fx, fy, self._move_timestamp(move_start, int(moves[-1][2]))])
+                    self._pointer_pos = (fx, fy)
+                verified = recheck
+                break
+            if attempt == 0:
+                try:
+                    self._dispatch_mouse_moved(fx, fy)
+                except (PlaywrightError, WebExecutorError) as exc:
+                    return None, None, f"stale target: pointer move failed: {_short(exc)}"
+                moves.append([fx, fy, self._move_timestamp(move_start, int(moves[-1][2]))])
+                self._pointer_pos = (fx, fy)
+                continue
+            return None, None, "stale target: target moved during pointer move"
+        if verified is None:
+            return None, None, "stale target: target could not be verified after pointer move"
+        return verified, moves, None
+
     def _act_targeted(self, action: Action, step: int) -> ActionResult:
         page = self._page
         if page is None:
@@ -1242,28 +1377,8 @@ class WebSession:
         box = _box_dict(info.get("box"))
         x, y = float(info["x"]), float(info["y"])
 
-        if action.type == "click":
-            hit = {"x": x, "y": y}
-            popup_hint = _popup_hint_from_info(info)
-            try:
-                nav_before = self._nav_count
-                page.mouse.click(x, y)
-                self._settle(page, nav_before)
-                if popup_hint:
-                    self._wait_for_popup_event()
-            except PlaywrightError as exc:
-                return ActionResult(
-                    ok=False,
-                    observation=self._safe_observe(step),
-                    error=f"click failed: {_short(exc)}",
-                    meta=self._blocked_meta({"element_box": box}),
-                )
-            return self._finish_action(
-                step,
-                {"hit": hit, "element_box": box},
-                popup_hint=popup_hint,
-            )
-
+        # Validate everything that must fail before the pointer moves.
+        chosen_option: dict[str, Any] | None = None
         if action.type == "fill":
             if info.get("readonly"):
                 return ActionResult(
@@ -1279,35 +1394,7 @@ class WebSession:
                     error=f"target is not editable: {target} ({info.get('tag')})",
                     meta=self._blocked_meta({"element_box": box}),
                 )
-            handle_el: ElementHandle | None = None
-            try:
-                handle_el = self._node_handle(page, target)
-                if handle_el is None:
-                    return ActionResult(
-                        ok=False,
-                        observation=self.observe(step),
-                        error=f"stale target: {target} is no longer attached",
-                        meta=self._blocked_meta({"element_box": observation_box}),
-                    )
-                nav_before = self._nav_count
-                handle_el.fill(action.text if action.text is not None else "", timeout=DEFAULT_TIMEOUT_MS)
-                self._settle(page, nav_before)
-            except PlaywrightError as exc:
-                return ActionResult(
-                    ok=False,
-                    observation=self._safe_observe(step),
-                    error=f"fill failed: {_short(exc)}",
-                    meta=self._blocked_meta({"element_box": box}),
-                )
-            finally:
-                if handle_el is not None:
-                    try:
-                        handle_el.dispose()
-                    except Exception:
-                        pass
-            return self._finish_action(step, {"focus": {"x": x, "y": y}, "element_box": box})
-
-        if action.type == "select":
+        elif action.type == "select":
             options = info.get("options")
             if not isinstance(options, list):
                 return ActionResult(
@@ -1348,6 +1435,84 @@ class WebSession:
                     error=f"safety-blocked: {option_match} in {option_label}",
                     meta=self._blocked_meta({"element_box": box}),
                 )
+            chosen_option = chosen
+
+        if action.type not in ("click", "fill", "select"):
+            return ActionResult(
+                ok=False,
+                observation=self.observe(step),
+                error=f"unsupported targeted action: {action.type}",
+                meta=self._blocked_meta({}),
+            )
+
+        # Real controlled pointer movement + post-move hit re-verification.
+        verified, moves, stale_error = self._move_and_reverify(page, target, info)
+        if verified is None or moves is None:
+            return ActionResult(
+                ok=False,
+                observation=self.observe(step),
+                error=stale_error or "stale target: target could not be verified after pointer move",
+                meta=self._blocked_meta({"element_box": box}),
+            )
+        info = verified
+        box = _box_dict(info.get("box"))
+        x, y = float(info["x"]), float(info["y"])
+
+        if action.type == "click":
+            hit = {"x": x, "y": y}
+            popup_hint = _popup_hint_from_info(info)
+            try:
+                nav_before = self._nav_count
+                page.mouse.click(x, y)
+                self._settle(page, nav_before)
+                if popup_hint:
+                    self._wait_for_popup_event()
+            except PlaywrightError as exc:
+                return ActionResult(
+                    ok=False,
+                    observation=self._safe_observe(step),
+                    error=f"click failed: {_short(exc)}",
+                    meta=self._blocked_meta({"element_box": box}),
+                )
+            return self._finish_action(
+                step,
+                {"hit": hit, "element_box": box, "moves": moves},
+                popup_hint=popup_hint,
+            )
+
+        if action.type == "fill":
+            handle_el: ElementHandle | None = None
+            try:
+                handle_el = self._node_handle(page, target)
+                if handle_el is None:
+                    return ActionResult(
+                        ok=False,
+                        observation=self.observe(step),
+                        error=f"stale target: {target} is no longer attached",
+                        meta=self._blocked_meta({"element_box": box}),
+                    )
+                nav_before = self._nav_count
+                handle_el.fill(action.text if action.text is not None else "", timeout=DEFAULT_TIMEOUT_MS)
+                self._settle(page, nav_before)
+            except PlaywrightError as exc:
+                return ActionResult(
+                    ok=False,
+                    observation=self._safe_observe(step),
+                    error=f"fill failed: {_short(exc)}",
+                    meta=self._blocked_meta({"element_box": box}),
+                )
+            finally:
+                if handle_el is not None:
+                    try:
+                        handle_el.dispose()
+                    except Exception:
+                        pass
+            return self._finish_action(
+                step,
+                {"focus": {"x": x, "y": y}, "element_box": box, "moves": moves},
+            )
+
+        if action.type == "select" and chosen_option is not None:
             handle_el = None
             try:
                 handle_el = self._node_handle(page, target)
@@ -1356,10 +1521,12 @@ class WebSession:
                         ok=False,
                         observation=self.observe(step),
                         error=f"stale target: {target} is no longer attached",
-                        meta=self._blocked_meta({"element_box": observation_box}),
+                        meta=self._blocked_meta({"element_box": box}),
                     )
                 nav_before = self._nav_count
-                handle_el.select_option(value=str(chosen.get("value")), timeout=DEFAULT_TIMEOUT_MS)
+                handle_el.select_option(
+                    value=str(chosen_option.get("value")), timeout=DEFAULT_TIMEOUT_MS
+                )
                 self._settle(page, nav_before)
             except PlaywrightError as exc:
                 return ActionResult(
@@ -1374,7 +1541,10 @@ class WebSession:
                         handle_el.dispose()
                     except Exception:
                         pass
-            return self._finish_action(step, {"hit": {"x": x, "y": y}, "element_box": box})
+            return self._finish_action(
+                step,
+                {"hit": {"x": x, "y": y}, "element_box": box, "moves": moves},
+            )
 
         return ActionResult(
             ok=False,

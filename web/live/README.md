@@ -56,8 +56,16 @@
   `wait`/`open_app`/`close_app`/`press_key`/`select`/`done`/`blocked` 等）立即清除
   旧焦点框，新 `fill` 替换为新字段框，同一案例更新的 `observation`（step 大于
   该 `fill` 的 step）也清除旧焦点；切页/关闭/视口变化同样清除旧指针与焦点。
-  仅相邻真点（≤120ms、≤32px）做最长 80ms 线性插值。无动作时指针静止，
-  窗内显示真实 `status.label`（如“正在判断下一步”）。
+  **T-023 真实毫秒轨迹**：动作事件带 `moves: [[x,y,t_ms],…]`（执行器真实 CDP
+  鼠标移动采样、相对 ms）时，按 `t_ms` 用 `requestAnimationFrame` 在真实采样点
+  间插值播放（`normalizeMoves`/`sampleMoveAt`/`startMoveAnimation`），到达末点后
+  才在真实 `hit` 处触发涟漪（`select` 同理）；`fill` 移动到真实 `focus`。
+  **旧事件/回放无 `moves`**：只把光标静态放在真实 `hit`/已有 `focus` 落点，
+  不编造任何中间点，旧点击仍在真实 `hit` 处涟漪。旧 `≤120ms 且 ≤32px` 阈值
+  插值已删除。`scroll` 仍按真实坐标同步滚动指示。无动作时指针静止，窗内显示
+  真实 `status.label`（如“正在判断下一步”）。
+  （端到端注意：runner 的 live action 事件需透传 `moves`，见
+  `docs/web/cursor-and-jev.md` §4。）
 - 顶部：产品/平台、回放徽标、连接状态（实时/连接重试中·最后更新于/已结束/
   步骤快照）、实际耗时、运行编号、本轮计划、活跃/排队/已验证/已发现问题/
   阻塞（全部由事件计算；计划未形成显示“正在规划”）、查看报告入口、减弱动效
@@ -79,7 +87,9 @@ uv run pytest tests/web -q                                        # 默认有界
 发送脚本化真实事件、SSE 断线/重连、`closed`、停止端点与真实 PNG 截图；
 `tests/web/test_live_page.py` 覆盖静态无外链检查、3/5 窗布局与聚焦/总览、
 手机布局、坐标映射、涟漪、切页清指针、轨迹/计划、停止请求与失败重试、
-`since` 重连去重、回放、减弱动效、旧运行提示；以及 T-021 F-02/F-04 回归：
+`since` 重连去重、回放、减弱动效、旧运行提示；T-023 真实毫秒 `moves` 播放
+（rAF 中间采样、末点=hit/focus、点击涟漪时序、旧事件静态、旧阈值删除）；
+以及 T-021 F-02/F-04 回归：
 3 must + 1 explore（U4 不成窗、排队=3）、同用户 2 个 must 各占一窗且动作/
 轨迹/停止互不串窗、5 must→5 窗、fill→click/wait/新 observation 清焦点框、
 `samples/replay-demo` 真实事件回放仍为 N-01/N-02/N-03 三窗且“回放”徽标正常。

@@ -10,7 +10,10 @@ Public surface (docs/contracts.md section 4)::
     session.stop(); session.close()
 
 Implementation notes, upstream reuse and dependency list live in
-``tapjury.web.executor`` and ``tapjury/web/snapshot.js``.
+``tapjury.web.executor``, ``tapjury.web.jev`` and ``tapjury/web/snapshot.js``.
+The Jev Ultrafast action-selection adapter is importable as
+``from tapjury.web.jev import JevActionSelector, JevConfig`` (it is not part of
+the shared executor contract and has no default credentials).
 """
 from __future__ import annotations
 

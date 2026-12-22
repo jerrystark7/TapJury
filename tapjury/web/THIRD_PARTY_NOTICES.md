@@ -10,11 +10,19 @@
 - 固定提交：`86e0096bf086cc327dccfc365e6cf06af38ac7e6`（2026-11-30，仓库 `main`）
 - 许可证：MIT（`pyproject.toml`: `license = "MIT"`；仓库根 `LICENSE` 原文见下）
 - 版权声明：`Copyright (c) 2026 Browser Use`
-- 复用范围：仅 `jev_ultrafast/snapshot.js` 的可见性判定、安全输入过滤、
-  无障碍名解析与角色推断语义；派生产物为 `tapjury/web/snapshot.js`，其文件头
-  保留了本许可证与版权声明，并注明 TapJury 的修改。
-- 未复用：`jev_ultrafast/browser.py`、`model.py`、`agent.py` 等上游 Agent/模型
-  与 daemon 代码均未复制或依赖。
+- 复用范围（T-023 补充）：
+  1. `jev_ultrafast/snapshot.js` 的可见性判定、安全输入过滤、无障碍名解析与
+     角色推断语义；派生产物为 `tapjury/web/snapshot.js`，其文件头保留本许可证
+     与版权声明并注明 TapJury 的修改。
+  2. `jev_ultrafast/model.py` 的 TypeSafe System One 请求/响应协议形状、
+     `validate_choice` 校验规则、重试状态码与退避、`field_text` 文字模型请求
+     语义；`jev_ultrafast/questions.py` 的 `NEXT_ACTION` / `TARGET` /
+     `TEXT_VALUE` 指令原文；在 `tapjury/web/jev.py` 中以标准库
+     `urllib` 独立实现（未引入 `httpx` 依赖，文件头注明来源与 MIT 许可）。
+     上游 `validate_choice` 的校验条件已按原实现逐条保留。
+- 未复用：`jev_ultrafast/browser.py`、`agent.py` 等上游 Agent、daemon 与
+  云执行路径均未复制、未调用、未依赖；上游自带的开发/云端模型不作为
+  TapJury 的实现或执行模型。
 
 上游 `LICENSE` 原文：
 
