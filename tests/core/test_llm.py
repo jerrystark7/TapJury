@@ -521,3 +521,64 @@ def test_loopback_configured_endpoint_still_works_with_no_redirect_opener(
     assert records[0]["path"] == "/v1/messages"
     assert records[0]["headers"].get("authorization") == f"Bearer {token}"
     assert records[0]["headers"].get("anthropic-version") == "2023-06-01"
+
+
+def test_oversized_response_is_bounded_and_raises_llm_error_v11(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """V-11：本地 127.0.0.1 HTTP 替身返回超大响应 → 有界读取并报 LLMError（不含令牌）。"""
+    caplog.set_level("DEBUG")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setattr("tapjury.core.llm.MAX_RESPONSE_BYTES", 1024)
+    token = "sk-SYNTHETIC-HUGE-RESPONSE-TOKEN-0001"
+    payload = json.dumps(
+        {"content": [{"type": "text", "text": "x" * 4096}]}
+    ).encode("utf-8")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002 - quiet test server
+            return
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length:
+                self.rfile.read(length)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        port = server.server_address[1]
+        client = LLMClient(
+            base_url=f"http://127.0.0.1:{port}",
+            token=token,
+            model="m",
+            timeout=5,
+            max_retries=2,
+            backoff_seconds=0,
+        )
+        with pytest.raises(LLMError) as excinfo:
+            client.complete("sys", [{"role": "user", "content": "ping"}])
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    error = excinfo.value
+    assert "too large" in str(error).lower()
+    assert "1024" in str(error)
+    assert token not in str(error)
+    assert token not in repr(error)
+    assert error.__cause__ is None
+    assert token not in caplog.text

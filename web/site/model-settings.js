@@ -7,9 +7,11 @@
  *   3. 浏览器动作模型 Jev Ultrafast（可选；仅勾选后显示，POST /api/models/test {kind:"jev"}）
  *
  * 安全边界：
- *   - 凭据只驻留于页面 JS 内存（及用户正在输入的密码框）——不写入浏览器持久
- *     存储、cookie、网址、日志、DOM 属性或错误回显；关闭面板不丢失，页面刷新 /
- *     beforeunload / pagehide / clear() 立即抹除。
+ *   - 凭据在页面内只驻留于页面 JS 内存（及用户正在输入的密码框）——本页不保存到
+ *     浏览器存储、cookie、网址、日志、DOM 属性或错误回显；关闭面板不丢失，页面刷新 /
+ *     beforeunload / pagehide / clear() 立即抹除。测试连接与运行时凭据须交给服务端：
+ *     运行期间服务端以仅属主可读的临时文件临时存放，运行结束后清理；页面内清除不会
+ *     撤回已发出的测试连接或运行请求。测试连接与运行可能产生模型费用。
  *   - 非安全上下文（非 https 且非 localhost/127.0.0.1）显示“仅浏览样例”，
  *     禁用输入并拒绝接收凭据。
  *   - 不自动发起真实测试；仅“本次会话使用”确认后才启用配置。
@@ -44,6 +46,11 @@
   const JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
   const CLIENT_PROBE_TIMEOUT_MS = 10500;
   const REDACTED = "[已脱敏]";
+  const CREDENTIAL_NOTICE_BASE =
+    "本页不保存到浏览器存储。测试连接和运行需将凭据交给服务端；运行期间服务端会临时存放（仅属主可读临时文件），运行结束后清理。测试连接与运行可能产生模型费用。";
+  const JEV_CREDENTIAL_HINT =
+    "本页不保存到浏览器存储。测试连接和启用 Jev 后的运行需将凭据交给服务端；运行期间服务端会临时存放（仅属主可读临时文件），运行结束后清理。测试连接与运行可能产生模型费用。";
+  const PUBLIC_CREDENTIAL_NOTICE_PREFIX = "当前为公网部署模式。";
 
   const PROBE_STATUS = {
     missing_config: {
@@ -310,8 +317,8 @@
     });
     ui.deepseekKey = passwordInput(
       "tj-model-settings-deepseek-key",
-      "tj-model-settings-deepseek-help",
-      "API Key（仅保留在本次页面内存）"
+      "tj-model-settings-deepseek-hint tj-model-settings-deepseek-help",
+      "API Key（本页不保存到浏览器存储）"
     );
     ui.deepseekTest = node("button", {
       type: "button",
@@ -334,6 +341,12 @@
       disabled: true,
     });
 
+    ui.deepseekHint = node("p", {
+      id: "tj-model-settings-deepseek-hint",
+      class: "tj-ms-hint",
+      text: CREDENTIAL_NOTICE_BASE,
+    });
+
     ui.deepseekForm = node("div", { id: "tj-model-settings-deepseek-form", class: "tj-ms-form" }, [
       node("label", { class: "tj-ms-label", for: "tj-model-settings-deepseek-model", text: "模型" }),
       ui.deepseekModel,
@@ -349,16 +362,13 @@
           ui.deepseekCustom,
         ]
       ),
+      ui.deepseekHint,
       node("label", {
         class: "tj-ms-label",
         for: "tj-model-settings-deepseek-key",
         text: "API Key",
       }),
       ui.deepseekKey,
-      node("p", {
-        class: "tj-ms-hint",
-        text: "凭据仅保留在本次页面内存，不写入浏览器存储或网址。测试连接会向对应供应商发起一次少量请求。",
-      }),
       node("div", { class: "tj-ms-actions" }, [ui.deepseekTest, ui.deepseekCancel, ui.deepseekUse]),
     ]);
 
@@ -413,7 +423,7 @@
     ui.deepseekHelp = node("p", {
       id: "tj-model-settings-deepseek-help",
       class: "tj-ms-hint",
-      text: "DeepSeek 负责规划、决策、文字输入和判定；凭据默认仅本次页面会话有效。",
+      text: "页面内凭据仅用于本次页面会话，测试连接和运行时交给服务端处理。",
     });
 
     const deepseekRow = node(
@@ -460,8 +470,8 @@
     });
     ui.jevKey = passwordInput(
       "tj-model-settings-jev-key",
-      "tj-model-settings-jev-help",
-      "Jev / TypeSafe API Key（仅保留在本次页面内存）"
+      "tj-model-settings-jev-hint tj-model-settings-jev-help",
+      "Jev / TypeSafe API Key（本页不保存到浏览器存储）"
     );
     ui.jevModel = node("select", {
       id: "tj-model-settings-jev-model",
@@ -502,7 +512,14 @@
       disabled: true,
     });
 
+    ui.jevHint = node("p", {
+      id: "tj-model-settings-jev-hint",
+      class: "tj-ms-hint",
+      text: JEV_CREDENTIAL_HINT,
+    });
+
     ui.jevForm = node("div", { id: "tj-model-settings-jev-form", class: "tj-ms-form", hidden: true }, [
+      ui.jevHint,
       node("label", { class: "tj-ms-label", for: "tj-model-settings-jev-key", text: "Jev API Key" }),
       ui.jevKey,
       node("label", { class: "tj-ms-label", for: "tj-model-settings-jev-model", text: "Jev 模型" }),
@@ -601,10 +618,18 @@
       ]
     );
 
+    ui.credentialNotice = node("p", {
+      id: "tj-model-settings-credential-notice",
+      class: "tj-ms-credential-notice",
+      role: "note",
+      text: CREDENTIAL_NOTICE_BASE,
+    });
+
     const body = node("div", { id: "tj-model-settings-body", class: "tj-ms-body" }, [
       executorRow,
       deepseekRow,
       jevRow,
+      ui.credentialNotice,
     ]);
 
     /* ---------------- Footer ---------------- */
@@ -1027,6 +1052,14 @@
     renderResult(ui.jevResult, enabled ? row : { resultText: "", detail: "", resultState: "", status: "idle" });
   }
 
+  function renderCredentialNotice() {
+    if (!ui.credentialNotice) return;
+    const isPublic = executorLocation(state.health) === "cloud";
+    ui.credentialNotice.textContent =
+      (isPublic ? PUBLIC_CREDENTIAL_NOTICE_PREFIX : "") + CREDENTIAL_NOTICE_BASE;
+    ui.credentialNotice.dataset.deployment = isPublic ? "public" : "local";
+  }
+
   function renderFooter() {
     const hasContext = Boolean(state.context) || state.reason === "need-model";
     if (hasContext) {
@@ -1058,6 +1091,7 @@
     renderExecutor();
     renderDeepseek();
     renderJev();
+    renderCredentialNotice();
     renderFooter();
     renderTopbar({ ready: isReady(), status: computeStatus(), mode: currentMode() });
   }
@@ -1565,6 +1599,7 @@
     announce("已启用测试用户模型（本次会话）");
     render();
     emitChange();
+    if (ui.deepseekReplace && !ui.deepseekReplace.disabled) ui.deepseekReplace.focus();
   }
 
   function useJev() {
@@ -1586,6 +1621,7 @@
     announce("已启用 Jev Ultrafast（本次会话）");
     render();
     emitChange();
+    if (ui.jevReplace && !ui.jevReplace.disabled) ui.jevReplace.focus();
   }
 
   function replaceDeepseek() {

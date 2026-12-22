@@ -134,6 +134,33 @@ def test_model_settings_js_exposes_contract_api_and_events() -> None:
     assert "if (!isReady()) return null" in js
 
 
+def test_model_settings_credential_disclosure_copy_is_accurate() -> None:
+    js = _js()
+    css = _css()
+    for phrase in (
+        "本页不保存到浏览器存储",
+        "交给服务端",
+        "临时存放",
+        "仅属主可读临时文件",
+        "运行结束后清理",
+        "可能产生模型费用",
+        "当前为公网部署模式",
+        "tj-model-settings-credential-notice",
+        "tj-model-settings-deepseek-hint",
+        "tj-model-settings-jev-hint",
+    ):
+        assert phrase in js, f"model-settings.js missing credential notice piece {phrase!r}"
+    for stale in (
+        "凭据仅保留在本次页面内存",
+        "仅保留在本次页面内存",
+        "仅本次页面会话有效",
+        "凭据只驻留于页面 JS 内存",
+    ):
+        assert stale not in js, f"model-settings.js still contains stale copy {stale!r}"
+    assert ".tj-ms-credential-notice" in css
+    assert "overflow-y: auto" in css
+
+
 def test_model_settings_css_is_scoped_tokenized_and_390_fullscreen() -> None:
     css = _css()
     # Token variables with fallbacks (works with or without tokens.css).

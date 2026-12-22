@@ -2,11 +2,21 @@
 
 非实机证据 / NOT real-device evidence: forwarding tests use a stubbed
 run_server seam; the exit-code tests exercise real argument validation and
-bind failure locally without serving any product or calling a model.
+bind failure locally without serving any product or calling a model. The
+`--public --port 0` startup test spins a local loopback-only subprocess and
+checks `/api/health` before terminating it.
 """
 from __future__ import annotations
 
+import json
+import os
+import queue
+import re
 import socket
+import subprocess
+import sys
+import threading
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -21,6 +31,7 @@ SERVE_OPTIONS = (
     "--runs-dir",
     "--allow-remote",
     "--replay-dir",
+    "--public",
 )
 
 
@@ -32,6 +43,13 @@ def test_serve_help_lists_all_contract_options(
     assert captured.err == ""
     for option in SERVE_OPTIONS:
         assert option in captured.out
+    assert "HTTPS" in captured.out
+
+    # `--public --help` (or `--help --public`) must also parse cleanly.
+    assert cli.main(["serve", "--public", "--help"]) == 0
+    public_help = capsys.readouterr()
+    assert public_help.err == ""
+    assert "--public" in public_help.out
 
 
 def test_serve_forwards_contract_defaults_to_run_server(
@@ -52,6 +70,7 @@ def test_serve_forwards_contract_defaults_to_run_server(
     assert kwargs["runs_dir"] == ".tapjury/runs"
     assert kwargs["allow_remote"] is False
     assert Path(kwargs["replay_dir"]) == REPO_ROOT / "samples" / "replay-demo"
+    assert kwargs["public_mode"] is False
 
 
 def test_serve_forwards_all_options_and_preserves_exit_code(
@@ -83,6 +102,7 @@ def test_serve_forwards_all_options_and_preserves_exit_code(
         "--allow-remote",
         "--replay-dir",
         str(replay_dir),
+        "--public",
     ]
     assert cli.main(argv) == 0
     assert calls[0] == {
@@ -91,6 +111,7 @@ def test_serve_forwards_all_options_and_preserves_exit_code(
         "runs_dir": str(runs_dir),
         "allow_remote": True,
         "replay_dir": str(replay_dir),
+        "public_mode": True,
     }
     assert cli.main(argv) == 3
     assert cli.main(argv) == 4
@@ -114,6 +135,91 @@ def test_serve_forwards_to_tapjury_server_app_run_server(
     monkeypatch.setattr(server_app, "run_server", fake_run_server)
     assert cli.main(["serve", "--port", "8799"]) == 0
     assert captured and captured[0]["port"] == 8799
+    assert captured[0]["public_mode"] is False
+
+
+def test_serve_public_port_zero_parses_and_forwards(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[dict] = []
+
+    def fake_run_server(**kwargs):
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "_call_run_server", fake_run_server)
+    assert cli.main(["serve", "--public", "--port", "0"]) == 0
+    assert capsys.readouterr().err == ""
+    assert len(calls) == 1
+    assert calls[0]["public_mode"] is True
+    assert calls[0]["port"] == 0
+
+
+def test_serve_public_port_zero_real_loopback_health_check(
+    tmp_path: Path,
+) -> None:
+    """Real CLI subprocess on 127.0.0.1:0; health reports public mode."""
+    runs_dir = tmp_path / "runs"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "tapjury",
+            "serve",
+            "--public",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--runs-dir",
+            str(runs_dir),
+            "--replay-dir",
+            "",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        lines: queue.Queue[str] = queue.Queue(maxsize=1)
+
+        def _read_line() -> None:
+            try:
+                lines.put(proc.stdout.readline() if proc.stdout else "")
+            except Exception:
+                lines.put("")
+
+        threading.Thread(target=_read_line, daemon=True).start()
+        try:
+            banner = lines.get(timeout=15)
+        except queue.Empty:  # pragma: no cover - failure diagnostics below
+            banner = ""
+        match = re.search(r"listening on http://127\.0\.0\.1:(\d+)/", banner)
+        assert match, f"unexpected serve banner: {banner!r}"
+        port = int(match.group(1))
+        assert port > 0
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/health", timeout=5
+        ) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        assert health["ok"] is True
+        assert health["public"] is True
+        assert health["runs_dir"] is None
+        assert not runs_dir.exists() or not any(runs_dir.iterdir())
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:  # pragma: no cover
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
 
 
 @pytest.mark.parametrize("port", ["not-a-number", "70000", "-1"])

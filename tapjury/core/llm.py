@@ -34,6 +34,7 @@ from tapjury.shared.redact import redact_text
 
 DEFAULT_TIMEOUT = 60.0
 MAX_RETRIES = 2  # retries after the initial attempt (at most 3 requests)
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # V-11: bounded response read (8 MiB)
 
 
 class LLMError(RuntimeError):
@@ -67,6 +68,26 @@ def _open_url(request: urllib.request.Request, timeout: float):
     """Open one request with an opener that never follows redirects."""
     opener = urllib.request.build_opener(_NoRedirectHandler())
     return opener.open(request, timeout=timeout)
+
+
+def _read_response_limited(response: Any, limit: int) -> tuple[bytes | None, bool]:
+    """Read at most ``limit + 1`` bytes; return (body, too_large)."""
+    try:
+        raw = response.read(limit + 1)
+    except TypeError:
+        # Test doubles may implement read() without a size argument.
+        raw = response.read()
+    if raw is None:
+        return None, False
+    if isinstance(raw, str):
+        data = raw.encode("utf-8", "replace")
+    elif isinstance(raw, (bytes, bytearray)):
+        data = bytes(raw)
+    else:
+        data = str(raw).encode("utf-8", "replace")
+    if len(data) > limit:
+        return None, True
+    return data, False
 
 
 def _first_env(*names: str) -> str:
@@ -204,12 +225,15 @@ class LLMClient:
         for attempt in range(attempts):
             response = None
             raw: bytes | None = None
+            response_too_large = False
             retry_after_error = False
             fatal_error: str | None = None
             try:
                 request = urllib.request.Request(url, data=data, headers=headers, method="POST")
                 response = _open_url(request, timeout=self.timeout)
-                raw = response.read()
+                raw, response_too_large = _read_response_limited(
+                    response, MAX_RESPONSE_BYTES
+                )
             except urllib.error.HTTPError as exc:
                 status = int(getattr(exc, "code", 0) or 0)
                 try:
@@ -270,6 +294,12 @@ class LLMClient:
                 continue
             if fatal_error is not None:
                 raise LLMError(fatal_error)
+            if response_too_large:
+                raise LLMError(
+                    self._sanitize(
+                        f"model response too large: exceeded {MAX_RESPONSE_BYTES} bytes"
+                    )
+                )
             if raw is None:
                 raise LLMError(self._sanitize("model request failed: empty response"))
 
