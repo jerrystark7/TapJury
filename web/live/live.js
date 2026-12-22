@@ -1354,6 +1354,71 @@
     chip.className = `chip ${cls}`;
   }
 
+  /* T-041 (F-02): actual runtime facts from run meta only, never inferred
+   * from plan.json or the plan preview. Missing model-mode record stays
+   * "模型模式未记录"; credential-like values are never rendered. */
+  function sanitizeRuntimeText(raw) {
+    if (typeof raw !== 'string') return '';
+    let text = raw
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) return '';
+    if (/(?:sk-[A-Za-z0-9_-]{8,}|bearer\s+[A-Za-z0-9._~+/=-]{8,}|api[_-]?key\s*[:=]|secret\s*[:=]|password\s*[:=]|token\s*[:=])/i.test(text)) {
+      return '';
+    }
+    return text;
+  }
+
+  function truncateRuntimeText(text, maxChars) {
+    const limit = maxChars || 40;
+    const chars = Array.from(text);
+    if (chars.length <= limit) return text;
+    return `${chars.slice(0, limit).join('')}…`;
+  }
+
+  function normalizeRuntimeExecutor(raw) {
+    const value = sanitizeRuntimeText(raw);
+    if (!value) return { label: '本地隔离 Chrome', key: 'local-chrome' };
+    const low = value.toLowerCase();
+    if (low === 'local-chrome' || low === 'local_chrome' || low === 'localchrome') {
+      return { label: '本地隔离 Chrome', key: 'local-chrome' };
+    }
+    if (/云端|隔离云|cloud|remote/.test(low)) {
+      return { label: '隔离云浏览器', key: 'cloud-browser' };
+    }
+    return { label: truncateRuntimeText(value), key: 'other' };
+  }
+
+  function normalizeRuntimeModel(raw) {
+    const value = sanitizeRuntimeText(raw);
+    if (!value) return { label: '模型模式未记录', key: 'unrecorded' };
+    const low = value.toLowerCase();
+    if (low === 'deepseek') return { label: 'DeepSeek', key: 'deepseek' };
+    if (low === 'deepseek+jev') return { label: 'DeepSeek + Jev', key: 'deepseek-jev' };
+    return { label: truncateRuntimeText(value), key: 'other' };
+  }
+
+  function deriveRuntimeDisplay(meta) {
+    const runtime = meta && typeof meta === 'object' && meta.runtime && typeof meta.runtime === 'object'
+      ? meta.runtime
+      : null;
+    const executor = normalizeRuntimeExecutor(runtime ? runtime.executor : null);
+    const model = normalizeRuntimeModel(runtime ? runtime.model_mode : null);
+    return {
+      label: `实际模式：${executor.label} · ${model.label}`,
+      key: `${executor.key}-${model.key}`,
+    };
+  }
+
+  function renderRuntimeLabel() {
+    const node = $('#runtime-label');
+    if (!node) return;
+    const runtime = deriveRuntimeDisplay(S.meta);
+    node.textContent = runtime.label;
+    node.dataset.runtime = runtime.key;
+  }
+
   function renderTop() {
     $('#run-id').textContent = S.runId ? `运行编号 ${S.runId}` : '';
     const product = S.product || (S.meta && S.meta.product) || null;
@@ -1364,6 +1429,7 @@
       $('#product-label').textContent = S.stream === 'init' ? '加载中…' : '正在规划';
     }
     $('#replay-badge').hidden = !S.replayMode;
+    renderRuntimeLabel();
     renderStreamChip();
     const snapshotBadge = $('#snapshot-badge');
     if (snapshotBadge) {
