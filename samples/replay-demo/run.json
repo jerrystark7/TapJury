@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "run_id": "r-20261222T112158Z-97db",
+  "run_id": "r-20261222T123852Z-b13f",
   "plan_id": "notes-local-B",
   "tapjury_version": "0.1.0",
   "product": {
@@ -10,8 +10,8 @@
     "entry": "http://127.0.0.1:8765/",
     "environment": "local"
   },
-  "started_at": "2026-12-22T11:21:58Z",
-  "finished_at": "2026-12-22T11:22:28Z",
+  "started_at": "2026-12-22T12:38:52Z",
+  "finished_at": "2026-12-22T12:39:23Z",
   "status": "completed",
   "stop_reason": null,
   "retest_of": null,
