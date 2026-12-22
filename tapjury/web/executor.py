@@ -50,7 +50,13 @@ Live geometry and authorized origins (docs/contracts-live.md section 5, T-015)
   ``context.route_web_socket`` against the same allow-list (allowed connects
   to the server, disallowed is closed with code 1008 and recorded). Service
   workers are disabled (``service_workers="block"``) so their requests cannot
-  bypass the page-level guard.
+  bypass the page-level guard. Cross-site iframes (OOPIF child targets) get
+  their own Fetch guard via page-level ``Target.setAutoAttach`` before they
+  resume (T-020R R-02). New popup page targets (``target=_blank`` /
+  ``window.open``) are detected with a browser-level
+  ``Target.setAutoAttach`` and closed at creation before any request leaves
+  the browser; the clicked link's out-of-scope href is recorded in
+  ``blocked_requests`` (T-020R R-01). The executor only drives the main page.
   A blocked top-level navigation returns ``ok=False`` with
   ``error="blocked out-of-scope navigation: <redacted url>"`` and a fresh
   observation. Blocked subresources leave ``app_state`` unchanged and are
@@ -191,7 +197,8 @@ _RESOLVE_JS = r"""
     }));
   }
   const box = {x: r.x, y: r.y, width: r.width, height: r.height};
-  return {x: x, y: y, box: box, tag: e.tagName, editable: editable, readonly: readonly, options: options};
+  return {x: x, y: y, box: box, tag: e.tagName, editable: editable, readonly: readonly, options: options,
+    href: e.href ? String(e.href) : '', target: e.getAttribute('target') || ''};
 }
 """
 
@@ -271,6 +278,8 @@ _FOCUSED_JS = r"""
     name: name(e) || role,
     value: value,
     box: {x: r.x, y: r.y, width: r.width, height: r.height},
+    href: e.href ? String(e.href) : '',
+    target: e.getAttribute('target') || '',
   };
 }
 """
@@ -417,6 +426,17 @@ def _is_activating_key(key: str) -> bool:
     return last in _ACTIVATING_KEYS
 
 
+def _popup_hint_from_info(info: Any) -> str | None:
+    """URL an element would open in a new browsing context (target=_blank etc.)."""
+    if not isinstance(info, dict):
+        return None
+    href = str(info.get("href") or "").strip()
+    target = str(info.get("target") or "").strip().lower()
+    if not href or not target or target in ("_self", "_parent", "_top"):
+        return None
+    return href
+
+
 def _load_plan_safety(run_dir: Path) -> dict[str, Any]:
     """Read ``safety`` from ``<run_dir>/plan.json``; missing/broken -> ``{}``."""
     try:
@@ -509,6 +529,13 @@ class WebSession:
         self._ws_routes: list[Any] = []
         self._cdp: Any = None
         self._main_frame_id: str | None = None
+        self._child_sessions: dict[str, dict[str, Any]] = {}
+        self._browser_cdp: Any = None
+        self._popup_guard_ready = False
+        self._creating_app_page = False
+        self._known_page_target_ids: set[str] = set()
+        self._popup_events: list[dict[str, Any]] = []
+        self._popup_mark = 0
         self._stop_event = threading.Event()
         self._closed = False  # close() was called
         self._app_closed = True  # no open app page yet
@@ -555,8 +582,85 @@ class WebSession:
         # which also sees every server-side 3xx redirect hop. WebSockets are
         # not seen by Fetch and are governed by route_web_socket (T-020 U-09).
         context.route_web_socket(lambda _url: True, self._on_web_socket)
-        page = context.pages[0] if context.pages else context.new_page()
+        page: Page | None = context.pages[0] if context.pages else None
+        self._setup_popup_guard(context)
+        if page is None:
+            self._creating_app_page = True
+            try:
+                page = context.new_page()
+            finally:
+                self._creating_app_page = False
         return page
+
+    def _setup_popup_guard(self, context: BrowserContext) -> None:
+        """Close new popup page targets at creation, before any request is sent."""
+        try:
+            browser = context.browser
+            if browser is None:
+                raise RuntimeError("persistent context has no browser handle")
+            bcdp = browser.new_browser_cdp_session()
+            self._browser_cdp = bcdp
+            known: set[str] = set()
+            try:
+                for info in bcdp.send("Target.getTargets").get("targetInfos", []):
+                    if isinstance(info, dict) and info.get("type") == "page":
+                        tid = info.get("targetId")
+                        if tid:
+                            known.add(str(tid))
+            except Exception:
+                pass
+            self._known_page_target_ids = known
+            bcdp.on("Target.attachedToTarget", self._on_browser_target_attached)
+            self._popup_guard_ready = False
+            auto_attach: dict[str, Any] = {
+                "autoAttach": True,
+                "waitForDebuggerOnStart": False,
+                "flatten": True,
+            }
+            try:
+                bcdp.send(
+                    "Target.setAutoAttach",
+                    {**auto_attach, "filter": [{"type": "page", "exclude": False}, {"exclude": True}]},
+                )
+            except Exception:
+                # Older CDP schemas without TargetFilter: attach broadly; the
+                # handler ignores everything except top-level page targets.
+                bcdp.send("Target.setAutoAttach", auto_attach)
+            self._popup_guard_ready = True
+        except WebExecutorError:
+            raise
+        except Exception as exc:
+            raise WebExecutorError(f"cannot enable popup guard: {_short(exc)}") from None
+
+    def _on_browser_target_attached(self, params: Any) -> None:
+        """New page target (popup / new tab): record the attempt and close it at once.
+
+        `waitForDebuggerOnStart=False` still delivers `attachedToTarget` before
+        the popup sends its first request; closing here means zero network
+        traffic (including favicon) leaves the browser. Our own `open_app` page
+        is exempt via `_creating_app_page`.
+        """
+        if not isinstance(params, dict):
+            return
+        target_info = params.get("targetInfo") if isinstance(params.get("targetInfo"), dict) else {}
+        if str(target_info.get("type") or "") != "page":
+            return
+        target_id = str(target_info.get("targetId") or "")
+        if self._creating_app_page:
+            if target_id:
+                self._known_page_target_ids.add(target_id)
+            return
+        if not self._popup_guard_ready or not target_id:
+            return
+        if target_id in self._known_page_target_ids:
+            return
+        self._popup_events.append({"target_id": target_id})
+        bcdp = self._browser_cdp
+        if bcdp is not None:
+            try:
+                bcdp.send("Target.closeTarget", {"targetId": target_id})
+            except Exception:
+                pass
 
     def _ws_origin_allowed(self, url: str) -> bool:
         origin = _web_socket_origin(url)
@@ -674,10 +778,112 @@ class WebSession:
         self._record_blocked(url, navigation=self._is_main_frame_request(params))
         self._cdp_fail(request_id)
 
+    def _child_send(self, session_id: str, method: str, params: dict[str, Any] | None = None) -> None:
+        info = self._child_sessions.get(session_id)
+        if info is None:
+            return
+        cdp = info.get("cdp")
+        if cdp is None:
+            return
+        info["next_id"] = int(info.get("next_id", 0)) + 1
+        payload: dict[str, Any] = {"id": info["next_id"], "method": method}
+        if params is not None:
+            payload["params"] = params
+        try:
+            cdp.send(
+                "Target.sendMessageToTarget",
+                {
+                    "sessionId": session_id,
+                    "message": json.dumps(payload, separators=(",", ":")),
+                },
+            )
+        except Exception:
+            pass
+
+    def _on_page_target_attached(self, params: Any) -> None:
+        """OOPIF/worker child target of the app page: enable Fetch before resuming."""
+        if not isinstance(params, dict):
+            return
+        session_id = str(params.get("sessionId") or "")
+        if not session_id:
+            return
+        target_info = params.get("targetInfo") if isinstance(params.get("targetInfo"), dict) else {}
+        self._child_sessions[session_id] = {
+            "cdp": self._cdp,
+            "next_id": 0,
+            "target_id": str(target_info.get("targetId") or ""),
+            "kind": str(target_info.get("type") or ""),
+        }
+        self._child_send(
+            session_id,
+            "Fetch.enable",
+            {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
+        )
+        if params.get("waitingForDebugger"):
+            self._child_send(session_id, "Runtime.runIfWaitingForDebugger")
+
+    def _on_page_target_detached(self, params: Any) -> None:
+        if isinstance(params, dict):
+            session_id = str(params.get("sessionId") or "")
+            if session_id:
+                self._child_sessions.pop(session_id, None)
+
+    def _on_child_message(self, params: Any) -> None:
+        if not isinstance(params, dict):
+            return
+        session_id = str(params.get("sessionId") or "")
+        if session_id not in self._child_sessions:
+            return
+        try:
+            message = json.loads(str(params.get("message") or "{}"))
+        except Exception:
+            return
+        if not isinstance(message, dict):
+            return
+        if message.get("method") == "Fetch.requestPaused":
+            data = message.get("params") if isinstance(message.get("params"), dict) else {}
+            self._handle_child_request_paused(session_id, data)
+
+    def _handle_child_request_paused(self, session_id: str, params: dict[str, Any]) -> None:
+        """Same origin allow-list for requests made inside OOPIF/worker targets."""
+        if session_id not in self._child_sessions:
+            return
+        request_id = str(params.get("requestId") or "")
+        if not request_id:
+            return
+        request = params.get("request") if isinstance(params.get("request"), dict) else {}
+        url = str(request.get("url") or "")
+        lowered = url.lower()
+        scheme = lowered.split(":", 1)[0] if ":" in lowered else ""
+        if scheme in ("about", "data", "blob"):
+            self._child_send(session_id, "Fetch.continueRequest", {"requestId": request_id})
+            return
+        if scheme in ("ws", "wss"):
+            if self._ws_origin_allowed(url):
+                self._child_send(session_id, "Fetch.continueRequest", {"requestId": request_id})
+            else:
+                self._record_blocked(url, navigation=False)
+                self._child_send(
+                    session_id,
+                    "Fetch.failRequest",
+                    {"requestId": request_id, "errorReason": "BlockedByClient"},
+                )
+            return
+        if scheme not in ("http", "https") or not self._http_origin_allowed(url):
+            self._record_blocked(url, navigation=False)
+            self._child_send(
+                session_id,
+                "Fetch.failRequest",
+                {"requestId": request_id, "errorReason": "BlockedByClient"},
+            )
+            return
+        self._child_send(session_id, "Fetch.continueRequest", {"requestId": request_id})
+
     def _detach_cdp(self) -> None:
         cdp = self._cdp
         self._cdp = None
         self._main_frame_id = None
+        self._child_sessions = {}
         if cdp is not None:
             try:
                 cdp.detach()
@@ -730,6 +936,16 @@ class WebSession:
                 main_frame_id = None
             self._cdp = cdp
             self._main_frame_id = main_frame_id
+            self._child_sessions = {}
+            cdp.on("Target.attachedToTarget", self._on_page_target_attached)
+            cdp.on("Target.detachedFromTarget", self._on_page_target_detached)
+            cdp.on("Target.receivedMessageFromTarget", self._on_child_message)
+            # OOPIF child targets (cross-site iframes) get their own Fetch guard
+            # before they resume (T-020R R-02).
+            cdp.send(
+                "Target.setAutoAttach",
+                {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": False},
+            )
         except Exception as exc:
             raise WebExecutorError(
                 f"cannot enable authorized-origin interception: {_short(exc)}"
@@ -932,9 +1148,25 @@ class WebSession:
         info = page.evaluate(_RESOLVE_JS, {"id": target})
         return info if isinstance(info, dict) else None
 
-    def _finish_action(self, step: int, meta_base: dict[str, Any]) -> ActionResult:
+    def _finalize_popups(self, hint_url: str | None) -> None:
+        """Record the attempted URL of any popup closed during the current action."""
+        attempts = len(self._popup_events) - self._popup_mark
+        if attempts > 0 and hint_url:
+            lowered = hint_url.lower()
+            scheme = lowered.split(":", 1)[0] if ":" in lowered else ""
+            if scheme in ("http", "https"):
+                if not self._http_origin_allowed(hint_url):
+                    self._record_blocked(hint_url, navigation=False)
+            elif scheme:
+                self._record_blocked(hint_url, navigation=False)
+        self._popup_mark = len(self._popup_events)
+
+    def _finish_action(
+        self, step: int, meta_base: dict[str, Any], popup_hint: str | None = None
+    ) -> ActionResult:
         """Observe the resulting view and apply the blocked-navigation rule."""
         observation = self.observe(step)
+        self._finalize_popups(popup_hint)
         meta = self._blocked_meta(meta_base)
         blocked_navs = self._new_blocked_navigations()
         if blocked_navs:
@@ -1014,7 +1246,11 @@ class WebSession:
                     error=f"click failed: {_short(exc)}",
                     meta=self._blocked_meta({"element_box": box}),
                 )
-            return self._finish_action(step, {"hit": hit, "element_box": box})
+            return self._finish_action(
+                step,
+                {"hit": hit, "element_box": box},
+                popup_hint=_popup_hint_from_info(info),
+            )
 
         if action.type == "fill":
             if info.get("readonly"):
@@ -1145,6 +1381,7 @@ class WebSession:
                 meta={},
             )
         key = action.key or ""
+        popup_hint: str | None = None
         if _is_activating_key(key):
             # N-02: activating keys (Enter / NumpadEnter / Space) must not
             # activate a focused irreversible control (e.g. Tab -> Enter).
@@ -1173,6 +1410,7 @@ class WebSession:
                         error=f"safety-blocked: {matched} in {label}",
                         meta=self._blocked_meta({"element_box": _box_dict(focused.get("box"))}),
                     )
+                popup_hint = _popup_hint_from_info(focused)
         try:
             nav_before = self._nav_count
             page.keyboard.press(key)
@@ -1184,7 +1422,7 @@ class WebSession:
                 error=f"press_key failed: {_short(exc)}",
                 meta=self._blocked_meta({}),
             )
-        return self._finish_action(step, {})
+        return self._finish_action(step, {}, popup_hint=popup_hint)
 
     def _act_wait(self, step: int) -> ActionResult:
         if self._closed or self._app_closed or self._page is None or self._page.is_closed():
@@ -1254,7 +1492,11 @@ class WebSession:
             )
         page: Page | None = None
         try:
-            page = context.new_page()
+            self._creating_app_page = True
+            try:
+                page = context.new_page()
+            finally:
+                self._creating_app_page = False
             self._attach_page(page)
             page.goto(self._target.entry, wait_until="load", timeout=NAV_TIMEOUT_MS)
             self._wait_frames(page)
@@ -1301,9 +1543,12 @@ class WebSession:
             )
         kind = action.type
         self._nav_block_mark = len(self._blocked_navigations)
+        self._popup_mark = len(self._popup_events)
         try:
             if kind in ("done", "blocked"):
-                return ActionResult(ok=True, observation=self.observe(step), meta=self._blocked_meta({}))
+                observation = self.observe(step)
+                self._finalize_popups(None)
+                return ActionResult(ok=True, observation=observation, meta=self._blocked_meta({}))
             if kind == "close_app":
                 return self._act_close_app(step)
             if kind == "open_app":
@@ -1364,6 +1609,9 @@ class WebSession:
         self._observed_elements = {}
         self._observed_boxes = {}
         self._ws_routes = []
+        self._browser_cdp = None
+        self._popup_guard_ready = False
+        self._child_sessions = {}
         if context is not None:
             try:
                 context.close()

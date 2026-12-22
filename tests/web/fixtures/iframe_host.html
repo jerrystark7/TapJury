@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨站 iframe 样例</title>
+</head>
+<body>
+  <h1>跨站 iframe 样例</h1>
+  <p id="frame-status">iframe:waiting</p>
+  <iframe id="cross-frame" title="跨站内容" width="320" height="120"></iframe>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const frameSrc = params.get('frame') || '';
+    const status = document.getElementById('frame-status');
+    window.addEventListener('message', (ev) => {
+      if (typeof ev.data === 'string' && ev.data.startsWith('frame-ready')) {
+        status.textContent = 'iframe:' + ev.data;
+      }
+    });
+    if (frameSrc) document.getElementById('cross-frame').src = frameSrc;
+  </script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨站 frame</title>
+</head>
+<body>
+  <div id="frame-body">frame-ok</div>
+  <img id="probe-img" alt="">
+  <script>
+    const params = new URLSearchParams(location.search);
+    const src = params.get('img') || '';
+    const img = document.getElementById('probe-img');
+    let done = false;
+    function notify() {
+      if (done) return;
+      done = true;
+      parent.postMessage('frame-ready:' + document.getElementById('frame-body').textContent, '*');
+    }
+    img.onload = notify;
+    img.onerror = notify;
+    if (src) img.src = src; else notify();
+    setTimeout(notify, 1500);
+  </script>
+</body>
+</html>

@@ -21,6 +21,8 @@ _ROUTES = {
     "/origin": "origin.html",
     "/second": "second.html",
     "/ws": "ws.html",
+    "/iframe-host": "iframe_host.html",
+    "/frame": "frame.html",
 }
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _LONG_TEXT = "很长的可见文本。" * 1500  # 12000 chars
@@ -152,6 +154,10 @@ class FixtureServer:
     def requested_paths(self) -> list[str]:
         with self._requests_lock:
             return [urlsplit(raw).path for _method, raw in self.requests]
+
+    def raw_requests(self) -> list[str]:
+        with self._requests_lock:
+            return [raw for _method, raw in self.requests]
 
     def start(self) -> "FixtureServer":
         self._thread.start()

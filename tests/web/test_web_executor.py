@@ -817,6 +817,55 @@ def test_out_of_scope_websocket_blocked_and_same_origin_websocket_allowed(server
 
 
 @requires_chrome
+def test_cross_site_iframe_oopif_requests_are_guarded(server, tmp_path):
+    iframe_host = FixtureServer().start()  # allowed iframe origin via http://localhost
+    leak_host = FixtureServer().start()  # disallowed image origin (127.0.0.1)
+    try:
+        leak_url = f"http://127.0.0.1:{leak_host.port}/pixel.png"
+        frame_url = (
+            f"http://localhost:{iframe_host.port}/frame?img={quote(leak_url, safe='')}"
+        )
+        entry = f"{server.base_url}/iframe-host?frame={quote(frame_url, safe='')}"
+        run_dir = tmp_path / "run-oopif"
+        run_dir.mkdir()
+        (run_dir / "plan.json").write_text(
+            json.dumps(
+                {"safety": {"allowed_origins": [f"http://localhost:{iframe_host.port}"]}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        target = Target(
+            name="跨站 iframe 样例",
+            entry=entry,
+            version="A",
+            platform="web",
+            environment="local",
+        )
+        executor = WebExecutor(run_dir, target)
+        with open_session(executor, make_case("F-01"), make_user()) as session:
+            meta_urls: list[str] = []
+            obs = session.observe(0)
+            for step in range(1, 8):
+                res = session.act(Action(type="wait"), step)
+                assert res.ok, res.error
+                meta_urls.extend((res.meta or {}).get("blocked_requests") or [])
+                obs = res.observation
+                if "iframe:frame-ready:frame-ok" in obs.text:
+                    break
+            assert "iframe:frame-ready:frame-ok" in obs.text
+            assert "/frame" in iframe_host.requested_paths()
+            assert leak_host.requested_paths() == []
+            assert any("/pixel.png" in url for url in meta_urls), meta_urls
+            assert obs.app_state == "open"
+            assert obs.title == "跨站 iframe 样例"
+            assert_screenshot(executor, obs, "F-01")
+    finally:
+        leak_host.stop()
+        iframe_host.stop()
+
+
+@requires_chrome
 def test_geometry_meta_viewport_boxes_and_failed_actions(server, tmp_path):
     executor = WebExecutor(tmp_path, make_target(server, "/geometry"))
     with open_session(executor, make_case("G-01"), make_user()) as session:
@@ -962,6 +1011,30 @@ def test_out_of_scope_subresources_and_navigation_are_blocked(server, tmp_path):
             assert res.error == f"blocked out-of-scope navigation: {secondary.base_url}/second"
             assert res.observation is not None and res.observation.app_state == "open"
             assert secondary.requested_paths() == []
+
+        # target=_blank popups are closed at target creation before any request (R-01)
+        with open_session(executor, make_case("O-04"), make_user()) as session:
+            before_primary = len(server.raw_requests())
+            obs = session.observe(0)
+            blank_link = find_element(obs, role="link", name="新标签页打开第二端口")
+            res = session.act(Action(type="click", target=blank_link.id), 1)
+            assert res.ok and res.error is None
+            assert res.observation.app_state == "open"
+            assert res.observation.title == "跨域拦截样例"
+            blocked = (res.meta or {}).get("blocked_requests") or []
+            assert any(url == f"{secondary.base_url}/popup-target" for url in blocked), blocked
+            assert secondary.requested_paths() == []
+            assert secondary.ws_connection_count() == 0
+
+            obs = res.observation
+            blank_same = find_element(obs, role="link", name="新标签页打开当前站点")
+            res = session.act(Action(type="click", target=blank_same.id), 2)
+            assert res.ok and res.error is None
+            assert res.observation.app_state == "open"
+            assert res.observation.url == entry
+            assert "blocked_requests" not in (res.meta or {})
+            new_requests = server.raw_requests()[before_primary:]
+            assert not any(path.startswith("/second") for path in new_requests), new_requests
     finally:
         secondary.stop()
 
