@@ -217,6 +217,124 @@ def _use_moves_sample(state: StubState) -> None:
     state.run_file_overrides[(run_id, "live/events.jsonl")] = moves_replay_events_jsonl()
 
 
+def _set_sample_step(page: Page, case_id: str, step: int) -> None:
+    value = page.evaluate(
+        """([cid, step]) => {
+          const scrub = document.querySelector('#sample-scrub');
+          const win = document.querySelector('.sample-window[data-case-id="' + cid + '"]');
+          if (!scrub || !win) return null;
+          for (let v = 0; v <= 1000; v += 1) {
+            scrub.value = String(v);
+            scrub.dispatchEvent(new Event('input', {bubbles: true}));
+            if (win.dataset.step === String(step)) return v;
+          }
+          return null;
+        }""",
+        [case_id, step],
+    )
+    assert value is not None, f"sample step {step} not found for {case_id}"
+    page.wait_for_timeout(80)
+
+
+def _sample_geometry(page: Page, case_id: str) -> dict[str, Any]:
+    return page.evaluate(
+        """(cid) => {
+          const win = document.querySelector('.sample-window[data-case-id="' + cid + '"]');
+          const frame = win.querySelector('.sample-frame');
+          const canvas = win.querySelector('.frame-canvas');
+          const ptr = win.querySelector('.sample-pointer');
+          const tag = win.querySelector('.ptr-tag');
+          const img = win.querySelector('[data-sample-img]');
+          const fr = frame.getBoundingClientRect();
+          const cr = canvas.getBoundingClientRect();
+          const pr = ptr.getBoundingClientRect();
+          const tr = tag.getBoundingClientRect();
+          const frameLeft = fr.left + frame.clientLeft;
+          const frameTop = fr.top + frame.clientTop;
+          return {
+            step: win.dataset.step || '',
+            cropMode: win.dataset.cropMode || '',
+            cropRegion: win.dataset.cropRegion || '',
+            cropViewport: win.dataset.cropViewport || '',
+            stepText: (win.querySelector('.window-step') || {}).textContent || '',
+            src: img ? (img.getAttribute('src') || '') : '',
+            frame: {left: frameLeft, top: frameTop, width: frame.clientWidth, height: frame.clientHeight},
+            canvas: {left: cr.left, top: cr.top, width: cr.width, height: cr.height},
+            pointer: {
+              hidden: Boolean(ptr.hidden),
+              visible: !ptr.hidden && pr.width > 0 && pr.height > 0,
+              left: pr.left,
+              top: pr.top,
+              width: pr.width,
+              height: pr.height,
+              dataX: Number(ptr.dataset.x),
+              dataY: Number(ptr.dataset.y),
+              kind: ptr.dataset.kind || '',
+              flipX: ptr.classList.contains('flip-x'),
+              flipY: ptr.classList.contains('flip-y'),
+            },
+            tag: {
+              left: tr.left,
+              top: tr.top,
+              width: tr.width,
+              height: tr.height,
+              text: tag ? tag.textContent || '' : '',
+            },
+          };
+        }""",
+        case_id,
+    )
+
+
+def _assert_target_visible(
+    geo: dict[str, Any],
+    *,
+    viewport: tuple[float, float],
+    box: tuple[float, float, float, float],
+    point: tuple[float, float],
+    tag_text: str,
+) -> dict[str, tuple[float, float, float, float]]:
+    width, height = viewport
+    frame = geo["frame"]
+    canvas = geo["canvas"]
+    ptr = geo["pointer"]
+    tag = geo["tag"]
+    assert geo["cropMode"] == "target", geo
+    assert geo["cropViewport"] == f"{int(width)}x{int(height)}", geo
+    assert ptr["visible"] is True and ptr["hidden"] is False, geo
+
+    def sx(vx: float) -> float:
+        return canvas["left"] + (vx / width) * canvas["width"]
+
+    def sy(vy: float) -> float:
+        return canvas["top"] + (vy / height) * canvas["height"]
+
+    # Real landing/pointer coordinates are never rewritten by cropping.
+    assert abs(ptr["dataX"] - point[0]) <= 0.25, (ptr, point)
+    assert abs(ptr["dataY"] - point[1]) <= 0.25, (ptr, point)
+    tip_x, tip_y = sx(point[0]), sy(point[1])
+    assert abs(ptr["left"] - tip_x) <= 1.5 and abs(ptr["top"] - tip_y) <= 1.5, (geo, tip_x, tip_y)
+
+    tol = 1.0
+    fx0, fy0 = frame["left"], frame["top"]
+    fx1, fy1 = fx0 + frame["width"], fy0 + frame["height"]
+    bx0, by0, bx1, by1 = sx(box[0]), sy(box[1]), sx(box[2]), sy(box[3])
+    assert bx0 >= fx0 - tol and bx1 <= fx1 + tol, (box, bx0, bx1, fx0, fx1)
+    assert by0 >= fy0 - tol and by1 <= fy1 + tol, (box, by0, by1, fy0, fy1)
+    assert fx0 - tol <= tip_x <= fx1 + tol and fy0 - tol <= tip_y <= fy1 + tol, (tip_x, tip_y, frame)
+    assert tag["text"] == tag_text, (tag, tag_text)
+    assert tag["width"] > 0 and tag["height"] > 0
+    assert tag["left"] >= fx0 - tol and tag["left"] + tag["width"] <= fx1 + tol, (tag, frame)
+    assert tag["top"] >= fy0 - tol and tag["top"] + tag["height"] <= fy1 + tol, (tag, frame)
+    vx0 = (fx0 - canvas["left"]) / canvas["width"] * width
+    vx1 = (fx1 - canvas["left"]) / canvas["width"] * width
+    vy0 = (fy0 - canvas["top"]) / canvas["height"] * height
+    vy1 = (fy1 - canvas["top"]) / canvas["height"] * height
+    assert vx0 <= box[0] + tol and vx1 >= box[2] - tol, (box, vx0, vx1)
+    assert vy0 <= box[1] + tol and vy1 >= box[3] - tol, (box, vy0, vy1)
+    return {"visibleViewport": (vx0, vy0, vx1, vy1)}
+
+
 # ---------------------------------------------------------------------------
 # Website v2
 # ---------------------------------------------------------------------------
@@ -907,13 +1025,13 @@ def test_site_v2_frame_crop_pointer_label_bounds_and_mobile_evidence_real_chrome
                 assert "局部 · 查看全图" in _normalize(full_link.inner_text())
                 assert full_link.get_attribute("href") == "/runs/t019-replay-source4/evidence/N-03/step-0002.png"
                 assert full_link.get_attribute("target") == "_blank"
-                for cid, expected_flip in (("N-01", "flip-x"), ("N-02", "flip-y"), ("N-03", "flip-y")):
+                for cid in ("N-01", "N-02", "N-03"):
                     win = page.locator(f'.sample-window[data-case-id="{cid}"]')
+                    assert win.get_attribute("data-crop-mode") == "target"
                     frame_box = win.locator(".sample-frame").bounding_box()
                     tag_box = win.locator(".ptr-tag").bounding_box()
                     ptr = win.locator(".sample-pointer")
                     assert ptr.is_visible()
-                    assert expected_flip in (ptr.get_attribute("class") or ""), (width, cid, ptr.get_attribute("class"))
                     assert frame_box and tag_box
                     assert tag_box["x"] >= frame_box["x"] - 0.5
                     assert tag_box["x"] + tag_box["width"] <= frame_box["x"] + frame_box["width"] + 0.5
@@ -932,8 +1050,9 @@ def test_site_v2_frame_crop_pointer_label_bounds_and_mobile_evidence_real_chrome
             )
             assert ratio > 1.3
 
-            def assert_tag_inside(cid: str, expect_flip_y: bool = False) -> None:
+            def assert_tag_inside(cid: str) -> None:
                 win = page.locator(f'.sample-window[data-case-id="{cid}"]')
+                assert win.get_attribute("data-crop-mode") == "target"
                 frame_box = win.locator(".sample-frame").bounding_box()
                 tag_box = win.locator(".ptr-tag").bounding_box()
                 assert frame_box and tag_box
@@ -941,10 +1060,8 @@ def test_site_v2_frame_crop_pointer_label_bounds_and_mobile_evidence_real_chrome
                 assert tag_box["x"] + tag_box["width"] <= frame_box["x"] + frame_box["width"] + 0.5
                 assert tag_box["y"] >= frame_box["y"] - 0.5
                 assert tag_box["y"] + tag_box["height"] <= frame_box["y"] + frame_box["height"] + 0.5
-                if expect_flip_y:
-                    assert "flip-y" in (win.locator(".sample-pointer").get_attribute("class") or "")
 
-            assert_tag_inside("N-03", expect_flip_y=True)
+            assert_tag_inside("N-03")
             page.locator('.mobile-thumb[data-thumb-slot="1"]').click()
             assert_tag_inside("N-01")
 
@@ -1097,6 +1214,308 @@ def test_site_v2_sample_moves_dynamic_pointer_path_and_snapshot_fallback_real_ch
             assert found["snap"] == "1" and found["moving"] == "0"
             assert all("步骤快照" in t for t in page.locator(".window-step").all_inner_texts() if t)
             assert_clean(errors)
+
+
+def test_site_v2_sample_crop_follows_target_title_tag_and_steps_three_viewports_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state()
+    steps = [
+        (1, "点击「新建笔记」", "N-01/step-0001.png", (131.0, 172.0, 397.0, 212.0), (264.0, 192.0)),
+        (2, "在「标题」输入：出门清单", "N-01/step-0002.png", (455.0, 126.0, 1145.0, 164.0), (800.0, 145.0)),
+        (
+            3,
+            "在「正文」输入：带钥匙、雨伞和水杯",
+            "N-01/step-0003.png",
+            (455.0, 204.0, 1145.0, 531.125),
+            (800.0, 367.5625),
+        ),
+        (4, "点击「保存」", "N-01/step-0004.png", (455.0, 547.125, 517.0, 587.125), (486.0, 567.125)),
+    ]
+    with StubServer(state) as srv:
+        for width, height in ((1440, 900), (1280, 800), (390, 844)):
+            with open_page(chrome_browser, width=width, height=height, reduced_motion="reduce") as (page, errors):
+                page.goto(srv.url("/"), wait_until="domcontentloaded")
+                _wait_sample_ready(page)
+                if width <= 767:
+                    page.locator('.mobile-thumb[data-thumb-slot="1"]').click()
+                    page.wait_for_function(
+                        "() => { const w = document.querySelector('.sample-window[data-case-id=\"N-01\"]');"
+                        " return w && w.dataset.cropMode && w.querySelector('.sample-frame').clientWidth > 0; }"
+                    )
+                for step, description, src_tail, box, point in steps:
+                    _set_sample_step(page, "N-01", step)
+                    geo = _sample_geometry(page, "N-01")
+                    assert geo["step"] == str(step)
+                    assert src_tail in geo["src"], (geo["src"], src_tail)
+                    assert description in geo["stepText"], geo["stepText"]
+                    assert "步骤快照" in geo["stepText"]
+                    coverage = _assert_target_visible(
+                        geo,
+                        viewport=(1280, 800),
+                        box=box,
+                        point=point,
+                        tag_text="Mia",
+                    )
+                    vx0, vy0, vx1, vy1 = coverage["visibleViewport"]
+                    assert vx1 - vx0 < 1280, "expected a local crop, not the whole frame"
+                    if step == 2:
+                        # Title input (with the typed text) and the full Mia tag stay in view.
+                        assert vx0 <= box[0] + 1 and vx1 >= box[2] - 1
+                        assert vy0 <= box[1] + 1 and vy1 >= box[3] - 1
+                    if step == 4:
+                        # Save button plus the inline “已保存” feedback to its right stay in view.
+                        assert vx1 >= box[2] + 56, (width, box, vx0, vx1)
+                        assert vy1 >= box[3] and vy0 <= box[1]
+                assert_clean(errors)
+
+
+def test_site_v2_hero_sample_autoplay_title_step_crop_follows_target_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_function(
+                "() => document.querySelector('#hero-demo').dataset.demoState === 'sample'",
+                timeout=7000,
+            )
+            page.wait_for_function(
+                "() => { const w = document.querySelector('.sample-window[data-case-id=\"N-01\"]');"
+                " return w && w.dataset.step === '2' && w.dataset.cropMode === 'target'; }",
+                timeout=9000,
+            )
+            geo = _sample_geometry(page, "N-01")
+            assert geo["step"] == "2"
+            assert "在「标题」输入：出门清单" in geo["stepText"]
+            assert "N-01/step-0002.png" in geo["src"]
+            _assert_target_visible(
+                geo,
+                viewport=(1280, 800),
+                box=(455.0, 126.0, 1145.0, 164.0),
+                point=(800.0, 145.0),
+                tag_text="Mia",
+            )
+            assert_clean(errors)
+
+
+def test_site_v2_sample_crop_falls_back_to_full_frame_without_moving_pointer_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state(with_replay=False)
+    run_id = register_replay_sample(state)
+    events = [
+        json.loads(line)
+        for line in moves_replay_events_jsonl().decode("utf-8").splitlines()
+        if line.strip()
+    ]
+    for event in events:
+        if event.get("type") == "action" and isinstance(event.get("data"), dict):
+            # A target larger than the viewport cannot fit a local crop.
+            event["data"]["element_box"] = {"x": 0.0, "y": 0.0, "width": 1280.0, "height": 800.0}
+    state.run_file_overrides[(run_id, "live/events.jsonl")] = (
+        "\n".join(json.dumps(event, ensure_ascii=False) for event in events) + "\n"
+    ).encode("utf-8")
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900, reduced_motion="reduce") as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            _set_sample_time(page, 1000)
+            for cid, point in (("N-01", (886.0, 300.0)), ("N-02", (486.0, 567.0)), ("N-03", (486.0, 567.0))):
+                geo = _sample_geometry(page, cid)
+                assert geo["cropMode"] == "full", geo
+                frame = geo["frame"]
+                canvas = geo["canvas"]
+                ptr = geo["pointer"]
+                tag = geo["tag"]
+                tol = 1.0
+                assert canvas["width"] <= frame["width"] + 0.5, (canvas, frame)
+                assert canvas["left"] >= frame["left"] - tol
+                assert canvas["left"] + canvas["width"] <= frame["left"] + frame["width"] + tol
+                assert canvas["top"] >= frame["top"] - tol
+                assert canvas["top"] + canvas["height"] <= frame["top"] + frame["height"] + tol
+                # Real landing coordinates are unchanged and mapped onto the full frame.
+                assert abs(ptr["dataX"] - point[0]) <= 0.25
+                assert abs(ptr["dataY"] - point[1]) <= 0.25
+                exp_x = canvas["left"] + point[0] / 1280 * canvas["width"]
+                exp_y = canvas["top"] + point[1] / 800 * canvas["height"]
+                assert abs(ptr["left"] - exp_x) <= 1.5 and abs(ptr["top"] - exp_y) <= 1.5, (geo, exp_x, exp_y)
+                assert tag["left"] >= frame["left"] - tol
+                assert tag["left"] + tag["width"] <= frame["left"] + frame["width"] + tol
+                assert tag["top"] >= frame["top"] - tol
+                assert tag["top"] + tag["height"] <= frame["top"] + frame["height"] + tol
+            # Step 0 has no target geometry: it also shows the complete frame.
+            _set_sample_time(page, 0)
+            for cid in ("N-03",):
+                geo = _sample_geometry(page, cid)
+                assert geo["cropMode"] == "full"
+                assert geo["pointer"]["hidden"] is True
+            assert_clean(errors)
+
+
+def test_site_v2_model_gate_notice_clears_when_ready_and_restores_on_disconnect_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    gate_text = "尚未开始：请先在“模型设置”中完成并验证测试用户模型；已保留网址、目标和 3 人设置。"
+    ready_text = "模型已就绪。网址和 3 人设置已保留，可开始规划。"
+    for width, height in ((390, 844), (1280, 800)):
+        state = _site_state()
+        with StubServer(state) as srv:
+            with open_page(chrome_browser, width=width, height=height, reduced_motion="reduce") as (page, errors):
+                page.goto(srv.url("/"), wait_until="domcontentloaded")
+                page.wait_for_function("() => Boolean(window.TapJuryModelSettings)")
+                page.locator("#url-input").fill("http://127.0.0.1:8765/")
+                page.locator("#user-count").select_option("3")
+                page.evaluate("() => { window.__modelStub.ready = false; }")
+                page.locator("#start-button").click()
+                page.wait_for_function("() => window.__modelStub.opens.length >= 1")
+                assert _normalize(page.locator("#analyze-status").inner_text()) == gate_text
+                assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "待配置"
+                assert state.find_requests("POST", "/api/analyze") == []
+                assert state.find_requests("POST", "/api/runs") == []
+
+                # Model becomes ready while the settings dialog is open; returning clears the
+                # stale blocking hint and never auto-submits.
+                page.evaluate(
+                    "() => { window.__modelStub.ready = true;"
+                    " window.dispatchEvent(new CustomEvent('tj-model-settings-change',"
+                    " {detail: {ready: true, status: 'ready', mode: 'deepseek'}})); }"
+                )
+                page.wait_for_function(
+                    "() => document.querySelector('#tj-model-settings-status').dataset.state === 'ready'"
+                )
+                assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "本次已就绪"
+                status_text = _normalize(page.locator("#analyze-status").inner_text())
+                assert status_text == ready_text
+                assert "请先在“模型设置”" not in status_text
+                assert page.locator("#url-input").input_value() == "http://127.0.0.1:8765/"
+                assert page.locator("#user-count").input_value() == "3"
+                assert state.find_requests("POST", "/api/analyze") == []
+                assert state.find_requests("POST", "/api/runs") == []
+
+                # Disconnecting/clearing the model restores the original gate prompt.
+                page.evaluate(
+                    "() => { window.__modelStub.ready = false;"
+                    " window.dispatchEvent(new CustomEvent('tj-model-settings-change',"
+                    " {detail: {ready: false, status: 'needs-config', mode: 'none'}})); }"
+                )
+                page.wait_for_function(
+                    "() => document.querySelector('#tj-model-settings-status').dataset.state === 'unconfigured'"
+                )
+                assert _normalize(page.locator("#analyze-status").inner_text()) == gate_text
+                assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "待配置"
+
+                # Ready again -> notice; disconnected with attention state -> gate prompt again.
+                page.evaluate(
+                    "() => { window.__modelStub.ready = true;"
+                    " window.dispatchEvent(new CustomEvent('tj-model-settings-change',"
+                    " {detail: {ready: true, status: 'ready', mode: 'deepseek'}})); }"
+                )
+                assert _normalize(page.locator("#analyze-status").inner_text()) == ready_text
+                page.evaluate(
+                    "() => { window.__modelStub.ready = false;"
+                    " window.dispatchEvent(new CustomEvent('tj-model-settings-change',"
+                    " {detail: {ready: false, status: 'needs-attention', mode: 'none'}})); }"
+                )
+                assert _normalize(page.locator("#analyze-status").inner_text()) == gate_text
+                assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "需处理"
+
+                # Ready and confirmed manually: planning proceeds only on explicit submit.
+                page.evaluate(
+                    "() => { window.__modelStub.ready = true;"
+                    " window.dispatchEvent(new CustomEvent('tj-model-settings-change',"
+                    " {detail: {ready: true, status: 'ready', mode: 'deepseek'}})); }"
+                )
+                assert _normalize(page.locator("#analyze-status").inner_text()) == ready_text
+                page.locator("#start-button").click()
+                page.wait_for_selector("#plan-preview:not([hidden])")
+                analyze_reqs = state.find_requests("POST", "/api/analyze")
+                assert len(analyze_reqs) == 1
+                assert analyze_reqs[0]["body"]["url"] == "http://127.0.0.1:8765/"
+                assert analyze_reqs[0]["body"]["user_count"] == 3
+                assert analyze_reqs[0]["body"]["model_config"] == {
+                    "deepseek": {"model": "deepseek-chat", "api_key": "test-key"}
+                }
+                assert_clean(errors)
+
+
+def test_site_v2_plan_preview_title_below_sticky_header_three_viewports_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state()
+    with StubServer(state) as srv:
+        for width, height in ((1440, 900), (1280, 800), (390, 844)):
+            with open_page(chrome_browser, width=width, height=height, reduced_motion="reduce") as (page, errors):
+                page.goto(srv.url("/"), wait_until="domcontentloaded")
+                page.wait_for_function("() => Boolean(window.TapJuryModelSettings)")
+                page.locator("#url-input").fill("http://127.0.0.1:8765/")
+                page.locator("#start-button").click()
+                page.wait_for_selector("#plan-preview:not([hidden])")
+                page.wait_for_timeout(80)
+
+                def plan_metrics() -> dict[str, Any]:
+                    return page.evaluate(
+                        """() => {
+                          const header = document.querySelector('.site-header').getBoundingClientRect();
+                          const preview = document.querySelector('#plan-preview').getBoundingClientRect();
+                          const titleEl = document.querySelector('#plan-title');
+                          const title = titleEl.getBoundingClientRect();
+                          const eyebrow = document.querySelector('#plan-preview .eyebrow').getBoundingClientRect();
+                          const modeEl = document.querySelector('#plan-mode');
+                          const mode = modeEl.getBoundingClientRect();
+                          const summaryEl = document.querySelector('#plan-summary');
+                          const summary = summaryEl.getBoundingClientRect();
+                          return {
+                            innerHeight: window.innerHeight,
+                            headerBottom: header.bottom,
+                            previewTop: preview.top,
+                            titleTop: title.top,
+                            titleBottom: title.bottom,
+                            eyebrowTop: eyebrow.top,
+                            modeTop: mode.top,
+                            modeHeight: mode.height,
+                            summaryTop: summary.top,
+                            summaryHeight: summary.height,
+                            titleText: titleEl.textContent || '',
+                            modeText: modeEl.textContent || '',
+                            summaryText: summaryEl.textContent || '',
+                          };
+                        }"""
+                    )
+
+                for label in ("start", "preview-scroll", "title-scroll"):
+                    if label == "preview-scroll":
+                        page.evaluate("() => window.scrollTo(0, 0)")
+                        page.wait_for_timeout(50)
+                        page.evaluate("() => document.querySelector('#plan-preview').scrollIntoView({block: 'start'})")
+                        page.wait_for_timeout(80)
+                    elif label == "title-scroll":
+                        page.evaluate("() => window.scrollTo(0, 0)")
+                        page.wait_for_timeout(50)
+                        page.evaluate("() => document.querySelector('#plan-title').scrollIntoView({block: 'start'})")
+                        page.wait_for_timeout(80)
+                    metrics = plan_metrics()
+                    assert metrics["headerBottom"] > 0, (width, label, metrics)
+                    assert metrics["titleTop"] >= metrics["headerBottom"] + 4, (width, label, metrics)
+                    assert metrics["titleTop"] >= 0 and metrics["titleBottom"] <= metrics["innerHeight"], (
+                        width,
+                        label,
+                        metrics,
+                    )
+                    assert metrics["modeTop"] >= metrics["headerBottom"] - 0.5, (width, label, metrics)
+                    assert metrics["modeHeight"] > 0 and metrics["summaryHeight"] > 0, (width, label, metrics)
+                    assert metrics["summaryTop"] >= metrics["headerBottom"] - 0.5, (width, label, metrics)
+                    if label != "title-scroll":
+                        assert metrics["previewTop"] >= metrics["headerBottom"] - 0.5, (width, label, metrics)
+                        assert metrics["eyebrowTop"] >= metrics["headerBottom"] - 0.5, (width, label, metrics)
+                    assert metrics["titleText"] == "确认测试范围"
+                    assert "拟使用模型" in metrics["modeText"]
+                    assert "本地隔离 Chrome" in metrics["modeText"]
+                    assert "DeepSeek" in metrics["modeText"]
+                    assert "计划让 3 名 AI 用户试用" in metrics["summaryText"]
+                    assert "目标" in metrics["summaryText"]
+                assert_clean(errors)
 
 
 def _make_wb_like_run(tmp_path: Path, run_id: str = "r-wb-like") -> tuple[dict[str, Any], Path]:

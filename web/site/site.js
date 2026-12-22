@@ -76,6 +76,7 @@
     selectedCaseIds: new Set(),
     customCases: [],
     lastModelConfig: null,
+    modelGate: null,
     mode: "demo",
     collapsed: false,
     sample: null,
@@ -90,6 +91,9 @@
     samplePlayTime: 0,
     sampleSpeed: 1,
     sampleDrag: false,
+    sampleFrameSizes: {},
+    sampleTagSizes: {},
+    sampleResizeRaf: 0,
     demo: { raf: 0, running: false, start: 0, elapsed: 0, hiddenPaused: false, geo: null, skipped: false },
     demoEls: null,
     scrollControllers: [],
@@ -358,19 +362,31 @@
     if (raw && typeof raw === "object") {
       if (raw.status !== undefined) return applyModelStatusValue(raw.status);
       if (raw.state !== undefined) return applyModelStatusValue(raw.state);
-      if (typeof raw.ready === "boolean") return setModelStatus(raw.ready ? "ready" : "unconfigured");
+      if (typeof raw.ready === "boolean") {
+        setModelStatus(raw.ready ? "ready" : "unconfigured");
+        return raw.ready ? "ready" : "unconfigured";
+      }
       return refreshModelStatusFromApi();
     }
     const value = String(raw === undefined || raw === null ? "" : raw).trim().toLowerCase();
     if (!value) return refreshModelStatusFromApi();
     if (value.includes("已就绪") || ["ready", "ready_now", "session_ready", "ok"].includes(value)) {
-      return setModelStatus("ready");
+      setModelStatus("ready");
+      return "ready";
     }
-    if (value.includes("需处理") || ["attention", "needs_attention", "needs_action", "error", "invalid", "failed"].includes(value)) {
-      return setModelStatus("attention");
+    if (
+      value.includes("需处理") ||
+      ["attention", "needs_attention", "needs-attention", "needs_action", "error", "invalid", "failed"].includes(value)
+    ) {
+      setModelStatus("attention");
+      return "attention";
     }
-    if (value.includes("待配置") || ["unconfigured", "missing", "none", "idle", "pending"].includes(value)) {
-      return setModelStatus("unconfigured");
+    if (
+      value.includes("待配置") ||
+      ["unconfigured", "missing", "none", "idle", "pending", "needs-config", "needs_config"].includes(value)
+    ) {
+      setModelStatus("unconfigured");
+      return "unconfigured";
     }
     return refreshModelStatusFromApi();
   }
@@ -379,7 +395,7 @@
     const api = modelSettingsApi();
     if (!api) {
       setModelStatus("unconfigured");
-      return;
+      return "unconfigured";
     }
     try {
       if (typeof api.getStatus === "function") {
@@ -391,23 +407,35 @@
     } catch (err) {
       /* fall through to isReady */
     }
-    setModelStatus(modelSettingsReady() ? "ready" : "unconfigured");
+    const ready = modelSettingsReady();
+    setModelStatus(ready ? "ready" : "unconfigured");
+    return ready ? "ready" : "unconfigured";
   }
 
   function onModelSettingsChange(event) {
     const detail = event ? event.detail : null;
+    let ready = null;
     if (typeof detail === "string") {
-      applyModelStatusValue(detail);
-      return;
-    }
-    if (detail && typeof detail === "object") {
-      if (detail.status !== undefined) return applyModelStatusValue(detail.status);
-      if (detail.state !== undefined) return applyModelStatusValue(detail.state);
-      if (typeof detail.ready === "boolean") {
-        return setModelStatus(detail.ready ? "ready" : "unconfigured");
+      const key = applyModelStatusValue(detail);
+      ready = key ? key === "ready" : modelSettingsReady();
+    } else if (detail && typeof detail === "object") {
+      let key = null;
+      if (detail.status !== undefined) key = applyModelStatusValue(detail.status);
+      else if (detail.state !== undefined) key = applyModelStatusValue(detail.state);
+      else if (typeof detail.ready === "boolean") {
+        setModelStatus(detail.ready ? "ready" : "unconfigured");
+        key = detail.ready ? "ready" : "unconfigured";
+      } else {
+        key = refreshModelStatusFromApi();
       }
+      if (typeof detail.ready === "boolean") ready = detail.ready;
+      else if (key) ready = key === "ready";
+      else ready = modelSettingsReady();
+    } else {
+      const key = refreshModelStatusFromApi();
+      ready = key ? key === "ready" : modelSettingsReady();
     }
-    refreshModelStatusFromApi();
+    updateModelGateNotice(ready);
   }
 
   function showModelSettingsFallback() {
@@ -421,6 +449,67 @@
   function hideModelSettingsFallback() {
     const note = $("#model-settings-note");
     if (note) note.hidden = true;
+  }
+
+  function modelGatePromptText(userCount) {
+    return (
+      "尚未开始：请先在“模型设置”中完成并验证测试用户模型；已保留网址、目标和 " +
+      userCount +
+      " 人设置。"
+    );
+  }
+
+  function modelReadyPromptText(userCount) {
+    return "模型已就绪。网址和 " + userCount + " 人设置已保留，可开始规划。";
+  }
+
+  function showModelGatePrompt(userCount) {
+    const text = modelGatePromptText(userCount);
+    state.modelGate = { userCount: userCount, gateText: text, readyText: "", phase: "blocked" };
+    const status = $("#analyze-status");
+    if (status) status.textContent = text;
+    return text;
+  }
+
+  function clearStaleModelGateError() {
+    const box = $("#analyze-error");
+    if (!box || box.hidden) return;
+    const code = box.dataset.code || "";
+    if (code === "need_model" || code === "missing_model_config") clearError(box);
+  }
+
+  function updateModelGateNotice(ready) {
+    const status = $("#analyze-status");
+    const gate = state.modelGate;
+    if (!status) return;
+    const current = status.textContent || "";
+    if (ready) {
+      const staleGate =
+        (gate && gate.phase === "blocked" && current === gate.gateText) ||
+        (!gate && current.indexOf("尚未开始：请先在“模型设置”") === 0);
+      if (!staleGate) {
+        if (gate && gate.phase === "blocked") gate.phase = "cleared";
+        return;
+      }
+      const userCount = selectedUserCount();
+      const readyText = modelReadyPromptText(userCount);
+      if (gate) {
+        gate.phase = "ready-notice";
+        gate.readyText = readyText;
+      } else {
+        state.modelGate = {
+          userCount: userCount,
+          gateText: modelGatePromptText(userCount),
+          readyText: readyText,
+          phase: "ready-notice",
+        };
+      }
+      status.textContent = readyText;
+      clearStaleModelGateError();
+    } else if (gate && gate.phase === "ready-notice" && current === gate.readyText) {
+      gate.phase = "blocked";
+      status.textContent = gate.gateText;
+    }
   }
 
   function openModelSettings(reason, context) {
@@ -513,6 +602,18 @@
     if (!line) return;
     const count = selectedUserCount();
     line.textContent = PLAN_COUNT_COPY[count] || "计划让 " + count + " 名 AI 用户试用";
+    const gate = state.modelGate;
+    if (gate) {
+      const status = $("#analyze-status");
+      const current = status ? status.textContent || "" : "";
+      const showingGate = current === gate.gateText || current === gate.readyText;
+      gate.userCount = count;
+      gate.gateText = modelGatePromptText(count);
+      gate.readyText = modelReadyPromptText(count);
+      if (status && showingGate) {
+        status.textContent = gate.phase === "ready-notice" ? gate.readyText : gate.gateText;
+      }
+    }
   }
 
   function currentAnalyzePayload(modelConfig) {
@@ -663,10 +764,7 @@
       }
       const statusSpan = $("#tj-model-settings-status");
       if (!statusSpan || statusSpan.dataset.state !== "attention") refreshModelStatusFromApi();
-      if (status) {
-        status.textContent =
-          "尚未开始：请先在“模型设置”中完成并验证测试用户模型；已保留网址、目标和 " + userCount + " 人设置。";
-      }
+      showModelGatePrompt(userCount);
       return;
     }
 
@@ -682,6 +780,7 @@
       return;
     }
     hideModelSettingsFallback();
+    if (state.modelGate) state.modelGate = null;
     state.lastModelConfig = modelConfig;
     setModelStatus("ready");
 
@@ -1235,6 +1334,26 @@
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
+  function normalizeElementBox(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const x = Number(raw.x);
+    const y = Number(raw.y);
+    const width = Number(raw.width);
+    const height = Number(raw.height);
+    if (![x, y, width, height].every(Number.isFinite)) return null;
+    if (width <= 0 || height <= 0) return null;
+    return {
+      left: x,
+      top: y,
+      right: x + width,
+      bottom: y + height,
+      width: width,
+      height: height,
+      cx: x + width / 2,
+      cy: y + height / 2,
+    };
+  }
+
   function normalizeMoves(raw) {
     if (!Array.isArray(raw)) return [];
     const moves = [];
@@ -1365,6 +1484,7 @@
             type: data.type ? String(data.type) : "",
             description: data.description ? String(data.description) : "",
             landing: landing,
+            elementBox: normalizeElementBox(data.element_box),
             moves: moves,
             hasMoves: hasMoves,
             moveDurationMs: moves.length ? moves[moves.length - 1].t : 0,
@@ -1408,6 +1528,7 @@
           viewport: obs.viewport,
           actionDescription: action ? action.description : "",
           landing: action ? action.landing : null,
+          elementBox: action ? action.elementBox : null,
           moves: action ? action.moves : [],
           hasMoves: hasMoves,
           snapshot: !hasMoves,
@@ -1568,6 +1689,209 @@
     applyPointerFlip(ptr, win);
   }
 
+  /* Dynamic local crop: follow the current step's real target geometry
+     (element_box + landing point + pointer tag bounds) with padding. If the
+     target/pointer/tag cannot fit inside a local crop, fall back to the whole
+     frame (never moving the real landing/pointer coordinates). */
+  const SAMPLE_CROP = {
+    padding: 40,
+    minVisibleWidth: 480,
+    maxIterations: 8,
+    tagFallbackWidth: 44,
+    tagFallbackHeight: 22,
+    pointerWidth: 20,
+    pointerHeight: 24,
+    tagOffsetX: 16,
+    tagOffsetY: 14,
+    flipPad: 4,
+  };
+
+  function sampleFrameSizeKey(frame) {
+    return Math.round(frame.clientWidth) + "x" + Math.round(frame.clientHeight);
+  }
+
+  function computeSampleCrop(win, obs, pointerState, tagSize) {
+    const frame = win ? win.querySelector(".sample-frame") : null;
+    if (!frame) return null;
+    const frameRect = frame.getBoundingClientRect();
+    const frameW = frame.clientWidth || frameRect.width;
+    const frameH = frame.clientHeight || frameRect.height;
+    if (!(frameW > 0 && frameH > 0)) return null;
+    const W = obs && obs.viewport ? Number(obs.viewport.width) : 0;
+    const H = obs && obs.viewport ? Number(obs.viewport.height) : 0;
+    if (!(W > 0 && H > 0)) return null;
+    const aspect = frameW / frameH;
+    const fullCrop = () => {
+      const scale = Math.min(1, (frameH * W) / (frameW * H));
+      const canvasW = scale * frameW;
+      const canvasH = (canvasW * H) / W;
+      return {
+        mode: "full",
+        viewport: { width: W, height: H },
+        frame: { width: frameW, height: frameH },
+        region: { x: 0, y: 0, width: W, height: H },
+        scale: scale,
+        offsetX: (frameW - canvasW) / 2,
+        offsetY: (frameH - canvasH) / 2,
+      };
+    };
+    let minL = Infinity;
+    let minT = Infinity;
+    let maxR = -Infinity;
+    let maxB = -Infinity;
+    let hasTarget = false;
+    const include = (l, t, r, b) => {
+      if (![l, t, r, b].every(Number.isFinite)) return;
+      hasTarget = true;
+      minL = Math.min(minL, Math.min(l, r));
+      minT = Math.min(minT, Math.min(t, b));
+      maxR = Math.max(maxR, Math.max(l, r));
+      maxB = Math.max(maxB, Math.max(t, b));
+    };
+    if (obs && obs.elementBox) {
+      const box = obs.elementBox;
+      include(box.left, box.top, box.right, box.bottom);
+    }
+    if (obs && obs.landing) {
+      include(obs.landing.x, obs.landing.y, obs.landing.x, obs.landing.y);
+    }
+    const pointerPoint = pointerState && pointerState.point ? pointerState.point : null;
+    if (pointerPoint) {
+      include(pointerPoint.x, pointerPoint.y, pointerPoint.x, pointerPoint.y);
+    }
+    if (!hasTarget) return fullCrop();
+    if (maxR < 0 || maxB < 0 || minL > W || minT > H) return fullCrop();
+    const base = { l: minL, t: minT, r: maxR, b: maxB };
+    const pad = SAMPLE_CROP.padding;
+    const tagW =
+      tagSize && Number(tagSize.width) > 0 ? Number(tagSize.width) : SAMPLE_CROP.tagFallbackWidth;
+    const tagH =
+      tagSize && Number(tagSize.height) > 0 ? Number(tagSize.height) : SAMPLE_CROP.tagFallbackHeight;
+    let tagRect = null;
+    let iconRect = null;
+    let region = null;
+    let k = 0;
+    const sameRect = (a, b) => {
+      if (!a || !b) return a === b;
+      return (
+        Math.abs(a.l - b.l) <= 0.25 &&
+        Math.abs(a.t - b.t) <= 0.25 &&
+        Math.abs(a.r - b.r) <= 0.25 &&
+        Math.abs(a.b - b.b) <= 0.25
+      );
+    };
+    let converged = false;
+    for (let iter = 0; iter < SAMPLE_CROP.maxIterations; iter += 1) {
+      let l = base.l;
+      let t = base.t;
+      let r = base.r;
+      let b = base.b;
+      if (tagRect) {
+        l = Math.min(l, tagRect.l);
+        t = Math.min(t, tagRect.t);
+        r = Math.max(r, tagRect.r);
+        b = Math.max(b, tagRect.b);
+      }
+      if (iconRect) {
+        l = Math.min(l, iconRect.l);
+        t = Math.min(t, iconRect.t);
+        r = Math.max(r, iconRect.r);
+        b = Math.max(b, iconRect.b);
+      }
+      l -= pad;
+      t -= pad;
+      r += pad;
+      b += pad;
+      const bw = r - l;
+      const bh = b - t;
+      if (!(bw > 0 && bh > 0) || bw > W || bh > H) return fullCrop();
+      const minWidth = Math.min(W, SAMPLE_CROP.minVisibleWidth);
+      const rw = Math.max(bw, bh * aspect, minWidth);
+      const rh = rw / aspect;
+      if (rw > W + 0.001 || rh > H + 0.001) return fullCrop();
+      const cx = (l + r) / 2;
+      const cy = (t + b) / 2;
+      const rx = clamp(cx - rw / 2, 0, W - rw);
+      const ry = clamp(cy - rh / 2, 0, H - rh);
+      const nextK = frameW / rw;
+      let nextTag = null;
+      let nextIcon = null;
+      if (pointerPoint) {
+        const fx = (pointerPoint.x - rx) * nextK;
+        const fy = (pointerPoint.y - ry) * nextK;
+        const flipX =
+          fx + SAMPLE_CROP.tagOffsetX + tagW > frameW - SAMPLE_CROP.flipPad &&
+          fx + 4 - tagW >= SAMPLE_CROP.flipPad;
+        const flipY =
+          fy + SAMPLE_CROP.tagOffsetY + tagH > frameRect.height - SAMPLE_CROP.flipPad &&
+          fy - 4 - tagH >= SAMPLE_CROP.flipPad;
+        const tagScreenLeft = flipX ? fx + 4 - tagW : fx + SAMPLE_CROP.tagOffsetX;
+        const tagScreenTop = flipY ? fy - 4 - tagH : fy + SAMPLE_CROP.tagOffsetY;
+        nextTag = {
+          l: pointerPoint.x + (tagScreenLeft - fx) / nextK,
+          t: pointerPoint.y + (tagScreenTop - fy) / nextK,
+          r: pointerPoint.x + (tagScreenLeft - fx + tagW) / nextK,
+          b: pointerPoint.y + (tagScreenTop - fy + tagH) / nextK,
+        };
+        nextIcon = {
+          l: pointerPoint.x,
+          t: pointerPoint.y,
+          r: pointerPoint.x + SAMPLE_CROP.pointerWidth / nextK,
+          b: pointerPoint.y + SAMPLE_CROP.pointerHeight / nextK,
+        };
+      }
+      const stableRegion =
+        region &&
+        Math.abs(region.x - rx) <= 0.25 &&
+        Math.abs(region.y - ry) <= 0.25 &&
+        Math.abs(region.width - rw) <= 0.25;
+      const stableExtras = sameRect(tagRect, nextTag) && sameRect(iconRect, nextIcon);
+      region = { x: rx, y: ry, width: rw, height: rh };
+      k = nextK;
+      tagRect = nextTag;
+      iconRect = nextIcon;
+      if (stableRegion && stableExtras) {
+        converged = true;
+        break;
+      }
+    }
+    if (!region) return fullCrop();
+    const eps = 0.75;
+    const inside = (rect) =>
+      !rect ||
+      (rect.l >= region.x - eps &&
+        rect.t >= region.y - eps &&
+        rect.r <= region.x + region.width + eps &&
+        rect.b <= region.y + region.height + eps);
+    if (!converged || !inside(base) || !inside(tagRect) || !inside(iconRect)) return fullCrop();
+    return {
+      mode: "target",
+      viewport: { width: W, height: H },
+      frame: { width: frameW, height: frameH },
+      region: region,
+      scale: W / region.width,
+      offsetX: -region.x * k,
+      offsetY: -region.y * k,
+    };
+  }
+
+  function applySampleCrop(win, crop) {
+    if (!win || !crop) return;
+    const canvas = win.querySelector(".frame-canvas");
+    if (!canvas) return;
+    const widthValue = (crop.scale * 100).toFixed(4) + "%";
+    const transformValue =
+      "translate(" + crop.offsetX.toFixed(2) + "px, " + crop.offsetY.toFixed(2) + "px)";
+    if (canvas.style.width !== widthValue) canvas.style.width = widthValue;
+    if (canvas.style.transform !== transformValue) canvas.style.transform = transformValue;
+    win.dataset.cropMode = crop.mode;
+    win.dataset.cropViewport = crop.viewport.width + "x" + crop.viewport.height;
+    win.dataset.cropFrame = crop.frame.width + "x" + crop.frame.height;
+    win.dataset.cropRegion = [crop.region.x, crop.region.y, crop.region.width, crop.region.height]
+      .map((value) => value.toFixed(2))
+      .join(",");
+  }
+
   function renderWindowObservation(entry, obs, timeMs) {
     if (!state.sample || !obs) return;
     const win = document.querySelector('.sample-window[data-case-id="' + entry.caseId + '"]');
@@ -1594,6 +1918,9 @@
     if (Number.isInteger(obs.step)) win.dataset.step = String(obs.step);
     else delete win.dataset.step;
     win.dataset.snapshot = obs.snapshot ? "1" : "0";
+    win.dataset.viewport = obs.viewport.width + "x" + obs.viewport.height;
+    const frame = win.querySelector(".sample-frame");
+    if (frame) state.sampleFrameSizes[entry.caseId] = sampleFrameSizeKey(frame);
     const stepEl = win.querySelector('[data-step-text="' + entry.caseId + '"]');
     if (stepEl) {
       const parts = [obs.hasMoves ? "活动画面" : "步骤快照"];
@@ -1607,10 +1934,28 @@
       thumb.src = url;
     }
     const ptr = win.querySelector('[data-landing="' + entry.caseId + '"]');
+    let pointerState = null;
+    let tagSize = state.sampleTagSizes[entry.caseId] || null;
     if (ptr) {
-      const pointerState = pointerStateForTime(entry, obs, timeMs);
+      pointerState = pointerStateForTime(entry, obs, timeMs);
       if (pointerState) {
         fillPointer(ptr, entry.slot, entry.name);
+        ptr.hidden = false;
+        const tag = ptr.querySelector(".ptr-tag");
+        if (tag) {
+          const width = tag.offsetWidth;
+          const height = tag.offsetHeight;
+          if (width > 0 && height > 0) {
+            tagSize = { width: width, height: height };
+            state.sampleTagSizes[entry.caseId] = tagSize;
+          }
+        }
+      }
+    }
+    const crop = computeSampleCrop(win, obs, pointerState, tagSize);
+    if (crop) applySampleCrop(win, crop);
+    if (ptr) {
+      if (pointerState) {
         positionSamplePointer(ptr, win, obs.viewport, pointerState.point, pointerState);
       } else {
         ptr.hidden = true;
@@ -2109,13 +2454,24 @@
     // frames, landing points, step text or completed feedback may remain.
     state.sampleTime = 0;
     state.sampleShowingStill = false;
+    state.sampleFrameSizes = {};
+    state.sampleTagSizes = {};
     $$(".sample-window").forEach((win) => {
       win.dataset.built = "false";
       win.style.transform = "";
       delete win.dataset.step;
       delete win.dataset.snapshot;
+      delete win.dataset.cropMode;
+      delete win.dataset.cropRegion;
+      delete win.dataset.cropViewport;
+      delete win.dataset.cropFrame;
+      delete win.dataset.viewport;
       const canvas = win.querySelector(".frame-canvas");
-      if (canvas) canvas.style.clipPath = "inset(0 100% 0 0)";
+      if (canvas) {
+        canvas.style.clipPath = "inset(0 100% 0 0)";
+        canvas.style.width = "";
+        canvas.style.transform = "";
+      }
       const img = win.querySelector("[data-sample-img]");
       if (img) img.removeAttribute("src");
       const ptr = win.querySelector("[data-landing]");
@@ -2845,9 +3201,35 @@
     button.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
+  function sampleWindowsResized() {
+    let changed = false;
+    $$(".sample-window").forEach((win) => {
+      const cid = win.dataset.caseId;
+      const frame = win.querySelector(".sample-frame");
+      if (!frame) return;
+      const key = sampleFrameSizeKey(frame);
+      if (state.sampleFrameSizes[cid] !== key) {
+        state.sampleFrameSizes[cid] = key;
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
   function bindEvents() {
     if (window.ResizeObserver) {
-      const pointerResizeObserver = new ResizeObserver(() => schedulePointerFlipRefresh());
+      const pointerResizeObserver = new ResizeObserver(() => {
+        if (state.sample && state.mode === "sample" && sampleWindowsResized()) {
+          if (!state.sampleResizeRaf) {
+            state.sampleResizeRaf = requestAnimationFrame(() => {
+              state.sampleResizeRaf = 0;
+              if (state.sample && state.mode === "sample") renderSampleAt(state.sampleTime);
+            });
+          }
+          return;
+        }
+        schedulePointerFlipRefresh();
+      });
       $$(".sample-window .frame-canvas, .sample-window .sample-frame").forEach((el) => {
         pointerResizeObserver.observe(el);
       });
@@ -3003,7 +3385,8 @@
         $$(".mobile-thumb").forEach((item) => {
           item.setAttribute("aria-selected", item === button ? "true" : "false");
         });
-        schedulePointerFlipRefresh();
+        if (state.sample && state.mode === "sample") renderSampleAt(state.sampleTime);
+        else schedulePointerFlipRefresh();
       });
     });
     window.addEventListener("resize", schedulePointerFlipRefresh);

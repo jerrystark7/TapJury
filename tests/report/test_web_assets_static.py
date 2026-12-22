@@ -380,6 +380,11 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
     ):
         assert css_token in css, f"site.css missing T-037 rule {css_token}"
     assert "拟使用" in js
+    # T-050: dynamic target crop, ready notice and sticky-header-safe plan preview.
+    assert "normalizeElementBox" in js
+    assert "computeSampleCrop" in js and "applySampleCrop" in js
+    assert "模型已就绪。网址和 " in js and " 人设置已保留，可开始规划。" in js
+    assert "#plan-preview" in css and "scroll-margin-top" in css
     # Sample is strictly the fixed read-only replay snapshot; never the visitor's recent run.
     assert "samples/replay-demo" in html and "samples/replay-demo" in js
     assert 'source === "replay"' in js
