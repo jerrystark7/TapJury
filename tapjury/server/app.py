@@ -444,6 +444,28 @@ def _detail_for(config: ServerConfig, run_dir: Path, source: str) -> dict[str, A
     report = _read_json(run_dir / "report.json")
     events_file = live_events_path(run_dir)
     events = read_events(run_dir, 0) if events_file.is_file() else []
+    # Actual runtime facts recorded in run.json (never inferred from the plan).
+    runtime: dict[str, Any] = {}
+    raw_runtime = meta.get("runtime")
+    if (
+        isinstance(raw_runtime, dict)
+        and isinstance(raw_runtime.get("executor"), str)
+        and raw_runtime["executor"].strip()
+    ):
+        runtime["executor"] = raw_runtime["executor"].strip()[:40]
+    if "executor" not in runtime:
+        product_meta = meta.get("product")
+        environment_value = (
+            str(product_meta.get("environment") or "local")
+            if isinstance(product_meta, dict)
+            else "local"
+        )
+        runtime["executor"] = "local-chrome" if environment_value in ("local", "") else environment_value
+    raw_model_mode = meta.get("model_mode")
+    if raw_model_mode is None and isinstance(raw_runtime, dict):
+        raw_model_mode = raw_runtime.get("model_mode")
+    if isinstance(raw_model_mode, str) and raw_model_mode.strip():
+        runtime["model_mode"] = raw_model_mode.strip()[:40]
     return {
         "run_id": meta.get("run_id") or run_dir.name,
         "status": _derive_status(meta),
@@ -455,6 +477,7 @@ def _detail_for(config: ServerConfig, run_dir: Path, source: str) -> dict[str, A
         "counts": report.get("counts") if isinstance(report, dict) else None,
         "retest_of": meta.get("retest_of"),
         "product": meta.get("product"),
+        "runtime": runtime,
         "source": source,
     }
 

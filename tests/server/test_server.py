@@ -1165,3 +1165,37 @@ def test_public_ip_rejects_cgnat_and_public_shells_require_ownership(public_env,
     assert a.get(f"/report/{run_id}")[0] == 200
     assert b.get(f"/live/{run_id}")[0] == 404
     assert b.get(f"/report/{run_id}")[0] == 404
+
+
+def test_run_detail_reports_actual_runtime_model_mode(env) -> None:
+    # Legacy run without model_mode: executor is local-chrome, no model_mode key.
+    status, detail = _json(env, "GET", "/api/runs/replay-demo")
+    assert status == 200
+    assert detail["runtime"]["executor"] == "local-chrome"
+    assert "model_mode" not in detail["runtime"]
+
+    for run_id, meta in (
+        ("r-20261222T120000Z-aaaa", {"model_mode": "deepseek"}),
+        ("r-20261222T120001Z-bbbb", {"model_mode": "deepseek+jev"}),
+        (
+            "r-20261222T120002Z-cccc",
+            {"runtime": {"executor": "local-chrome", "model_mode": "deepseek"}, "model_mode": None},
+        ),
+    ):
+        run_dir = env.runs_dir / run_id
+        _write_json(
+            run_dir / "run.json",
+            {
+                "schema_version": 1,
+                "run_id": run_id,
+                "status": "completed",
+                "finished_at": "2026-12-22T12:01:00Z",
+                "cases_planned": ["N-01"],
+                "product": {"name": "本地笔记", "platform": "web", "environment": "local"},
+                **meta,
+            },
+        )
+        status, detail = _json(env, "GET", f"/api/runs/{run_id}")
+        assert status == 200
+        expected = "deepseek+jev" if run_id.endswith("bbbb") else "deepseek"
+        assert detail["runtime"] == {"executor": "local-chrome", "model_mode": expected}
