@@ -16,7 +16,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-from tapjury.shared.paths import utc_now
+from tapjury.shared.paths import epoch_ms, utc_now
 from tapjury.shared.redact import redact_obj
 
 LIVE_SCHEMA_VERSION = 1
@@ -139,6 +139,7 @@ class LiveJournal:
                 "schema_version": LIVE_SCHEMA_VERSION,
                 "seq": self._seq,
                 "ts": utc_now(),
+                "ts_ms": epoch_ms(),
                 "run_id": self.run_id,
                 "case_id": case_id,
                 "type": event_type,

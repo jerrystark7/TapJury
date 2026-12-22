@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -86,6 +87,12 @@ def test_live_journal_append_read_and_resume(tmp_path: Path) -> None:
     assert first["seq"] == 1 and second["seq"] == 2
     assert first["schema_version"] == LIVE_SCHEMA_VERSION
     assert first["type"] in LIVE_EVENT_TYPES
+    # v3: millisecond-precision epoch timestamp on every live event.
+    assert isinstance(first["ts_ms"], int) and first["ts_ms"] > 1_600_000_000_000
+    assert isinstance(second["ts_ms"], int) and second["ts_ms"] >= first["ts_ms"]
+    from tapjury.shared.paths import utc_now_ms
+
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", utc_now_ms())
     assert live_events_path(tmp_path) == tmp_path / "live" / "events.jsonl"
     journal.close()
 

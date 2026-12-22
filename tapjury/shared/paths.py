@@ -25,6 +25,17 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def utc_now_ms() -> str:
+    """UTC ISO-8601 timestamp with millisecond precision (v3)."""
+    now = datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+
+
+def epoch_ms() -> int:
+    """Current UTC time as integer Unix epoch milliseconds (v3)."""
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
 def new_run_id() -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"r-{stamp}-{secrets.token_hex(2)}"
