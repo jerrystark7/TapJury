@@ -1771,6 +1771,93 @@ def test_report_runtime_mode_and_execution_location_real_chrome(
             assert_clean(errors)
 
 
+def test_report_runtime_unknown_model_mode_and_unsafe_values_real_chrome(
+    chrome_browser: Any, tmp_path: Path
+) -> None:
+    state = StubState()
+    cases = (
+        ("custom-model-v2", "r-runtime-unknown", "本地隔离 Chrome · custom-model-v2"),
+        (None, "r-runtime-missing", "本地隔离 Chrome · 模型模式未记录"),
+        ("sk-secret-abc", "r-runtime-secret-short", "本地隔离 Chrome · 模型模式未记录"),
+        ("sk-secret-1234567890abcdef", "r-runtime-secret-long", "本地隔离 Chrome · 模型模式未记录"),
+    )
+    for mode, run_id, _expected in cases:
+        run_dir = standard_buggy_run(tmp_path / f"case-{run_id}", run_id=run_id)
+        if mode is not None:
+            meta_path = run_dir / "run.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["model_mode"] = mode
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        report = build_run_report(run_dir)
+        if mode == "custom-model-v2":
+            assert report["runtime"]["model_mode"] == "custom-model-v2"
+        elif mode is None:
+            assert "model_mode" not in report["runtime"]
+        elif mode == "sk-secret-abc":
+            # Identifier-shaped, short enough to survive build redaction; the
+            # page itself must refuse to render credential-like text.
+            assert report["runtime"]["model_mode"] == mode
+        else:
+            # Longer secret-like text is redacted by build; the bracketed
+            # placeholder still must not be treated as a displayable mode.
+            assert report["runtime"]["model_mode"] == "[redacted-secret]"
+            assert mode not in json.dumps(report, ensure_ascii=False)
+        register_run(state, report, run_dir)
+
+    # Cloud executor keeps its own location label with an unknown safe mode.
+    cloud_dir = standard_buggy_run(tmp_path / "case-cloud", run_id="r-runtime-cloud-custom")
+    cloud_meta_path = cloud_dir / "run.json"
+    cloud_meta = json.loads(cloud_meta_path.read_text(encoding="utf-8"))
+    cloud_meta["runtime"] = {"executor": "cloud-isolated-chrome"}
+    cloud_meta["model_mode"] = "custom-model-v2"
+    cloud_meta_path.write_text(json.dumps(cloud_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    cloud_report = build_run_report(cloud_dir)
+    assert cloud_report["runtime"]["executor"] == "cloud-isolated-chrome"
+    assert cloud_report["runtime"]["model_mode"] == "custom-model-v2"
+    register_run(state, cloud_report, cloud_dir)
+
+    # Unsafe values injected past build (overlong / spaces) are never rendered.
+    unsafe = (
+        ("custom-model-" + "x" * 40, "r-runtime-overlong"),
+        ("bad value with spaces", "r-runtime-spaces"),
+    )
+    for mode, run_id in unsafe:
+        run_dir = standard_buggy_run(tmp_path / run_id, run_id=run_id)
+        report = build_run_report(run_dir)
+        report["runtime"]["model_mode"] = mode
+        register_run(state, report, run_dir)
+
+    with StubServer(state) as srv:
+        for mode, run_id, expected in cases:
+            with open_page(chrome_browser) as (page, errors):
+                page.goto(srv.url("/report/" + run_id), wait_until="domcontentloaded")
+                page.wait_for_selector("#report-content:not([hidden])")
+                runtime_text = _normalize(page.locator("#report-runtime").inner_text())
+                assert runtime_text == expected, (mode, runtime_text)
+                if mode is not None and mode.startswith("sk-"):
+                    content_text = page.locator("#report-content").inner_text()
+                    assert mode not in content_text
+                    assert "sk-secret" not in content_text
+                    assert "[redacted-secret]" not in runtime_text
+                assert_clean(errors)
+
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/r-runtime-cloud-custom"), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+            assert _normalize(page.locator("#report-runtime").inner_text()) == "隔离云浏览器 · custom-model-v2"
+            assert_clean(errors)
+
+        for mode, run_id in unsafe:
+            with open_page(chrome_browser) as (page, errors):
+                page.goto(srv.url("/report/" + run_id), wait_until="domcontentloaded")
+                page.wait_for_selector("#report-content:not([hidden])")
+                assert _normalize(page.locator("#report-runtime").inner_text()) == "本地隔离 Chrome · 模型模式未记录"
+                content_text = page.locator("#report-content").inner_text()
+                assert mode not in content_text
+                assert "xxxx" not in content_text
+                assert_clean(errors)
+
+
 def test_report_identity_short_names_roles_and_legacy_fallback_real_chrome(
     chrome_browser: Any, tmp_path: Path
 ) -> None:

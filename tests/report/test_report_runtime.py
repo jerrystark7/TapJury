@@ -49,6 +49,15 @@ def test_report_build_outputs_runtime_model_mode_from_run_json(tmp_path: Path) -
         assert report["counts"]["fail"] == 1
 
 
+def test_report_build_renders_unknown_but_safe_model_mode_verbatim(tmp_path: Path) -> None:
+    run_dir = standard_buggy_run(tmp_path / "r-runtime-custom-mode", run_id="r-runtime-custom-mode")
+    _with_model_mode(run_dir, "custom-model-v2")
+    report = build_run_report(run_dir)
+    assert report["runtime"]["model_mode"] == "custom-model-v2"
+    md = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "实际模式与执行位置：本地隔离 Chrome · custom-model-v2" in md
+
+
 def test_report_build_preserves_explicit_runtime_executor_and_ignores_bad_mode(tmp_path: Path) -> None:
     run_dir = standard_buggy_run(tmp_path / "r-runtime-custom", run_id="r-runtime-custom")
     meta_path = run_dir / "run.json"
