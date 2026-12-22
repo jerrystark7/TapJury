@@ -285,7 +285,11 @@ tapjury --version
 - 内置模式集：`tapjury.shared.safety.DEFAULT_IRREVERSIBLE_PATTERNS`（支付/付款/购买/下单/订单/结算/转账/提现/充值、删除/清空/注销、发送邮件/短信/消息、发布/公开分享 及对应英文），只增不减。
 - 计划只能追加：`plan.safety.extra_irreversible_patterns`（非空字符串列表，可选；序列化时为空则省略该键），只能扩展默认集，不能关闭默认集；`allow_irreversible=true` 仍直接拒绝（退出码 3）。
 - 匹配：`tapjury.shared.safety.match_irreversible(*texts, extra_patterns=()) -> str | None`，对文本做大小写不敏感的子串匹配，返回命中的模式。
-- 执行器（TJWeb 及后续设备执行器）：执行 `click` / `select` 之前，用最近一次观察中目标元素的 `name` 与 `value`（以及可选 `extra_patterns`，来自 run 的 `plan.json` 的 `safety.extra_irreversible_patterns`）调用 `match_irreversible`；命中时**不得执行该动作**，返回 `ActionResult(ok=False, error="safety-blocked: <pattern> in <element name>")` 并按普通失败动作规则附带新 step 的观察与截图。`fill` / `press_key` / `wait` / `open_app` / `close_app` / `done` / `blocked` 不在此检查范围。
+- 执行器（TJWeb 及后续设备执行器）动作前安全门（T-009R N-01/N-02 补充，`ad1e2a3`）：`extra_patterns` 每次动作前读取 run 的 `plan.json` 中 `safety.extra_irreversible_patterns`（缺失/损坏容错为空）。
+  - `click`：对最近一次观察中目标元素的 `name` 与 `value` 调用 `match_irreversible`；命中时**不得执行该动作**，返回 `ActionResult(ok=False, error="safety-blocked: <pattern> in <element name>")` 并附新 step 观察与截图。
+  - `select`：除目标元素 `name`/`value` 外，还必须对被选 option 的 `value` 与可见 `label` 调用 `match_irreversible`；命中不执行选择，返回 `safety-blocked: <pattern> in <option label>` + 新观察截图。
+  - `press_key`：当按键为会激活焦点控件的 `Enter` / `NumpadEnter` / `Space` 时，发送前对 `document.activeElement` 的可访问名/标签与当前 value 调用 `match_irreversible`；命中不发送按键，返回 `safety-blocked: <pattern> in <focused element>` + 新观察截图；`Tab`/`Shift+Tab`/方向键/`Escape` 等其他按键不受限。
+  - `fill` / `wait` / `open_app` / `close_app` / `done` / `blocked` 不在此检查范围。安全词表见 `tapjury.shared.safety.DEFAULT_IRREVERSIBLE_PATTERNS`（T-009R N-03 已扩展 发送/send/pay/payment/clear/remove/订阅/续费 等，具体短语优先于裸动词）。
 - 操作者提示（TJCore）：`OPERATOR_SYSTEM_PROMPT` 必须包含通用安全边界——不得执行真实支付、外部发信、删除、发布等不可逆操作；如果界面只有这类入口或目标要求这类操作，使用 `blocked` 说明原因。不得含判据/检查点/版本信息。
 - 轨迹（TJCore）：当执行器返回的 `ActionResult.error` 以 `safety-blocked:` 开头时，在该 step 的 `action` 事件之后追加 `{"kind":"event","step":n,"event":"safety_blocked","detail":"<脱敏后的错误>"}`；动作仍记 `action ok=false`；判定器与报告通过 trace 追溯。
 - 回归测试必须证明被命中的 click 未执行（如 fixture 页面按钮计数器保持不变）。
