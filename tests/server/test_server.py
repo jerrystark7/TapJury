@@ -226,6 +226,11 @@ def test_static_pages_assets_and_traversal(env) -> None:
     assert status == 200 and "text/css" in headers["Content-Type"]
     status, headers, raw = _request(env, "GET", "/live/live.js")
     assert status == 200 and "javascript" in headers["Content-Type"] and b"side-by-side live js" in raw
+    # LIVE page references /live/assets/live.js -> web/live/live.js
+    status, headers, raw = _request(env, "GET", "/live/assets/live.js")
+    assert status == 200 and "javascript" in headers["Content-Type"] and b"side-by-side live js" in raw
+    status, headers, _raw = _request(env, "GET", "/live/assets/live.css")
+    assert status == 404
     status, headers, _raw = _request(env, "GET", "/assets/tokens.css")
     assert status == 200 and "text/css" in headers["Content-Type"]
     status, headers, _raw = _request(env, "GET", "/favicon.ico")

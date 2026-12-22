@@ -643,7 +643,11 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         if decoded.startswith("/site/"):
             return self._send_under(web / "site", decoded[len("/site/") :])
         if decoded.startswith("/live/assets/"):
-            return self._send_under(web / "live", decoded[len("/live/") :])
+            rest = decoded[len("/live/assets/") :]
+            direct = _safe_join(web / "live", rest)
+            if direct is not None:
+                return self._send_file(direct)
+            return self._send_under(web / "live" / "assets", rest)
         if decoded.startswith("/live/"):
             rest = decoded[len("/live/") :].strip("/")
             if _serve_static_child(self, web / "live", rest):
