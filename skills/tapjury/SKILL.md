@@ -1,6 +1,6 @@
 ---
 name: tapjury
-description: 当用户要求用 TapJury 对本地产品做 AI 用户试用、观看实况/停止运行、查看 TapJury 运行结果/报告、或对已修复问题进行同 case_id 复测时使用。通过统一 CLI 执行 serve/run/retest/report/handle/stop/status（含 run/retest --live 实况流程），启动后立即给出可点击实况地址与 run_id，并以退出码、report.json 与 comparison 为唯一依据。
+description: 当用户要求用 TapJury 对本地产品做 AI 用户试用、观看实况/停止运行、查看 TapJury 运行结果/报告、对已修复问题进行同 case_id 复测，或验证/使用用户自带的 DeepSeek/Jev 模型配置时使用。通过统一 CLI 执行 serve/run/retest/models test/report/handle/stop/status（含 run/retest --live 实况流程与 --model-config-file），启动后立即给出可点击实况地址与 run_id，并以退出码、report.json 与 comparison 为唯一依据。
 ---
 
 # TapJury 使用指南（Coding Agent）
@@ -14,6 +14,7 @@ TapJury 用多个独立的 AI 用户在**真实界面**上尝试完成自然语�
 - 用户让你查看某个 TapJury 运行目录的报告，找出仍失败、受阻或未测的任务。
 - 用户已授权修复某个问题，需要按原 `case_id` 复测并对比修复前后证据。
 - 用户要求重新生成报告、勾选/取消问题已处理状态、查看运行状态或启动本地 TapJury Web 服务。
+- 用户要求验证自己的 DeepSeek / Jev 模型连接，或为 `tapjury run` / `retest` 提供自带的模型配置（网页模型设置面板或 0600 配置文件 / `TAPJURY_MODEL_CONFIG_FILE`）。
 
 ## 前提与安全边界（必须先确认）
 
@@ -33,18 +34,25 @@ uv run tapjury serve [--host 127.0.0.1] [--port 8790] [--runs-dir DIR] [--allow-
   [--replay-dir samples/replay-demo]
 
 # 运行计划（实时实况流程：自动检查/拉起本地服务，立即输出 run_id 与可点击地址）
-uv run tapjury run --plan <plan.json> [--runs-dir DIR] --live [--max-steps N] [--json]
+uv run tapjury run --plan <plan.json> [--runs-dir DIR] --live [--max-steps N] \
+  [--model-config-file <0600 文件>] [--json]
 
 # 非 live 运行（不启动服务，继续直接写入运行目录，同时 runner 仍写 live/events.jsonl）
-uv run tapjury run --plan <plan.json> [--runs-dir DIR] [--run-id ID] [--max-steps N] [--json]
+uv run tapjury run --plan <plan.json> [--runs-dir DIR] [--run-id ID] [--max-steps N] \
+  [--model-config-file <0600 文件>] [--json]
 
 # 复测原运行中的必测 case（live：由 --run 目录 basename 取原 run_id，经服务创建新运行）
 uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <VER> \
-  [--entry URL] [--runs-dir DIR] --live [--max-steps N] [--json]
+  [--entry URL] [--runs-dir DIR] --live [--max-steps N] \
+  [--model-config-file <0600 文件>] [--json]
 
 # 非 live 复测（可重复 --case；原运行目录不被修改）
 uv run tapjury retest --run <原 run 目录> --case <case_id> [--case <case_id> ...] \
-  --target-version <VER> [--entry URL] [--runs-dir DIR] [--run-id ID] [--max-steps N] [--json]
+  --target-version <VER> [--entry URL] [--runs-dir DIR] [--run-id ID] [--max-steps N] \
+  [--model-config-file <0600 文件>] [--json]
+
+# 验证用户自带的模型连接（不打印密钥；--json 输出脱敏状态 JSON）
+uv run tapjury models test --kind deepseek|jev [--model-config-file <0600 文件>] [--json]
 
 # 仅重建报告 / 更新已处理勾选 / 停止控制 / 只读状态
 uv run tapjury report --run <run 目录> [--json]
@@ -75,10 +83,52 @@ uv run tapjury --help
 | `0` | 全部必测 PASS | 逐项核对证据后汇报通过；不得外推到未测平台或未复测任务 |
 | `1` | 至少一个必测 FAIL | 读取 `report.json` 的 `issues`、受影响 case 与证据，列出待修项；未获授权不得修改产品 |
 | `2` | 没有 FAIL，但至少一个 BLOCKED 或 NOT_RUN（含模型不可用、停止导致未完成） | 读取 `needs_retest` 与缺失条件，说明恢复/启动条件；不得当作通过 |
-| `3` | 用法/计划/配置/服务错误（含平台未支持、目录已存在、无效计划、原运行不完整、服务不可用、已有服务 `runs_dir` 与 `--runs-dir` 不一致或无法比较、`--max-steps` 被服务端拒绝、`--runs-dir` 位于原运行目录内） | 修正计划/参数/环境后重试，不修改原运行目录绕过校验 |
+| `3` | 用法/计划/配置/服务错误（含平台未支持、目录已存在、无效计划、原运行不完整、服务不可用、已有服务 `runs_dir` 与 `--runs-dir` 不一致或无法比较、`--max-steps` 被服务端拒绝、`--runs-dir` 位于原运行目录内、模型配置文件缺失/权限过宽（非 0600）/非法 JSON/缺少 deepseek 配置） | 修正计划/参数/环境后重试，不修改原运行目录绕过校验 |
 | `4` | 运行期基础设施错误（崩溃、运行 error 且无终态、报告无法生成等；报告可能不完整） | 如实说明失败与缺口；修复环境后再试，不宣称成功 |
 
 `--json` 在 `run`/`retest` 成功执行后输出机器可读摘要：`run_id`、`run_dir`、`report_json`、`report_md`、`counts`、`exit_code`、`live_url`、`report_url`。无论是否使用 `--json`，都应以 `report.json` 的事实为准。
+
+## 用户自带模型配置（DeepSeek 必需，Jev Ultrafast 可选）
+
+产品内测试模型与开发 Bot 模型分离：`deepseek` 负责规划（`auto_plan`）、AI 用户决策、文字输入与判定复核；`jev`（可选）负责浏览器动作选择与目标定位，由本地隔离执行器复核后执行。未启用 Jev 时不得要求 Jev 凭据；Jev 失败或未验证时不得显示就绪，也不得静默改用其他动作模型。
+
+### 网页模型设置面板（`web/site/model-settings.js` + `.css`）
+
+- 挂载于 `#tj-model-settings-root`；若页面存在顶栏 `#tj-model-settings-open` / `#tj-model-settings-status` 会自动联动（不存在也能独立工作）。三行独立状态：
+  1. **浏览器执行器**：读取 `GET /api/health`，显示“隔离 Chrome · 本机/云端”与可用并发（服务端未提供时如实写“可用并发未提供”）或“未连接 / 连接本机”；不显示、不收集任何密钥。
+  2. **测试用户模型（DeepSeek，必需）**：模型选择 `deepseek-chat`（默认）/ `deepseek-reasoner` / 自定义模型名；仅写密码输入（`type=password autocomplete=off`）；“测试连接”只向同源 `POST /api/models/test` 发送 `{"kind":"deepseek","config":{"api_key","model"}}`（面板不提供任意 base_url 收件地址，按产品文档仅发往供应商可信地址）。状态映射为“正在验证… / 已连接 · 耗时 ms / 缺配置 / 授权失败 / 余额不足 / 限流 / 超时 / 不兼容 / 无法确认”并可取消；验证成功后输入框清空，“本次会话使用”生效后显示“本次已配置 · 替换 / 断开 / 立即清除”，并支持全局清除。
+  3. **浏览器动作模型（Jev Ultrafast，可选）**：未勾选时不显示凭据字段也不索取任何 Jev 凭据，显示“当前由 DeepSeek 决策，独立 Chrome 执行并复核”；仅勾选后才显示 Jev API Key、模型 `jev-latest`、可信 endpoint（`https://api.typesafe.ai/v1/systemone`，只读展示）与独立“测试连接” → `POST /api/models/test {"kind":"jev","config":{"api_key","model","endpoint"}}`。未验证/失败显示“需验证/错误”，不得显示“已启用 Jev Ultrafast · 选择动作与目标”，也不得静默降级；验证成功并“本次会话使用”后才进入该模式。
+- **密钥卫生**：密钥只驻留页面 JS 内存（以及正在输入的密码框）；不写浏览器持久存储、cookie、URL、console、DOM 属性、错误回显或日志；错误消息中的密钥会被替换为 `[已脱敏]`。关闭面板不清除，但页面刷新 / `beforeunload` / `pagehide` / `clear()` 立即抹除；替换、断开、清除立即清空内存与输入框。非安全上下文（非 HTTPS 且非 `localhost`/`127.0.0.1`）显示“仅浏览样例”，禁用密钥输入并拒绝接收凭据。
+- **“全局清除”语义**：按 `docs/product/v2/model-settings.md` §3.7 实现为同时清除 DeepSeek 与 Jev 的会话内存凭据、取消进行中的验证、清空输入框并取消 Jev 勾选、恢复默认模式（契约 v3 §3 未另行定义“全局”，此处以产品文档为准）。
+- **导出与集成契约**：`window.TapJuryModelSettings = { open(options?), close(), isReady(), getModelConfig(), clear(), onChange(cb) }`；`open({reason:"need-model", context})` 顶部按 context 如实显示“返回网页测试 · 已保留网址、目标和 N 人设置”（不回显网址参数或私密任务文本）；`isReady()` 仅在 DeepSeek 已连接且已“本次会话使用”、且勾选 Jev 时 Jev 也已验证并启用时为真；`getModelConfig()` 就绪时返回 `{deepseek:{api_key,model}, jev:{api_key,model,endpoint}|null}`，未就绪返回 `null`；`onChange(cb)` 返回取消订阅函数。窗口事件：`tj-model-settings-change`（`detail {ready, status, mode}`，`status ∈ ready|needs-config|needs-attention|verifying|readonly`，`mode ∈ none|deepseek|deepseek+jev`）与 `tj-model-settings-ready`（ready 由 false 变 true 时）。页面“开始测试”前必须检查 `isReady()`，未就绪调用 `open({reason:"need-model", context:...})`；就绪后把 `getModelConfig()` 作为 `model_config` 发给 `POST /api/analyze` 与 `POST /api/runs`。连接成功或关闭面板不得自动启动测试。
+
+### Coding Agent / CLI 流程
+
+1. **优先让用户在本地浏览器模型设置面板输入密钥**（仅写入页面内存，不落盘）。**严禁要求用户把密钥贴进聊天、模型提示、命令参数、计划、报告、日志或仓库**，也不要替用户索取或保存真实凭据。
+2. 若用户已自行准备仅属主可读写的 0600 配置文件（内容 `{"deepseek":{"api_key":"…","model":"deepseek-chat"},"jev":{…}|null}`，或扁平 `ModelConfig` 字段如 `api_key/model/base_url/endpoint`），用 CLI 验证连接：
+
+```sh
+chmod 600 <模型配置文件>           # 权限过宽（group/other 可读）会被拒绝（退出码 3）
+uv run tapjury models test --kind deepseek --model-config-file <模型配置文件> --json
+uv run tapjury models test --kind jev --model-config-file <模型配置文件> --json
+```
+
+3. 用同一配置启动试用 / 复测（非 live 与 `--live` 均支持）：
+
+```sh
+uv run tapjury run --plan <plan.json> --runs-dir <runs_dir> --live \
+  --model-config-file <模型配置文件>
+uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <VER> \
+  --runs-dir <runs_dir> --live --model-config-file <模型配置文件>
+```
+
+   - 配置来源优先级：`--model-config-file PATH` > 环境变量 `TAPJURY_MODEL_CONFIG_FILE` > `models test` 的 stdin JSON。两者同时存在时显式参数优先。`run/retest` 不读 stdin，未提供文件/环境变量时保持原有行为（继续使用现有环境回退）。
+   - 服务端子进程场景（T-026）通过 `TAPJURY_MODEL_CONFIG_FILE=<0600 路径>` 传递，CLI/runner 读取后用于该次运行的 planner/LLM 调用；密钥绝不进入命令行参数、日志、输出或运行工件。
+   - 非 live：配置作为 `model_config=` 注入 `run_plan`（核心创建显式凭据客户端，不读 `TAPJURY_LLM_*` 环境变量）；`--live`：`--model-config-file` 的配置按契约 v3 §3 形状 `{"deepseek":{...},"jev":{...}|null}` 放进 `POST /api/runs` / `POST /api/runs/<id>/retest` 请求体。
+   - 文件缺失、权限过宽（非 0600）、非法 JSON、格式无效或缺少 deepseek 配置时拒绝并退出码 3，且不把文件内容写入日志/错误。
+4. **`models test` 退出码**：`0` = `connected`；`3` = `missing_config` 或配置/用法错误；`2` = 其他未连接状态（`auth_failed` / `insufficient_balance` / `rate_limited` / `timeout` / `incompatible` / `error`）。`--json` 仅输出脱敏 JSON（`kind/ok/status/message/http_status/latency_ms`），非 JSON 输出人类可读摘要；均不含密钥，不自动重试。
+5. **缺配置时**：若 `models test` 返回 `missing_config` / `tapjury run --live` 返回 `missing_model_config` / 面板显示“缺配置”，应提示用户到本地模型设置面板（`/` 页面顶栏“模型设置”）完成验证与“本次会话使用”，或由用户自行提供 0600 文件 / `TAPJURY_MODEL_CONFIG_FILE`；不得伪造密钥、不得把密钥写进命令或计划、不得回退到开发者默认密钥（`--public` 模式强制要求用户配置）。
+6. **实测边界**：模型设置面板在真实本地 Chrome + 本地 stub `/api/models/test` 下的渲染/状态映射/清除/焦点/非安全上下文与模拟 `site.js` 门控由 `tests/cli/test_model_settings_browser.py` 验证；`models test`、`--model-config-file`、环境变量与 `model_config` 透传由 `tests/cli/test_models_cli.py` 以本地 stub HTTP 与假执行器验证。**真实 `/api/models/test` 服务端（T-026）联调、真实 DeepSeek/Jev 供应商调用尚未实测**，不得把 stub 测试或 `test_connection` 成功当作真实测试调用证据。
 
 ## 标准流程
 
@@ -176,6 +226,7 @@ uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <
 - **禁止把模拟、Mock、假执行器、dry-run、测试替身、脚本回放、录制内容或单元测试当作实机成功证据。** 单元测试（如 `tests/cli/**` 的假执行器/假模型/假报告构建器/stub 服务）只验证 CLI 逻辑，不是实机覆盖，不能补足真机证据。
 - **禁止伪造或补写证据。** 不得编造截图、步骤、检查点、判定结果或修复前后对比；证据缺失时如实说明。
 - **禁止把模型思考或原始回复写进汇报/前端/报告。** 终端进度只转述 `case_started`/`status`/`verdict` 一行式摘要；不得粘贴原始模型输出、思考链、验收判据或密钥。
+- **禁止把密钥写入聊天、命令参数、计划、日志、报告、仓库或浏览器持久存储/cookie/URL。** 模型凭据只可来自用户在本地模型设置面板的安全输入（页面 JS 内存）或用户授权的 0600 配置文件 / `TAPJURY_MODEL_CONFIG_FILE`；不得向用户索取真实密钥或把测试用假密钥用于真实运行。
 - **禁止修改原运行目录。** 除 CLI 自身允许的 `handled.json` 与重生成的报告外，不改动、不删除、不覆盖原运行文件；复测必须写入新运行目录。
 - **禁止用勾选代替复测。** 不得通过 `handle` 把 FAIL 标成通过或宣称已修复。
 - **禁止越权或越界。** 不在未获授权时修改被测产品；不将验收判据、缺陷提示、源码或答案泄露给操作用户；不运行非本地/生产环境或不可逆操作；不把本地服务暴露到公网。
@@ -187,3 +238,4 @@ uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <
 - **宿主可视化方式**：支持内嵌的宿主可直接展示实况链接；其他宿主提供外部浏览器链接与终端逐人进度；无图形环境仍可读 `run_id`、状态、已验证数、停止控制与 `report.json`/`report.md` 结构化结果。
 - 各宿主（Codex、Claude Code、DeepSeek Harness）的 Skill 安装路径与接入说明见 `docs/hosts/`。自动触发依赖各宿主对 skill 的支持；**各宿主真实会话内的自动发现、调用与可视化接入状态以 `docs/hosts/` 的逐宿主实测记录为准，未实测的明确标注“未实测”**。如果宿主未自动加载本 Skill，可显式要求 Agent 读取项目内安装的 `SKILL.md`。
 - 本仓库的 Web 执行器、报告构建器与本地服务均已实现；CLI 的 `serve` / `--live` 行为由 `tests/cli/**` 验证（stub 测试与本地服务测试不等于真实模型实机证据）；真实 Chrome + 真实模型的端到端运行需显式开启 `TAPJURY_LIVE_TESTS=1`，结果以实际运行记录为准。
+- T-028 的模型设置面板与 `models test` / `--model-config-file` 目前只由本地 stub HTTP 与真实本地 Playwright Chrome（stub `/api/models/test` 响应）验证；真实 `/api/models/test`（T-026）联调与真实供应商 DeepSeek / Jev 调用**未实测**，三宿主真实会话仍为**未实测**。
