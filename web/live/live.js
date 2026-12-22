@@ -14,10 +14,12 @@
     acting: '操作中',
     waiting: '等待中',
     done: '已完成',
-    blocked: '受阻',
+    blocked: '操作已停',
     stopped: '已停止',
     error: '出错',
   };
+  const BRAND_SHORT_NAMES = { U1: '小禾', U2: '阿迅', U3: '小岚', U4: '阿简', U5: '安安' };
+  let preloadSeq = 0;
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -58,6 +60,30 @@
     const idx = s.search(/[·•]/);
     if (idx > 0) return { short: s.slice(0, idx).trim(), role: s.slice(idx + 1).trim() };
     return { short: s, role: '' };
+  }
+
+  // T-036 B4: stable short name + role. Names containing "·" keep their
+  // explicit split; otherwise map known user ids to brand short names and
+  // keep the original name as the role (unknown ids keep the original name).
+  function resolveIdentity(userId, rawName) {
+    const uid = String(userId || '').trim();
+    const raw = String(rawName || '').trim();
+    if (raw) {
+      const parts = splitName(raw);
+      if (parts.role && parts.short) return { short: parts.short, role: parts.role };
+      const mapped = BRAND_SHORT_NAMES[uid] || BRAND_SHORT_NAMES[uid.toUpperCase()] || raw;
+      return { short: mapped, role: raw };
+    }
+    const mapped = BRAND_SHORT_NAMES[uid] || BRAND_SHORT_NAMES[uid.toUpperCase()] || uid;
+    return { short: mapped, role: '' };
+  }
+
+  function userParts(user) {
+    if (!user) return { short: '', role: '' };
+    if (user.shortName !== undefined) {
+      return { short: user.shortName || '', role: user.roleName || '' };
+    }
+    return splitName(user.name || '');
   }
 
   function validPoint(p) {
@@ -179,6 +205,11 @@
       verdict: null,
       result: null,
       lastUpdateTs: null,
+      inFlight: null,
+      pendingObs: null,
+      pendingFrame: null,
+      frameToken: 0,
+      ripplesShown: new Set(),
       visual: { cursor: null, focus: null, scroll: null, pageKey: null, moveToken: 0 },
     };
   }
@@ -222,9 +253,13 @@
     if (!c) return null;
     const existing = c.userId ? S.users.get(c.userId) : null;
     if (existing) return existing;
+    const rawName = c.userName || c.caseId;
+    const resolved = resolveIdentity(c.userId, rawName);
     return {
       userId: c.userId || `case:${c.caseId}`,
-      name: c.userName || c.caseId,
+      name: rawName,
+      shortName: resolved.short,
+      roleName: resolved.role,
       colorIndex: 0,
       order: 0,
     };
@@ -257,9 +292,13 @@
       if (!item || !item.user_id) return;
       const rawIdx = Number.isInteger(item.color_index) ? item.color_index : idx;
       const colorIndex = ((rawIdx % 5) + 5) % 5;
+      const rawName = String(item.name || item.user_id);
+      const resolved = resolveIdentity(item.user_id, rawName);
       const user = {
         userId: String(item.user_id),
-        name: String(item.name || item.user_id),
+        name: rawName,
+        shortName: resolved.short,
+        roleName: resolved.role,
         colorIndex,
         order: idx,
       };
@@ -292,9 +331,13 @@
     if (c.scope !== 'explore' && !S.windowOrder.includes(caseId)) S.windowOrder.push(caseId);
     if (c.userId && !S.users.has(c.userId)) {
       const colorIndex = S.userOrder.length % 5;
+      const rawName = c.userName || c.userId;
+      const resolved = resolveIdentity(c.userId, rawName);
       const user = {
         userId: c.userId,
-        name: c.userName || c.userId,
+        name: rawName,
+        shortName: resolved.short,
+        roleName: resolved.role,
         colorIndex,
         order: S.userOrder.length,
       };
@@ -330,37 +373,160 @@
     if (ripples) ripples.textContent = '';
   }
 
-  function applyObservation(ev, d, caseId) {
-    if (!caseId) return;
+  function normalizeObservation(d, ev, fallbackStep) {
+    const hasStep = d && d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step));
+    const step = hasStep ? Number(d.step) : fallbackStep;
+    return {
+      step,
+      app_state: String((d && d.app_state) || 'open'),
+      url: String((d && d.url) || ''),
+      title: String((d && d.title) || ''),
+      screenshot: d && typeof d.screenshot === 'string' && d.screenshot ? d.screenshot : null,
+      viewport: normalizeViewport(d && d.viewport),
+      text: String((d && d.text) || ''),
+      ts: (ev && ev.ts) || '',
+    };
+  }
+
+  function obsPageKey(obs) {
+    return `${obs.app_state}|${obs.url}|${obs.viewport ? `${obs.viewport.width}x${obs.viewport.height}` : 'no-vp'}|${obs.screenshot ? 'frame' : 'noframe'}`;
+  }
+
+  function obsFrameSrc(obs) {
+    return obs && obs.app_state === 'open' && obs.screenshot ? frameSrc(obs) : '';
+  }
+
+  // Commit a new observation to window state. The visible <img> is only
+  // switched by renderWindow; callers preload first when replacing a frame.
+  function commitObservationDisplay(caseId, evTs, obs, opts = {}) {
     const c = S.cases.get(caseId);
     if (!c) return;
-    const step = Number.isFinite(Number(d.step)) ? Number(d.step) : c.step;
-    const obs = {
-      step,
-      app_state: String(d.app_state || 'open'),
-      url: String(d.url || ''),
-      title: String(d.title || ''),
-      screenshot: typeof d.screenshot === 'string' && d.screenshot ? d.screenshot : null,
-      viewport: normalizeViewport(d.viewport),
-      text: String(d.text || ''),
-      ts: ev.ts || '',
-    };
+    const key = obsPageKey(obs);
+    const prevKey = c.visual.pageKey;
+    const stepChanged = c.obs ? stepNum(obs.step) >= stepNum(c.obs.step) : true;
+    if (!stepChanged) return;
     c.obs = obs;
-    c.step = Math.max(c.step, step);
-    c.lastUpdateTs = ev.ts || c.lastUpdateTs;
-    const key = `${obs.app_state}|${obs.url}|${obs.viewport ? `${obs.viewport.width}x${obs.viewport.height}` : 'no-vp'}|${obs.screenshot ? 'frame' : 'noframe'}`;
-    if (c.visual.pageKey !== key) {
+    c.step = Math.max(c.step, obs.step);
+    c.lastUpdateTs = evTs || c.lastUpdateTs;
+    if (prevKey !== key) {
+      // Switching page / closed<->open / viewport keeps the old rule: clear
+      // the pointer and overlays; cancel any animation and queued frame.
       c.visual.moveToken = (c.visual.moveToken || 0) + 1;
+      c.inFlight = null;
+      c.pendingObs = null;
       c.visual.cursor = null;
       c.visual.focus = null;
       c.visual.scroll = null;
       c.visual.pageKey = key;
       clearOverlayDom(caseId);
+    } else if (!c.visual.pageKey) {
+      c.visual.pageKey = key;
     }
     // F-04: a focus frame only belongs to the step whose fill action produced
     // it; a newer observation clears any older focus frame.
-    if (c.visual.focus && step > c.visual.focus.step) c.visual.focus = null;
-    if (c.imgState && c.imgState.src !== frameSrc(obs)) c.imgState = null;
+    if (c.visual.focus && obs.step > c.visual.focus.step) c.visual.focus = null;
+    const newSrc = obsFrameSrc(obs);
+    if (opts.preloaded === 'error') {
+      c.imgState = { src: newSrc, status: 'error' };
+    } else if (opts.preloaded === 'loaded') {
+      c.imgState = { src: newSrc, status: 'loaded' };
+    } else if (c.imgState && c.imgState.src !== newSrc) {
+      c.imgState = null;
+    }
+  }
+
+  function stashPendingObservation(c, obs, evTs) {
+    if (!c.pendingObs) {
+      c.pendingObs = { obs, evTs: evTs || '' };
+      return;
+    }
+    const oldStep = Number.isFinite(Number(c.pendingObs.obs.step)) ? Number(c.pendingObs.obs.step) : -1;
+    const newStep = Number.isFinite(Number(obs.step)) ? Number(obs.step) : -1;
+    if (newStep >= oldStep) c.pendingObs = { obs, evTs: evTs || '' };
+  }
+
+  function finishObservationPreload(caseId, token, obs, evTs, status) {
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    if (c.frameToken !== token || !c.pendingFrame || c.pendingFrame.token !== token) return;
+    if (c.inFlight) {
+      if (Number.isFinite(Number(obs.step)) && Number(obs.step) > c.inFlight.step) {
+        const oldFinal = c.inFlight.finalPoint;
+        cancelInFlightAnimation(caseId, { clearPending: true });
+        c.pendingFrame = null;
+        if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: evTs || '' };
+        commitObservationDisplay(caseId, evTs, obs, { preloaded: status });
+        renderAll();
+      } else {
+        c.pendingFrame = null;
+        stashPendingObservation(c, obs, evTs);
+      }
+      return;
+    }
+    c.pendingFrame = null;
+    commitObservationDisplay(caseId, evTs, obs, { preloaded: status });
+    renderAll();
+  }
+
+  // Switch frame only after the new PNG is preloaded (old <img> stays visible
+  // until then; never clear src / opacity while loading). First observations
+  // and closed placeholders commit immediately; fold/seek commits immediately.
+  function queueObservationDisplay(caseId, obs, evTs, opts = {}) {
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    if (!c.obs) {
+      c.pendingFrame = null;
+      c.frameToken = ++preloadSeq;
+      commitObservationDisplay(caseId, evTs, obs, {});
+      return;
+    }
+    const newSrc = obsFrameSrc(obs);
+    const oldSrc = obsFrameSrc(c.obs);
+    const immediate = opts.animate === false || !newSrc || newSrc === oldSrc;
+    if (immediate) {
+      c.frameToken = ++preloadSeq;
+      c.pendingFrame = null;
+      commitObservationDisplay(caseId, evTs, obs, {});
+      return;
+    }
+    const token = ++preloadSeq;
+    c.frameToken = token;
+    c.pendingFrame = { token, obs, evTs: evTs || '', src: newSrc };
+    const pre = new Image();
+    pre.onload = () => finishObservationPreload(caseId, token, obs, evTs || '', 'loaded');
+    pre.onerror = () => finishObservationPreload(caseId, token, obs, evTs || '', 'error');
+    pre.src = newSrc;
+  }
+
+  function applyObservation(ev, d, caseId, animate = true) {
+    if (!caseId) return;
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    const obs = normalizeObservation(d, ev, c.step);
+    const newStep = stepNum(obs.step);
+    if (c.obs && newStep < stepNum(c.obs.step)) return; // never regress to an older frame
+    if (!c.inFlight && c.lastAction && newStep < stepNum(c.lastAction.step)) return;
+    if (c.inFlight) {
+      if (newStep > c.inFlight.step) {
+        // Newer step arrived before the in-flight move finished (backlog /
+        // catch-up): drop the stale animation and its ripple and jump to the
+        // latest valid state: latest frame + pointer at the latest real landing.
+        const oldFinal = c.inFlight.finalPoint;
+        cancelInFlightAnimation(caseId, { clearPending: true });
+        if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: ev.ts || '' };
+        queueObservationDisplay(caseId, obs, ev.ts || '', { animate: true });
+        return;
+      }
+      if (newStep === c.inFlight.step) {
+        // Normal live order: action(moves) then its own observation. Keep
+        // displaying the pre-action frame; the new frame switches only after
+        // the pointer has reached hit/focus and feedback fired once.
+        stashPendingObservation(c, obs, ev.ts || '');
+        return;
+      }
+      return; // older observation during animation: ignore
+    }
+    queueObservationDisplay(caseId, obs, ev.ts || '', { animate });
   }
 
   function describeAction(d) {
@@ -372,10 +538,29 @@
     if (type === 'press_key') return '按键';
     if (type === 'wait') return '等待';
     if (type === 'done') return '完成';
-    if (type === 'blocked') return '受阻';
+    if (type === 'blocked') return '操作已停';
     if (type === 'close_app') return '关闭应用';
     if (type === 'open_app') return '重新打开应用';
     return type || '动作';
+  }
+
+  function inflightDescription(data) {
+    const type = data ? data.type : '';
+    const name = data && data.target && data.target.name ? data.target.name : '';
+    const desc = data && data.description ? String(data.description) : describeAction(data || {});
+    if (type === 'click') return name ? `正在点击「${name}」` : (/^正在/.test(desc) ? desc : `正在${desc}`);
+    if (type === 'fill') return name ? `正在输入「${name}」` : (/^正在/.test(desc) ? desc : `正在${desc}`);
+    if (type === 'select') return name ? `正在选择「${name}」` : (/^正在/.test(desc) ? desc : `正在${desc}`);
+    if (type === 'press_key') return '正在按键';
+    if (type === 'wait') return '正在等待';
+    if (type === 'open_app') return '正在重新打开应用';
+    if (type === 'close_app') return '正在关闭应用';
+    return /^正在/.test(desc) ? desc : `正在${desc}`;
+  }
+
+  function stepNum(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
   }
 
   function normalizeMoves(raw) {
@@ -411,47 +596,55 @@
     return samples[samples.length - 1];
   }
 
-  function startMoveAnimation(caseId, samples, finalPoint, onDone) {
-    const c = S.cases.get(caseId);
-    if (!c) return;
-    c.visual.moveToken = (c.visual.moveToken || 0) + 1;
-    const token = c.visual.moveToken;
-    const finish = () => {
-      if ((c.visual.moveToken || 0) !== token) return;
-      c.visual.cursor = { x: finalPoint.x, y: finalPoint.y, ts: '' };
-      renderWindow(caseId);
-      if (onDone) onDone();
+  function normalizeActionData(d) {
+    return {
+      type: String((d && d.type) || ''),
+      ok: !!(d && d.ok),
+      error: d && d.error ? String(d.error) : null,
+      description: String((d && d.description) || ''),
+      target: d && d.target && typeof d.target === 'object'
+        ? { id: d.target.id || '', role: d.target.role || '', name: d.target.name || '' }
+        : null,
+      hit: validPoint(d && d.hit),
+      focus: validPoint(d && d.focus),
+      scroll: validPoint(d && d.scroll),
+      element_box: validBox(d && d.element_box),
+      moves: normalizeMoves(d && d.moves),
+      blocked_requests: d && Array.isArray(d.blocked_requests) ? d.blocked_requests.map(String) : [],
     };
-    if (isReducedMotion() || samples.length < 2) {
-      finish();
-      return;
-    }
-    const duration = samples[samples.length - 1].t - samples[0].t;
-    if (duration <= 0) {
-      finish();
-      return;
-    }
-    const startPerf = performance.now();
-    c.visual.cursor = { x: samples[0].x, y: samples[0].y, ts: '' };
-    renderWindow(caseId);
-    const frame = (now) => {
-      if ((c.visual.moveToken || 0) !== token) return;
-      const elapsed = now - startPerf;
-      if (elapsed >= duration) {
-        finish();
-        return;
-      }
-      const point = sampleMoveAt(samples, samples[0].t + elapsed);
-      if (point) {
-        c.visual.cursor = { x: point.x, y: point.y, ts: '' };
-        renderWindow(caseId);
-      }
-      requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
   }
 
-  function spawnRipple(caseId, point) {
+  function actionFinalPoint(data) {
+    const moves = data && data.moves ? data.moves : [];
+    return (data && (data.hit || data.focus)) || (moves.length ? moves[moves.length - 1] : null);
+  }
+
+  function makeLastAction(data, step, ev) {
+    return {
+      type: data.type,
+      ok: data.ok,
+      error: data.error,
+      description: data.description || describeAction(data),
+      step,
+      ts: (ev && ev.ts) || '',
+      data,
+    };
+  }
+
+  function cancelInFlightAnimation(caseId, opts = {}) {
+    const c = S.cases.get(caseId);
+    if (!c) return null;
+    const old = c.inFlight;
+    if (old) {
+      c.visual.moveToken = (c.visual.moveToken || 0) + 1;
+      c.inFlight = null;
+    }
+    if (opts.clearPending !== false) c.pendingObs = null;
+    clearOverlayDom(caseId);
+    return old;
+  }
+
+  function spawnRipple(caseId, point, step) {
     const c = S.cases.get(caseId);
     if (!c || !c.obs || !c.obs.viewport) return;
     const win = windowEl(caseId);
@@ -461,6 +654,7 @@
     const pos = pct(point, c.obs.viewport);
     const ring = el('span', 'ripple');
     ring.setAttribute('aria-hidden', 'true');
+    if (step !== undefined && step !== null) ring.dataset.step = String(step);
     ring.style.left = pos.left;
     ring.style.top = pos.top;
     layer.appendChild(ring);
@@ -488,37 +682,84 @@
     }, 900);
   }
 
-  function applyAction(ev, d, caseId, animate) {
-    if (!caseId) return;
+  function spawnRippleOnce(caseId, step, point) {
     const c = S.cases.get(caseId);
-    if (!c) return;
-    const step = Number.isFinite(Number(d.step)) ? Number(d.step) : c.step;
-    c.step = Math.max(c.step, step);
+    if (!c || !point) return;
+    const key = String(step);
+    if (c.ripplesShown.has(key)) return;
+    c.ripplesShown.add(key);
+    spawnRipple(caseId, point, step);
+  }
+
+  function startMoveAnimation(caseId, inFlight) {
+    const c = S.cases.get(caseId);
+    if (!c || !inFlight) return;
+    const token = inFlight.token;
+    const samples = inFlight.moves;
+    const startPerf = inFlight.startedAt;
+    const speed = inFlight.playbackSpeed || 1;
+    const duration = inFlight.durationMs / speed;
+    const frame = (now) => {
+      if (S.cases.get(caseId) !== c) return;
+      if ((c.visual.moveToken || 0) !== token) return;
+      if (c.inFlight !== inFlight) return;
+      const elapsed = now - startPerf;
+      if (elapsed >= duration) {
+        finishInFlightAnimation(caseId, inFlight);
+        return;
+      }
+      const point = sampleMoveAt(samples, samples[0].t + elapsed * speed);
+      if (point) {
+        c.visual.cursor = { x: point.x, y: point.y, ts: '' };
+        renderWindow(caseId);
+      }
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  }
+
+  function finishInFlightAnimation(caseId, inFlight) {
+    const c = S.cases.get(caseId);
+    if (!c || c.inFlight !== inFlight) return;
+    if ((c.visual.moveToken || 0) !== inFlight.token) return;
+    c.visual.moveToken = (c.visual.moveToken || 0) + 1;
+    c.inFlight = null;
+    const data = inFlight.data;
+    const step = inFlight.step;
+    const finalPoint = inFlight.finalPoint;
+    c.visual.cursor = { x: finalPoint.x, y: finalPoint.y, ts: inFlight.evTs || '' };
+    // Arrival feedback fires exactly once, at hit/focus, still on the
+    // pre-action frame; the new observation frame switches after this.
+    if (data.type === 'fill' && data.focus) {
+      c.visual.focus = { point: data.focus, box: data.element_box || null, ts: inFlight.evTs || '', step };
+    } else if (data.type === 'fill') {
+      c.visual.focus = null;
+    }
+    if ((data.type === 'click' || data.type === 'select') && data.hit) {
+      spawnRippleOnce(caseId, step, data.hit);
+    }
+    if (data.scroll) {
+      c.visual.scroll = { x: data.scroll.x, y: data.scroll.y, ts: inFlight.evTs || '' };
+      spawnScrollIndicator(caseId, data.scroll);
+    }
+    renderWindow(caseId);
+    const pending = c.pendingObs;
+    c.pendingObs = null;
+    if (pending) queueObservationDisplay(caseId, pending.obs, pending.evTs, { animate: true });
+  }
+
+  function applyActionStatic(c, ev, data, step, opts = {}) {
+    const animate = opts.animate !== false;
+    const spawn = opts.spawnRipple !== false && animate;
+    if (opts.invalidatePendingFrame !== false && c.pendingFrame) {
+      const pendingStep = stepNum(c.pendingFrame.obs.step);
+      if (pendingStep < step) {
+        c.frameToken = ++preloadSeq;
+        c.pendingFrame = null;
+      }
+    }
     c.lastUpdateTs = ev.ts || c.lastUpdateTs;
-    const data = {
-      type: String(d.type || ''),
-      ok: !!d.ok,
-      error: d.error ? String(d.error) : null,
-      description: String(d.description || ''),
-      target: d.target && typeof d.target === 'object'
-        ? { id: d.target.id || '', role: d.target.role || '', name: d.target.name || '' }
-        : null,
-      hit: validPoint(d.hit),
-      focus: validPoint(d.focus),
-      scroll: validPoint(d.scroll),
-      element_box: validBox(d.element_box),
-      moves: normalizeMoves(d.moves),
-      blocked_requests: Array.isArray(d.blocked_requests) ? d.blocked_requests.map(String) : [],
-    };
-    c.lastAction = {
-      type: data.type,
-      ok: data.ok,
-      error: data.error,
-      description: data.description || describeAction(data),
-      step,
-      ts: ev.ts || '',
-      data,
-    };
+    c.lastAction = makeLastAction(data, step, ev);
     c.lastActionSeq = Number.isFinite(Number(ev.seq)) ? Number(ev.seq) : c.lastActionSeq + 1;
     // F-04: only the latest fill action may own a focus frame; every other
     // action (click/wait/open_app/close_app/press_key/select/done/blocked)
@@ -531,31 +772,101 @@
     const obs = c.obs;
     const vp = obs && obs.viewport;
     const frameReady = !!(obs && obs.app_state === 'open' && obs.screenshot && vp && vp.width > 0 && vp.height > 0);
-    // Any new action cancels an in-flight pointer animation for this window.
-    c.visual.moveToken = (c.visual.moveToken || 0) + 1;
-    if (!frameReady) return;
-    const reduced = isReducedMotion();
     const moves = data.moves || [];
-    const finalPoint = data.hit || data.focus || (moves.length ? moves[moves.length - 1] : null);
-    if (moves.length >= 2 && animate && !reduced && finalPoint) {
-      // New real-pointer events: play the sampled path by its millisecond timestamps.
-      startMoveAnimation(caseId, moves, finalPoint, () => {
-        if ((data.type === 'click' || data.type === 'select') && data.hit) {
-          spawnRipple(caseId, data.hit);
-        }
-      });
-    } else if (finalPoint && (moves.length || data.hit)) {
-      // Fold/seek/reduced-motion or old events without moves: place the pointer
-      // only at the real landing point; never fabricate intermediate samples.
+    const finalPoint = actionFinalPoint(data);
+    if (finalPoint && (moves.length || data.hit)) {
       c.visual.cursor = { x: finalPoint.x, y: finalPoint.y, ts: ev.ts || '' };
-      if (animate && (data.type === 'click' || data.type === 'select') && data.hit) {
-        spawnRipple(caseId, data.hit);
+      if (spawn && (data.type === 'click' || data.type === 'select') && data.hit) {
+        spawnRippleOnce(c.caseId, step, data.hit);
       }
     }
     if (data.scroll) {
       c.visual.scroll = { x: data.scroll.x, y: data.scroll.y, ts: ev.ts || '' };
-      if (animate) spawnScrollIndicator(caseId, data.scroll);
+      if (frameReady && animate) spawnScrollIndicator(caseIdOf(c), data.scroll);
     }
+  }
+
+  function caseIdOf(c) {
+    return c ? c.caseId : '';
+  }
+
+  function applyAction(ev, d, caseId, animate = true) {
+    if (!caseId) return;
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    const hasStep = d && d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step));
+    const step = hasStep ? Number(d.step) : c.step;
+    const data = normalizeActionData(d);
+    // A delayed/duplicate action for a frame step already displayed must never
+    // be painted on that newer frame.
+    if (hasStep && c.obs && step <= stepNum(c.obs.step)) return;
+    if (hasStep && c.lastAction && step === stepNum(c.lastAction.step) && !c.inFlight) return;
+    if (c.inFlight) {
+      if (hasStep && step > c.inFlight.step) {
+        // Overlapping/newer step arrived while an animation is still running:
+        // cancel the expired motion + ripple (and the old step's queued frame)
+        // and jump to the latest valid state: pointer at the newest real landing,
+        // then the newest observation frame; no stale action on a new frame.
+        const oldFinal = c.inFlight.finalPoint;
+        cancelInFlightAnimation(caseId, { clearPending: true });
+        applyActionStatic(c, ev, data, step, { animate: false, spawnRipple: false, invalidatePendingFrame: true });
+        if (oldFinal && !actionFinalPoint(data)) {
+          c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: ev.ts || '' };
+        }
+        return;
+      }
+      if (hasStep && step === c.inFlight.step) return; // same-step duplicate while moving
+      if (hasStep && step < c.inFlight.step) return; // older action during a newer animation
+      cancelInFlightAnimation(caseId, { clearPending: false });
+    }
+    const obs = c.obs;
+    const vp = obs && obs.viewport;
+    const frameReady = !!(obs && obs.app_state === 'open' && obs.screenshot && vp && vp.width > 0 && vp.height > 0);
+    const reduced = isReducedMotion();
+    const moves = data.moves || [];
+    const finalPoint = actionFinalPoint(data);
+    const canAnimate = !!(animate && !reduced && moves.length >= 2 && finalPoint && frameReady);
+    if (canAnimate) {
+      if (c.pendingFrame) {
+        const pendingStep = stepNum(c.pendingFrame.obs.step);
+        if (pendingStep < step) {
+          c.frameToken = ++preloadSeq;
+          c.pendingFrame = null;
+        }
+      }
+      c.visual.moveToken = (c.visual.moveToken || 0) + 1;
+      const token = c.visual.moveToken;
+      c.lastUpdateTs = ev.ts || c.lastUpdateTs;
+      c.lastAction = makeLastAction(data, step, ev);
+      c.lastActionSeq = Number.isFinite(Number(ev.seq)) ? Number(ev.seq) : c.lastActionSeq + 1;
+      // Clear the old focus frame immediately; a fill's new focus frame
+      // appears only when the pointer reaches the field centre.
+      c.visual.focus = null;
+      const durationMs = Math.max(0, moves[moves.length - 1].t - moves[0].t);
+      const playbackSpeed = S.replayMode ? Math.max(0.1, Number(S.replaySpeed) || 1) : 1;
+      const inFlight = {
+        step,
+        data,
+        moves,
+        finalPoint,
+        token,
+        evTs: ev.ts || '',
+        startedAt: performance.now(),
+        durationMs,
+        playbackSpeed,
+      };
+      c.inFlight = inFlight;
+      c.pendingObs = null;
+      c.visual.cursor = { x: moves[0].x, y: moves[0].y, ts: '' };
+      renderWindow(caseId);
+      if (durationMs <= 0) finishInFlightAnimation(caseId, inFlight);
+      else startMoveAnimation(caseId, inFlight);
+      return;
+    }
+    // Static path: old events without moves, reduced-motion, fold/seek, or
+    // no current frame to overlay. Keep the pointer on the real landing point.
+    if (c.inFlight) cancelInFlightAnimation(caseId, { clearPending: false });
+    applyActionStatic(c, ev, data, step, { animate, spawnRipple: animate, invalidatePendingFrame: true });
   }
 
   function applyVerdict(ev, d, caseId) {
@@ -590,7 +901,7 @@
         applyStatus(ev, d, caseId);
         break;
       case 'observation':
-        applyObservation(ev, d, caseId);
+        applyObservation(ev, d, caseId, opts.animate !== false);
         break;
       case 'action':
         applyAction(ev, d, caseId, opts.animate !== false);
@@ -784,16 +1095,14 @@
       return { stateText: '排队中', detail: '等待执行资源', cls: 'queued' };
     }
     const st = c.state || 'acting';
-    if (c.verdict && !TERMINAL_STATES.has(st)) {
+    if (c.verdict) {
+      // The final verdict is the only primary result badge; the state chip is neutral.
       return { stateText: '已结束', detail: c.verdict.reason || '已结束', cls: 'done' };
     }
-    if (st === 'done' && !c.verdict) {
-      // Action loop finished but the judge has not returned a verdict yet.
-      return { stateText: '正在核验', detail: c.label || '正在核验', cls: 'active' };
-    }
     if (TERMINAL_STATES.has(st)) {
-      const map = { done: '已结束', blocked: '受阻', stopped: '已停止', error: '出错' };
-      return { stateText: map[st] || st, detail: c.label || DEFAULT_LABELS[st] || st, cls: st };
+      // Operator stopped/ended, but the independent verdict has not arrived yet.
+      // Do not present blocked/stopped as a final conclusion or show "受阻" here.
+      return { stateText: '操作已停，正在核验', detail: '等待最终判定', cls: 'active' };
     }
     if (st === 'waiting') return { stateText: '等待中', detail: c.label || '等待中', cls: 'waiting' };
     return { stateText: '操作中', detail: c.label || DEFAULT_LABELS[st] || '操作中', cls: 'active' };
@@ -801,6 +1110,7 @@
 
   function windowFooterLine(c) {
     if (!c) return '等待分配任务';
+    if (c.inFlight) return inflightDescription(c.inFlight.data);
     // While the user is thinking or waiting with no newer action, show the real status label.
     if (c.state === 'thinking' || c.state === 'waiting') {
       if (!c.lastAction || c.lastStatusSeq > c.lastActionSeq) {
@@ -809,6 +1119,7 @@
     }
     if (c.lastAction) {
       const a = c.lastAction;
+      if (a.type === 'blocked') return '操作已停';
       const desc = a.description || describeAction(a.data || {});
       if (a.ok) {
         const blockedReqs = a.data && a.data.blocked_requests ? a.data.blocked_requests : [];
@@ -819,7 +1130,9 @@
       if (a.type === 'click' && !(a.data && a.data.hit)) return `未点击 · ${desc} · ${err}`;
       return `${desc} · ${err}`;
     }
-    return windowStateInfo(c).detail;
+    const info = windowStateInfo(c);
+    if (c.started && TERMINAL_STATES.has(c.state || '') && !c.verdict) return info.stateText;
+    return info.detail;
   }
 
   function stagePlaceholder(c, imgFailed) {
@@ -842,7 +1155,7 @@
     if (!c || !win) return;
     const user = identityForCase(c);
     const multi = mustCountForUser(user.userId) > 1;
-    const parts = splitName(user.name);
+    const parts = userParts(user);
     const num = pad2(user.order + 1);
     win.dataset.userId = user.userId;
     win.querySelector('.win-badge').textContent = num;
@@ -881,6 +1194,8 @@
         img.setAttribute('src', src);
         img.alt = `真实浏览器画面：${parts.short} ${c.caseId} 第 ${c.step} 步`;
       }
+      img.dataset.frameStep = String(c.step);
+      win.dataset.frameStep = String(c.step);
     } else {
       fit.hidden = true;
       empty.hidden = false;
@@ -1050,6 +1365,14 @@
     }
     $('#replay-badge').hidden = !S.replayMode;
     renderStreamChip();
+    const snapshotBadge = $('#snapshot-badge');
+    if (snapshotBadge) {
+      const stepLevelOnly = !S.error && S.stream !== 'unavailable' && (
+        S.replayMode ||
+        S.stream === 'live' || S.stream === 'retry' || S.stream === 'closed'
+      );
+      snapshotBadge.hidden = !stepLevelOnly;
+    }
     const stats = computeStats();
     $('#stat-active').textContent = `活跃 ${stats.active}`;
     $('#stat-queued').textContent = `排队 ${stats.queued}`;
@@ -1174,7 +1497,7 @@
     const stopUser = $('#btn-stop-user');
     stopUser.disabled = !selectedCase || !liveRunning;
     if (selectedCase && selectedUser) {
-      const short = splitName(selectedUser.name).short;
+      const short = userParts(selectedUser).short;
       const multi = mustCountForUser(selectedUser.userId) > 1;
       stopUser.textContent = `停止${short}`;
       stopUser.setAttribute('aria-label', `停止 ${short}${multi ? `（${selectedCase.caseId}）` : ''} 的用例`);
@@ -1214,7 +1537,7 @@
       btn.className = `user-btn u-c${user.colorIndex + 1}`;
       btn.dataset.switchUser = user.userId;
       btn.dataset.switchCase = caseId;
-      const parts = splitName(user.name);
+      const parts = userParts(user);
       const multi = mustCountForUser(user.userId) > 1;
       const label = `${pad2(user.order + 1)} ${parts.short}${multi ? ` · ${caseId}` : ''}`;
       btn.querySelector('.user-btn-label').textContent = label;
@@ -1272,7 +1595,7 @@
       btn.className = `thumb u-c${user.colorIndex + 1}`;
       btn.dataset.thumbCase = caseId;
       btn.dataset.thumbUser = user.userId;
-      const parts = splitName(user.name);
+      const parts = userParts(user);
       const multi = mustCountForUser(user.userId) > 1;
       const selected = S.selectedCaseId === caseId;
       btn.querySelector('.thumb-label').textContent = `${pad2(user.order + 1)} ${parts.short}${multi ? ` · ${caseId}` : ''}${selected ? ' · 已选' : ''}`;
@@ -1425,7 +1748,7 @@
     const caseId = S.traceCaseId;
     const c = caseId ? S.cases.get(caseId) : null;
     const user = c ? identityForCase(c) : null;
-    const parts = user ? splitName(user.name) : { short: '' };
+    const parts = user ? userParts(user) : { short: '' };
     const multi = user ? mustCountForUser(user.userId) > 1 : false;
     $('#trace-title').textContent = (c && user)
       ? `${pad2(user.order + 1)} ${parts.short}${multi ? ` · ${caseId}` : ''} 的操作轨迹`
@@ -1571,7 +1894,7 @@
     if (id) {
       const c = S.cases.get(id);
       const u = c ? S.users.get(c.userId) : null;
-      name = u ? splitName(u.name).short : id;
+      name = u ? userParts(u).short : id;
     }
     try {
       const res = await fetch(`/api/runs/${encodeURIComponent(S.runId)}/stop`, {

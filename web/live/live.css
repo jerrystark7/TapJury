@@ -122,6 +122,12 @@ a { color: inherit; }
   outline: 1px dashed var(--lj-paper);
   outline-offset: -3px;
 }
+.badge-snapshot {
+  border: 1px dashed var(--lj-line-strong, var(--lj-line));
+  background: var(--lj-paper);
+  color: var(--lj-ink-2);
+  font-weight: 500;
+}
 
 .chip {
   display: inline-flex;
