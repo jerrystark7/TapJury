@@ -1,13 +1,14 @@
 # T-010 Freefall 桌面执行器核对与接入报告（TJDevice）
 
-**状态：桌面平台 `not_verified`（未验证）。本任务没有进行真实桌面操作，也没有桌面实机证据。**
+**状态：桌面平台 `not_verified`（当前环境 `blocked`，未验证）。T-010 / T-018 均没有进行真实桌面操作，也没有桌面实机证据。**
 本机环境被未安装 Freefall.app 与权限条件阻塞，因此按任务要求交付：
 
 - 符合冻结 Executor/Session 协议的**适配器骨架**：`tapjury/device/freefall.py`、`tapjury/device/__init__.py`
 - 仅使用假后端（fake backend）的**单元测试**：`tests/device/test_freefall_adapter_unit.py`（测试名均以 `_unit` 结尾，测试文件头明确标注不是实机证据）
+- T-018 增量：设备能力状态接口 `tapjury/device/capabilities.py`（`capabilities()`，供 `GET /api/apps/capabilities` 使用）与假探测单元测试 `tests/device/test_capabilities_unit.py`（见第 10 节）
 - 本核对报告
 
-v0.1 只有 Web 在真实 Chrome 中实测（`tested_in_this_run`）；桌面 / Android / iOS 一律保持 `not_verified`。本报告、代码、测试均不声称桌面已验证。
+v0.1 只有 Web 在真实 Chrome 中实测（`tested_in_this_run`）；桌面 / Android / iOS 一律保持 `not_verified`（桌面当前为 `blocked`）。本报告、代码、测试均不声称桌面已验证。
 
 ---
 
@@ -108,6 +109,8 @@ uv pip install --python /tmp/tj-freefall-venv/bin/python /tmp/tj-freefall-src/fr
 
 **依赖结论**：Python brain 依赖可在临时 venv 安装；但 TapJury 当前根依赖只有 `playwright==1.66.1`，若后续接入真实 MCP 客户端/JPEG→PNG 证据，需要 TJLead 决定新增依赖（例如 `pillow==13.0.0`；MCP 客户端可用 `mcp==1.30.0` 或无依赖的 stdlib JSON-RPC + macOS `sips` 转换）。本任务**未**把任何上游依赖写入根配置。
 
+**TJLead 决定（T-018）**：真实桌面后端被环境阻塞期间**不新增 `pillow` / `mcp` 依赖**；`target.entry` 语义、MCP 观察缺口（文本/元素表/app_state）、无人值守敏感确认、串行调度等子契约定项继续记录在本文件第 4/5/7 节，本阶段只暴露设备能力状态，不实现真实桌面后端。
+
 ---
 
 ## 4. 本机可行性与阻塞证据
@@ -153,7 +156,8 @@ uv pip install --python /tmp/tj-freefall-venv/bin/python /tmp/tj-freefall-src/fr
    - 调用 `freefall_set_mode("background")` → MCP `isError: true`，文本 `Error executing tool freefall_set_mode: mode unavailable on this client`。
    - 结论：**没有 app 连接时 brain 只支持 dry-run**，不存在可用的真实桌面输入执行层。
 6. **安全说明（一次误触的本地全屏抓取）**：探测 `freefall_observe` 在“无 app 的本地回退”路径时，brain 启动了本地 `Capturer` 并返回了一帧**全屏 JPEG**（`seq: 1`，`mode: dry-run`）。这帧是用户桌面的整屏画面，我们**没有保存、没有解码检查、没有用作证据**，随即停止该方向探测。该路径会捕获用户私人窗口，隐私上不可接受；TapJury 不得使用本地全屏回退，真实使用必须走 Freefall.app（或 headless client）绑定单一目标 app 的 Private 模式（`--capture app --target-app`）。
-7. **适配器骨架单测**：`uv run pytest tests/device -q` → `28 passed`（仅假后端单元测试，见第 6 节）。
+   **TJLead 决定（T-018）**：后续任何就绪/能力探测只允许**只读文件系统/进程检查**，不得再调用 `freefall_observe` 等本地全屏回退路径，不得调用 `freefall_run_task` / `freefall_decide` / `freefall_point`，不得启动 Freefall.app、`freefall` CLI 桌面动作、模型/云调用或触发权限提示。
+7. **适配器骨架单测**：T-010 时 `uv run pytest tests/device -q` → `28 passed`（仅假后端单元测试，见第 6 节）；T-018 新增 capabilities 单测后为 `45 passed`（见第 10 节）。
 
 ### 4.2 阻塞结论（具体原因）
 
@@ -163,6 +167,7 @@ uv pip install --python /tmp/tj-freefall-venv/bin/python /tmp/tj-freefall-src/fr
 4. **上游确认机制对自动化的限制（未解决）**：Freefall 对退出/关闭窗口或标签**始终弹确认**（即使关闭 confirmations 也询问），`confirm.request` 需要 app UI 批准，无 UI 客户端一律拒绝。`close_app`（以及任何触发敏感确认的步骤）在无人值守的 TapJury 运行中如何获批、如何保留“敏感动作确认”而不绕过，需要 TJLead/TJDevice 进一步设计（例如仅由 owner 在场执行，或有限测试目标 + 明确批准的确认通道）。
 5. **MCP 观察层缺口**：`freefall_observe` 只返回 JPEG + `seq/label/mode/tasks`，**不返回可见文本、可交互元素表/坐标、URL/标题、app 开关状态**；`freefall_act` 的 `#N` 元素引用依赖 brain 侧元素表（客户端经 AX 上报），MCP 客户端拿不到该表；而 TapJury 契约要求 `elements`、`text`、`app_state` 与 **PNG** 截图（`evidence/<case_id>/step-<step:04d>.png`）。因此适配器需要额外来源或上游扩展（元素表/文本暴露、JPEG→PNG 转换），当前只能标记未验证。
 6. **桌面计划约定缺口**：`target.entry` 对桌面应表示应用名/bundle id（如 `FixtureApp` / `ai.freefall.fixture`）还是启动路径，`seed_scheme`（桌面不支持 `url-query-b64json`，应为 `none` 且无 `user.seed`）等需 TJLead 明确；适配器骨架选择拒绝任何 seed。
+   （T-018 更新：该子契约与其余桌面子契约项仍保留为待决文档项，本阶段不实现；依赖新增亦暂缓，见第 3 节 TJLead 决定。）
 7. **并发限制**：TapJury 运行器默认最多 3 个 case 并发；Freefall 只有一个 app 会话可供 MCP 控制（`connect only one app for MCP control`）且有 `acting.lock` 单执行者锁。桌面 case 必须串行化（“同一时间一个 AI 用户”）；这需要执行器/运行器层调度约定（本任务未改 core）。
 8. **TCC 状态读取受限**：用户 TCC 数据库不可只读打开（无完全磁盘访问），无法直接列举 Freefall 授权；只能依赖 Freefall.app 写入的 `readiness.json`（当前不存在）。
 
@@ -187,6 +192,7 @@ uv pip install --python /tmp/tj-freefall-venv/bin/python /tmp/tj-freefall-src/fr
    - 是否推动上游/本地扩展以暴露元素表、可见文本、app 状态、坐标；或由 TJDevice 另建最小观察通道（如 `freefall-client ax/elements` 无 UI 客户端 + Accessibility，但仍需权限）；
    - 敏感动作确认（退出/关闭 app）在自动化中如何获得 owner 批准；
    - 桌面 `target.entry` 语义与串行调度；桌面平台状态从 `not_verified` 升为 `tested_in_this_run` 需要真实运行证据、TJLead 修改 `docs/contracts.md`（§12 禁止未经实测宣称），报告 `tapjury/report/build.py` 目前固定把 desktop 标为 `not_verified`，修改超出 TJDevice 范围。
+   - **T-018 决定（TJLead）**：上述依赖新增（`pillow`/`mcp`）暂缓；`target.entry` 语义、观察缺口、敏感动作确认、串行调度继续作为文档化子契约项；本阶段只暴露设备能力状态，不实现真实桌面后端；Freefall.app 安装与 TCC 授权只能由 owner 操作，任何探测不得绕过或更改系统授权。
 
 ---
 
@@ -264,3 +270,72 @@ uv run pytest tests/device -q
 ```
 
 临时源码/venv 均在仓库外；验证结束后清理。仓库内只包含允许范围内的文件。
+
+---
+
+## 10. T-018：设备能力状态接口 `tapjury.device.capabilities()`
+
+契约来源：`docs/contracts-live.md` §8（`GET /api/apps/capabilities` 的数据源）。
+实现：`tapjury/device/capabilities.py`，由 `tapjury/device/__init__.py` 导出 `capabilities()`；单测：`tests/device/test_capabilities_unit.py`。
+
+### 10.1 返回结构与字段
+
+`capabilities()` 返回三个平台条目，每个条目严格只有 `status`、`via`、`reason`、`recovery` 四个字符串字段：
+
+```json
+{
+  "desktop": {"status": "blocked|not_verified|ready", "via": "freefall", "reason": "…", "recovery": "…"},
+  "android": {"status": "not_verified", "via": "appium", "reason": "…", "recovery": "…"},
+  "ios": {"status": "not_verified", "via": "appium", "reason": "…", "recovery": "…"}
+}
+```
+
+- `status ∈ {blocked, not_verified, ready}`（`CAPABILITY_STATUSES`）；`via` 桌面固定 `freefall`，Android/iOS 固定 `appium`；`reason` 与 `recovery` 恒为非空中文说明，供官网/启动台如实展示缺失条件与继续入口。
+- `CAPABILITY_PLATFORMS = ("desktop", "android", "ios")`；每次调用返回新字典，调用方修改不会污染后续结果。
+
+### 10.2 状态语义（如实区分，不夸大）
+
+- **`blocked`**：本机缺少必要前提——未安装 Freefall.app、`readiness.json` 缺失/不可读、`readiness.json` 记录 Screen Recording 或 Accessibility 为 false、app 报告 problems、或确认 Input Monitoring 未授予。`reason` 逐项列出缺失条件，`recovery` 给出需要 owner 安装/授权的步骤。
+- **`not_verified`**：
+  - 本机 Freefall 前提看起来已满足（app 存在、`readiness.json` 显示 Screen Recording + Accessibility 为 true 且无 problems），但真实 Freefall MCP 后端尚未实现、没有真实桌面运行验证证据（这是当前代码的默认：`FREE_FALL_BACKEND_VERIFIED = False`）；
+  - 或后端已标记验证但 Input Monitoring 尚未确认（Esc 两次紧急停止/接管检测需要）。
+  - **不会仅凭文件存在就返回 `ready`**；`ready` 必须同时满足：app 已安装 + readiness.json 权限记录正常（Screen Recording/Accessibility/无 problems）+ Input Monitoring 已确认 + 真实后端已实现并验证。
+- **`ready`**：仅上述全部条件满足时才返回。当前阶段 `FREE_FALL_BACKEND_VERIFIED = False`，生产调用 `capabilities()` **不可能**返回 `ready`；单测通过注入假 readiness 快照与 `backend_verified=True, input_monitoring=True` 覆盖 `ready` 分支，明确标注为单元测试、**不是实机证据**。
+- **Android / iOS**：固定 `not_verified`（Appium 真机执行器未接入与验证；缺真实设备/硬件/签名/授权），`reason`/`recovery` 分别说明各自条件；Web 结果不冒充移动端，Android 结果也不能代替 iOS。
+
+### 10.3 本机实际输出（2026-12-22，只读探测）
+
+```json
+{
+  "desktop": {
+    "status": "blocked",
+    "via": "freefall",
+    "reason": "桌面执行器被阻塞：未安装 Freefall.app（/Applications 或 ~/Applications 不存在；Freefall.app 是 Freefall 唯一的实时输入后端）；无法确认 Freefall.app 的 Screen Recording、Accessibility（macOS 27.3+ 名为 System & App Protection Override）与 Input Monitoring 授权：readiness.json 不存在（Freefall.app 未安装，权限无从授予）。",
+    "recovery": "请由设备 owner 安装并首次启动 Freefall.app（官方 DMG/install.sh 或从锁定提交源码 make app），在“系统设置 > 隐私与安全性”中向 Freefall（不是终端）授予 Screen Recording、Accessibility（macOS 27.3+ 名为 System & App Protection Override）与 Input Monitoring（Esc 两次紧急停止/接管检测需要）；授予 Screen Recording 后退出并重新打开 Freefall.app，确认 ~/Library/Application Support/Freefall/readiness.json 的 screen_recording 与 accessibility 为 true 且 problems 为空，再实现并验证真实 Freefall MCP 后端（详见 docs/device/freefall.md）。"
+  },
+  "android": {
+    "status": "not_verified",
+    "via": "appium",
+    "reason": "Android 真机执行器尚未接入与验证（Appium，未验证）：当前没有已连接并授权的真实 Android 设备、目标 App/测试构建与签名条件；Web 结果不能代替 Android 真机验证。",
+    "recovery": "准备真实 Android 设备并开启开发者选项/USB 调试，安装并授权 Appium 与目标 App（或可安装的签名测试构建），在 tapjury/device 接入 Appium 执行器并完成真实设备运行验证与实机证据后，才可标为已验证；详见后续 Appium 验证报告（docs/device/）。"
+  },
+  "ios": {
+    "status": "not_verified",
+    "via": "appium",
+    "reason": "iOS 真机执行器尚未接入与验证（Appium，未验证）：当前没有已连接并授权的真实 iPhone/iPad、已签名目标 App/测试构建与信任配置；Web 或 Android 结果不能代替 iOS 真机验证。",
+    "recovery": "准备真实 iOS 设备、已签名并可信任的测试构建与 Appium/WebDriverAgent 环境，在 tapjury/device 接入 Appium 执行器并完成真实设备运行验证与实机证据后，才可标为已验证；详见后续 Appium 验证报告（docs/device/）。"
+  }
+}
+```
+
+### 10.4 只读、幂等、无副作用
+
+- 仅复用 `probe_freefall_readiness()` 做**只读文件系统/进程检查**：`/Applications/Freefall.app`、`~/Applications/Freefall.app`（可用 `TAPJURY_FREEFALL_APP` 覆盖）、`freefall` CLI 路径（`TAPJURY_FREEFALL_BIN` / `PATH` 查找）与 `~/Library/Application Support/Freefall/readiness.json`。不创建文件/目录，不改配置。
+- 不启动 Freefall.app、`freefall` CLI 或任何子进程；不调用 Freefall MCP 工具（不调用本地全屏回退 `freefall_observe`，也不调用 `freefall_run_task` / `freefall_decide` / `freefall_point` / `freefall_set_mode`）；不抓屏、不访问网络、不做模型/云调用、不触发权限提示、不改系统授权。`capabilities.py` 源码不含 subprocess/urllib/socket/桌面捕获路径（单测做源码扫描防回归）。
+- 幂等、快速；连续调用结果一致且返回独立字典；当前机器无 Freefall.app 时结果稳定为 desktop=`blocked`、Android/iOS=`not_verified`。
+
+### 10.5 验证结果
+
+- T-018 后 `uv run pytest tests/device -q` → `45 passed`（T-010 适配器骨架 28 个 + T-018 capabilities 17 个；全部为假后端/假探测单元测试，**不是实机或真实设备证据**）。
+- `uv run pytest tests/shared -q` → `35 passed`（未修改共享契约，无回归）。
+- T-018 未新增依赖（无 `pillow`/`mcp`），未修改根配置，未进行任何真实桌面/移动设备操作；桌面状态 `blocked`/`not_verified`，Android/iOS `not_verified`。
