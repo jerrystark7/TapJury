@@ -1,16 +1,19 @@
-"""Real-Chrome smoke tests for T-016 website and interactive report page.
+"""Real-Chrome smoke tests for the T-027 v2 website and interactive report page.
 
 These tests launch the real local Google Chrome (``channel="chrome"`` or
 ``TAPJURY_CHROME_PATH``) headless by default against a local stub server that
-serves the real static files in ``web/`` and fake contract-shaped API/run
-fixtures (``tests/report/web_fixtures.py``). They verify rendering, keyboard /
-API wiring and historical smoke2-buggy display compatibility — they are NOT
-live-model or real-product end-to-end acceptance evidence. Chrome missing is
-skipped with an explicit reason.
+serves the real static files in ``web/``, the real read-only
+``samples/replay-demo`` snapshot (registered as ``source="replay"``) and fake
+contract-shaped API/run fixtures (``tests/report/web_fixtures.py``). They verify
+rendering, keyboard / API wiring, real sample frames and historical
+smoke2-buggy display compatibility — they are NOT live-model or real-product
+end-to-end acceptance evidence. Chrome missing is skipped with an explicit
+reason.
 """
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import time
@@ -23,10 +26,13 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, sync_playwright
 
 from web_fixtures import (
+    MODEL_SETTINGS_STUB_JS,
+    SAMPLE_REPLAY_DIR,
     StubServer,
     StubState,
     default_analyze_result,
     prepare_smoke2_run,
+    register_replay_sample,
     report_list_entry,
     report_run_info,
     synthetic_buggy_report,
@@ -75,7 +81,7 @@ def chrome_browser() -> Iterator[Any]:
             if _is_missing_chrome_error(str(exc)):
                 pytest.skip(
                     "未找到本机真实 Google Chrome（需安装 Chrome 或设置 TAPJURY_CHROME_PATH），"
-                    "跳过 T-016 真实浏览器冒烟"
+                    "跳过 T-027 真实浏览器冒烟"
                 )
             raise
         try:
@@ -86,9 +92,16 @@ def chrome_browser() -> Iterator[Any]:
 
 @contextmanager
 def open_page(
-    browser: Any, *, width: int = 1280, height: int = 900
+    browser: Any,
+    *,
+    width: int = 1280,
+    height: int = 900,
+    reduced_motion: str | None = None,
 ) -> Iterator[tuple[Page, dict[str, list[str]]]]:
-    context = browser.new_context(viewport={"width": width, "height": height}, locale="zh-CN")
+    context_options: dict[str, Any] = {"viewport": {"width": width, "height": height}, "locale": "zh-CN"}
+    if reduced_motion:
+        context_options["reduced_motion"] = reduced_motion
+    context = browser.new_context(**context_options)
     page = context.new_page()
     page.set_default_timeout(9000)
     errors: dict[str, list[str]] = {"page": [], "console": []}
@@ -159,319 +172,523 @@ def assert_clean(errors: dict[str, list[str]], *, allow_http_errors: bool = Fals
         assert errors["console"] == [], f"console errors: {errors['console']}"
 
 
+def _site_state(*, with_replay: bool = True, with_model_files: bool = True) -> StubState:
+    state = StubState()
+    if with_model_files:
+        state.model_settings_js = MODEL_SETTINGS_STUB_JS
+        state.model_settings_css = ""
+    if with_replay:
+        register_replay_sample(state)
+    return state
+
+
+def _wait_sample_ready(page: Page) -> None:
+    page.wait_for_function(
+        "() => { const img = document.querySelector('.sample-window[data-case-id=\"N-03\"] [data-sample-img]');"
+        " return img && img.getAttribute('src') && img.complete && img.naturalWidth > 0; }",
+        timeout=8000,
+    )
+
+
 # ---------------------------------------------------------------------------
-# Website
+# Website v2
 # ---------------------------------------------------------------------------
 
 
-def test_site_home_health_capabilities_hosts_and_empty_replay_real_chrome(
-    chrome_browser: Any, tmp_path: Path
+def test_site_v2_hero_interactive_immediately_and_decoration_non_interactive_real_chrome(
+    chrome_browser: Any,
 ) -> None:
-    state = StubState()
+    state = _site_state()
     with StubServer(state) as srv:
-        with open_page(chrome_browser) as (page, errors):
+        with open_page(chrome_browser, width=1440, height=900) as (page, errors):
             page.goto(srv.url("/"), wait_until="domcontentloaded")
-            page.wait_for_selector("#connection-status[data-state='connected']")
-            assert page.locator("#connection-status").inner_text().startswith("本机执行器已连接")
-            assert page.locator("#hero-title").inner_text() == "看 AI 用户亲手试用你的产品。"
-            assert page.locator("#site-nav a.external-link").get_attribute("href") == (
-                "https://github.com/jerrystark7/TapJury"
+            assert page.locator("#hero-title").inner_text() == "看看 AI 用户在哪一步卡住。"
+            lede = _normalize(page.locator(".hero-lede").inner_text())
+            assert "让 AI 用户各自打开浏览器试用" in lede
+            assert page.locator("#url-input").get_attribute("placeholder") == "粘贴你有权测试的网址"
+            assert _normalize(page.locator(".url-label").inner_text()) == "测试网址"
+            assert page.locator("#user-count").input_value() == "3"
+            assert _normalize(page.locator("#plan-count-line").inner_text()) == "计划让 3 名 AI 用户试用"
+            assert _normalize(page.locator("#start-button").inner_text()) == "开始测试"
+            assert "看真实回放" in page.locator("#replay-button").inner_text()
+            assert _normalize(page.locator("#options-panel summary").inner_text()) == "测试范围"
+            model_button = _normalize(page.locator("#tj-model-settings-open").inner_text())
+            assert "模型设置" in model_button
+            assert "待配置" in model_button or "本次已就绪" in model_button or "需处理" in model_button
+            # Decoration layer never intercepts pointers or screen readers.
+            layer_info = page.evaluate(
+                "() => { const el = document.querySelector('#tj-demo-layer');"
+                " const cs = getComputedStyle(el); return {pe: cs.pointerEvents, aria: el.getAttribute('aria-hidden')}; }"
             )
-            assert page.locator("#site-nav a.external-link").get_attribute("target") == "_blank"
-            assert page.locator("#site-nav a[href='/site/docs.html']").count() == 1
-            logo = page.locator("header .brand-link img")
-            assert logo.evaluate("img => img.complete && img.naturalWidth > 0")
-            assert page.locator("link[rel='icon']").get_attribute("href") == "/assets/brand/favicon.svg"
-
-            page.wait_for_selector("#capabilities-list .capability-row")
-            caps_text = _normalize(page.locator("#capabilities-list").inner_text())
-            assert "桌面 App" in caps_text and "阻塞" in caps_text
-            assert "Android 真机" in caps_text and "iOS 真机" in caps_text
-            assert caps_text.count("未验证") >= 2
-            assert page.locator("#capabilities-list .status-ready").count() == 0
-            assert "freefall" in caps_text and "appium" in caps_text
-
-            # Host tabs switch panels; verification state stays truthful.
-            page.locator("#host-tab-claude-code").click()
-            assert page.locator("#host-panel-claude-code").is_visible()
-            assert "尚未实测" in page.locator("#host-panel-claude-code").inner_text()
-            page.locator("#host-tab-deepseek-harness").click()
-            assert "尚未实测" in page.locator("#host-panel-deepseek-harness").inner_text()
-            assert ".agents/skills/tapjury/SKILL.md" in page.locator("#host-panel-deepseek-harness").inner_text()
-            page.locator("#host-tab-codex").click()
-            assert page.locator("#host-panel-codex").is_visible()
-            assert "尚未实测" in page.locator("#host-panel-codex").inner_text()
-
-            # No replay data: clicking replay explains and does not navigate.
-            page.locator("#replay-button").click()
-            page.wait_for_function(
-                "() => document.querySelector('#replay-status').textContent.includes('还没有可回放的真实运行记录')"
+            assert layer_info == {"pe": "none", "aria": "true"}
+            # The input is directly hittable and accepts text while the demo is still running.
+            hit = page.evaluate(
+                "() => { const input = document.querySelector('#url-input');"
+                " const r = input.getBoundingClientRect(); const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);"
+                " return el === input || (el && el.closest && el.closest('.url-field') !== null); }"
             )
-            assert "/live/" not in page.url
-            assert "还没有已完成的真实运行" in page.locator("#real-case-content").inner_text()
-            assert page.locator("#replay-label").is_hidden()
-            assert_clean(errors)
-
-            # Docs page is a real local destination.
-            page.goto(srv.url("/site/docs.html"), wait_until="domcontentloaded")
-            assert page.locator("h1").inner_text() == "TapJury 本地文档"
-            assert page.locator("#host-claude-code").count() == 1
-            assert page.locator("#privacy").count() == 1
-            assert_clean(errors)
-
-
-def test_site_replay_preference_and_real_case_narrative_real_chrome(
-    chrome_browser: Any, tmp_path: Path
-) -> None:
-    state = StubState()
-    buggy = synthetic_buggy_report()
-    buggy_dir = write_run_fixture(tmp_path, buggy)
-    register_run(state, buggy, buggy_dir, source="run", has_live=True, has_report=True)
-    replay = synthetic_good_report()
-    replay["run_id"] = "r-replay-demo"
-    replay["report_id"] = "rep-r-replay-demo"
-    replay_dir = write_run_fixture(tmp_path, replay)
-    register_run(state, replay, replay_dir, source="replay", has_live=True, has_report=True)
-    with StubServer(state) as srv:
-        with open_page(chrome_browser) as (page, errors):
-            page.goto(srv.url("/"), wait_until="domcontentloaded")
-            page.wait_for_selector("#replay-label:not([hidden])")
-            assert page.locator("#replay-label").inner_text() == "回放"
-            replay_status = _normalize(page.locator("#replay-status").inner_text())
-            assert "真实回放" in replay_status and "非实时" in replay_status
-            assert "r-replay-demo" in replay_status
-
-            # Real case narrative picks the completed real run and links /report/<id>.
-            page.wait_for_selector("#real-case-content .case-narrative-frames img")
-            narrative = _normalize(page.locator("#real-case-content").inner_text())
-            assert "打开完整报告" in narrative
-            assert "步骤快照" in narrative
-            assert "北门 → 东门" in narrative
-            report_link = page.locator("#real-case-content a[href='/report/r-buggy']").first
-            assert report_link.count() == 1
-            frame_srcs = page.locator("#real-case-content .case-narrative-frames img").evaluate_all(
-                "imgs => imgs.map(img => img.getAttribute('src'))"
-            )
-            assert frame_srcs == [
-                "/runs/r-buggy/evidence/N-03/step-0003.png",
-                "/runs/r-buggy/evidence/N-03/step-0006.png",
-            ]
-            page.wait_for_function(
-                "() => [...document.querySelectorAll('#real-case-content img')].every(i => i.complete && i.naturalWidth > 0)"
-            )
-            page.locator("#replay-button").click()
-            page.wait_for_url(lambda url: "/live/r-replay-demo" in url and "replay=1" in url)
-            assert "回放" in page.locator("#live-stub").inner_text()
-            assert_clean(errors)
-
-
-
-def test_site_replay_falls_back_to_completed_real_run_real_chrome(
-    chrome_browser: Any, tmp_path: Path
-) -> None:
-    state = StubState()
-    buggy = synthetic_buggy_report()
-    buggy_dir = write_run_fixture(tmp_path, buggy)
-    register_run(state, buggy, buggy_dir, source="run", status="completed", has_live=True, has_report=True)
-    with StubServer(state) as srv:
-        with open_page(chrome_browser) as (page, errors):
-            page.goto(srv.url("/"), wait_until="domcontentloaded")
-            page.wait_for_selector("#replay-label:not([hidden])")
-            assert page.locator("#replay-label").inner_text() == "回放"
-            status = _normalize(page.locator("#replay-status").inner_text())
-            assert "r-buggy" in status and "真实回放（已结束运行）" in status
-            page.locator("#replay-button").click()
-            page.wait_for_url(lambda url: "/live/r-buggy" in url and "replay=1" in url)
-            assert "回放" in page.locator("#live-stub").inner_text()
-            assert_clean(errors)
-
-
-def test_site_analyze_edit_plan_and_confirm_run_real_chrome(
-    chrome_browser: Any, tmp_path: Path
-) -> None:
-    state = StubState()
-    with StubServer(state) as srv:
-        with open_page(chrome_browser) as (page, errors):
-            page.goto(srv.url("/"), wait_until="domcontentloaded")
-            page.wait_for_selector("#connection-status[data-state='connected']")
+            assert hit is True
+            assert page.locator("#hero-demo").get_attribute("data-demo-state") == "running"
             page.locator("#url-input").fill("http://127.0.0.1:8765/")
-            page.locator("#user-count").select_option("3")
+            assert page.locator("#url-input").input_value() == "http://127.0.0.1:8765/"
+            # Focusing/typing immediately collapses decoration and pauses the sample.
+            page.wait_for_function("() => document.querySelector('#tj-demo-layer').hidden === true")
+            page.wait_for_function("() => document.querySelector('#hero-demo').dataset.demoState === 'sample'")
+            assert page.locator("#hero-title").inner_text() == "看看 AI 用户在哪一步卡住。"
+            # Count select updates subcopy immediately, including 5.
+            page.locator("#user-count").select_option("5")
+            assert _normalize(page.locator("#plan-count-line").inner_text()) == "计划让 5 名 AI 用户试用"
+            page.locator("#user-count").select_option("1")
+            assert _normalize(page.locator("#plan-count-line").inner_text()) == "计划让 1 名 AI 用户试用"
+            assert state.find_requests("POST", "/api/analyze") == []
+            assert state.find_requests("POST", "/api/runs") == []
+            assert_clean(errors)
+
+
+def test_site_v2_demo_controls_sample_frames_and_error_state_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            assert page.locator("#demo-mode-badge").is_visible()
+            assert _normalize(page.locator("#demo-mode-badge").inner_text()) == "设计演示"
+            assert page.locator("#hero-demo").get_attribute("data-demo-state") == "running"
+            page.wait_for_selector("#demo-skip")
+            page.locator("#demo-skip").click()
+            assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
+            assert page.locator("#demo-mode-badge").is_hidden()
+            assert "样例回放 · 本地笔记" in page.locator("#sample-title").inner_text()
+            assert _normalize(page.locator("#sample-quality-badge").inner_text()) == "步骤快照"
+            _wait_sample_ready(page)
+            srcs = page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
+            assert srcs == [
+                "/runs/t019-replay-source4/evidence/N-01/step-0004.png",
+                "/runs/t019-replay-source4/evidence/N-02/step-0003.png",
+                "/runs/t019-replay-source4/evidence/N-03/step-0002.png",
+            ]
+            dims = page.locator("[data-sample-img]").evaluate_all(
+                "imgs => imgs.map(i => [i.complete, i.naturalWidth, i.naturalHeight])"
+            )
+            assert all(d == [True, 1280, 800] for d in dims), dims
+            assert all("步骤快照" in t for t in page.locator(".window-step").all_inner_texts())
+            assert "点击「保存」" in page.locator(".window-step").first.inner_text()
+            # Old events have no moves: only the real landing point is drawn, never a path.
+            ptr_info = page.locator('.sample-window[data-case-id="N-03"] [data-landing="N-03"]').evaluate(
+                "el => ({hidden: el.hidden, left: el.style.left, top: el.style.top, kind: el.dataset.kind, snap: el.dataset.snapshot})"
+            )
+            assert ptr_info["hidden"] is False and ptr_info["snap"] == "1" and ptr_info["kind"] == "hit"
+            assert ptr_info["left"].startswith("37.9") and ptr_info["top"].startswith("70.8")
+            assert page.locator(".sample-window[data-built='true']").count() == 3
+            # Scrub/step through real events: scrubbing to 0 shows step-0000 and no landing pointer.
+            page.locator("#sample-scrub").evaluate(
+                "el => { el.value = '0'; el.dispatchEvent(new Event('input', {bubbles: true})); }"
+            )
+            page.wait_for_function(
+                "() => document.querySelector('.sample-window[data-case-id=\"N-03\"] [data-sample-img]').getAttribute('src').endsWith('/evidence/N-03/step-0000.png')"
+            )
+            assert page.locator('.sample-window[data-case-id="N-03"] [data-landing="N-03"]').is_hidden()
+            # Replay controls never overlap; rapid clicks stay error-free.
+            page.locator("#demo-replay").click()
+            assert page.locator("#hero-demo").get_attribute("data-demo-state") == "running"
+            assert page.locator("#tj-demo-layer").is_visible()
+            page.locator("#demo-skip").click()
+            page.locator("#sample-replay").click()
+            page.wait_for_timeout(150)
+            page.locator("#sample-toggle").click()
+            page.locator("#sample-replay").click()
+            page.locator("#demo-replay").click()
+            page.locator("#demo-skip").click()
+            assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
+            assert state.find_requests("POST", "/api/analyze") == []
+            assert state.find_requests("POST", "/api/runs") == []
+            assert_clean(errors)
+
+
+def test_site_v2_sample_unavailable_never_uses_visitor_run_real_chrome(
+    chrome_browser: Any, tmp_path: Path
+) -> None:
+    state = _site_state(with_replay=False)
+    buggy = synthetic_buggy_report()
+    run_dir = write_run_fixture(tmp_path, buggy)
+    register_run(state, buggy, run_dir, source="run", has_report=True, has_live=True)
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_selector("#sample-error:not([hidden])")
+            error_text = _normalize(page.locator("#sample-error").inner_text())
+            assert "样例暂不可用" in error_text and "重试" in error_text
+            # No visitor-run evidence was fetched for the homepage sample.
+            requested = [item["path"] for item in state.requests]
+            assert not any("r-buggy" in path for path in requested), requested
+            # Form remains usable and no analyze/run was triggered.
+            page.locator("#url-input").fill("http://127.0.0.1:8765/")
+            page.locator("#user-count").select_option("4")
+            assert _normalize(page.locator("#plan-count-line").inner_text()) == "计划让 4 名 AI 用户试用"
+            assert state.find_requests("POST", "/api/analyze") == []
+            # Retry recovers once the fixed sample is available.
+            register_replay_sample(state)
+            page.locator("#sample-retry").click()
+            _wait_sample_ready(page)
+            assert page.locator("#sample-error").is_hidden()
+            assert "样例回放 · 本地笔记" in page.locator("#sample-title").inner_text()
+            assert_clean(errors)
+
+
+def test_site_v2_focus_pauses_sample_and_reduced_motion_shows_final_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1280, height=800) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.locator("#demo-skip").click()
+            _wait_sample_ready(page)
+            page.locator("#sample-replay").click()
+            page.wait_for_timeout(150)
+            assert _normalize(page.locator("#sample-toggle").inner_text()) == "暂停"
+            page.locator("#url-input").focus()
+            page.locator("#url-input").type("http://127.0.0.1:8765/")
+            assert _normalize(page.locator("#sample-toggle").inner_text()) in ("继续", "重看")
+            frame_before = page.locator('.sample-window[data-case-id="N-03"] [data-sample-img]').get_attribute("src")
+            scrub_before = page.locator("#sample-scrub").input_value()
+            page.wait_for_timeout(350)
+            assert page.locator('.sample-window[data-case-id="N-03"] [data-sample-img]').get_attribute("src") == frame_before
+            assert page.locator("#sample-scrub").input_value() == scrub_before
+            assert page.locator("#url-input").input_value() == "http://127.0.0.1:8765/"
+            assert page.locator("#tj-demo-layer").is_hidden()
+            assert_clean(errors)
+
+        with open_page(chrome_browser, width=1440, height=900, reduced_motion="reduce") as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_function("() => document.querySelector('#hero-demo').dataset.demoState === 'sample'")
+            assert page.locator("#tj-demo-layer").is_hidden()
+            assert page.locator("#demo-mode-badge").is_hidden()
+            _wait_sample_ready(page)
+            assert _normalize(page.locator("#sample-title").inner_text()) == "样例回放 · 本地笔记 · 3 个独立浏览器"
+            # No autoplay under reduced motion; manual step/scrub controls remain.
+            assert _normalize(page.locator("#sample-toggle").inner_text()) == "继续"
+            src_before = page.locator('.sample-window[data-case-id="N-03"] [data-sample-img]').get_attribute("src")
+            page.wait_for_timeout(300)
+            assert page.locator('.sample-window[data-case-id="N-03"] [data-sample-img]').get_attribute("src") == src_before
+            assert page.locator("#sample-scrub").is_visible()
+            for section_id in ("evidence-north", "fix-first", "skill"):
+                assert page.locator("#" + section_id).get_attribute("data-state") == "done"
+            assert page.locator("#evidence-north .diff-annotation").first.is_visible()
+            # Manual scrubbing still works without motion.
+            page.locator("#sample-scrub").evaluate(
+                "el => { el.value = '0'; el.dispatchEvent(new Event('input', {bubbles: true})); }"
+            )
+            page.wait_for_function(
+                "() => document.querySelector('.sample-window[data-case-id=\"N-03\"] [data-sample-img]').getAttribute('src').endsWith('/evidence/N-03/step-0000.png')"
+            )
+            assert_clean(errors)
+
+
+def test_site_v2_model_settings_gating_analyze_plan_and_confirm_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1280, height=800) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_function("() => Boolean(window.TapJuryModelSettings)")
+            page.locator("#url-input").fill("http://127.0.0.1:8765/")
             page.locator("#options-panel summary").click()
             page.locator("#include-input").fill("记录今天的安排")
+            page.locator("#feature-input").fill("筛选与回看")
             page.locator("#exclude-input").fill("账号设置\n分享")
+            page.locator("#user-count").select_option("5")
+            assert _normalize(page.locator("#plan-count-line").inner_text()) == "计划让 5 名 AI 用户试用"
+
+            # Status copy reacts to the model-settings change event.
+            page.evaluate(
+                "() => window.dispatchEvent(new CustomEvent('tj-model-settings-change', {detail: {status: 'needs_attention'}}))"
+            )
+            assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "需处理"
+            page.evaluate(
+                "() => window.dispatchEvent(new CustomEvent('tj-model-settings-change', {detail: {ready: false}}))"
+            )
+            assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "待配置"
+            page.evaluate(
+                "() => window.dispatchEvent(new CustomEvent('tj-model-settings-change', {detail: {status: 'ready'}}))"
+            )
+            assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "本次已就绪"
+
+            # Model not ready: open settings with preserved-form context; no analyze/run.
+            page.evaluate("() => { window.__modelStub.ready = false; }")
+            page.locator("#start-button").click()
+            page.wait_for_function("() => window.__modelStub.opens.length === 1")
+            opened = page.evaluate("() => window.__modelStub.opens[0]")
+            assert opened == {
+                "reason": "need-model",
+                "context": "返回网页测试 · 已保留网址、目标和 5 人设置",
+            }
+            assert state.find_requests("POST", "/api/analyze") == []
+            assert state.find_requests("POST", "/api/runs") == []
+            assert page.locator("#url-input").input_value() == "http://127.0.0.1:8765/"
+            assert page.locator("#user-count").input_value() == "5"
+            assert page.locator("#include-input").input_value() == "记录今天的安排"
+            assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "待配置"
+            assert "尚未开始" in page.locator("#analyze-status").inner_text()
+
+            # Ready: analyze includes model_config; preview shows must/users/estimated usage.
+            page.evaluate("() => { window.__modelStub.ready = true; }")
             page.locator("#start-button").click()
             page.wait_for_selector("#plan-preview:not([hidden])")
-
             analyze_reqs = state.find_requests("POST", "/api/analyze")
             assert len(analyze_reqs) == 1
-            assert analyze_reqs[0]["body"] == {
-                "url": "http://127.0.0.1:8765/",
-                "user_count": 3,
-                "include": ["记录今天的安排"],
-                "exclude": ["账号设置", "分享"],
-                "app": None,
-            }
+            body = analyze_reqs[0]["body"]
+            assert body["url"] == "http://127.0.0.1:8765/"
+            assert body["user_count"] == 5
+            assert body["include"] == ["记录今天的安排", "筛选与回看"]
+            assert body["exclude"] == ["账号设置", "分享"]
+            assert body["app"] is None
+            assert body["model_config"] == {"deepseek": {"model": "deepseek-chat", "api_key": "test-key"}}
+            assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "本次已就绪"
             plan_text = _normalize(page.locator("#plan-preview").inner_text())
+            assert "计划让 5 名 AI 用户试用" in plan_text
             assert "已选必测 3 项" in plan_text
-            assert "本地笔记" in plan_text
-            assert "小禾" in plan_text and "阿迅" in plan_text and "小岚" in plan_text
+            assert "小禾" in plan_text and "安安" in plan_text
             assert "A-01" in plan_text and "A-04" in plan_text
-            assert page.locator("#plan-cases .case-include").count() == 3
-            assert page.locator("#plan-explore .case-promote").count() == 1
-
-            # Exclude one auto plan case, promote the explore case, add a custom case.
-            page.locator("#plan-cases .case-include[data-case-id='A-01']").uncheck()
-            page.locator("#plan-explore .case-promote[data-case-id='A-04']").check()
-            page.locator(".add-case-panel summary").click()
-            page.locator("#new-case-title").fill("筛选后仍显示匹配项")
-            page.locator("#new-case-goal").fill("选择分类后查看结果，再清除筛选")
-            page.locator("#new-case-user").select_option("U2")
-            page.locator("#new-case-pass").fill("选择分类后只显示匹配条目")
-            page.locator("#new-case-fail").fill("筛选后显示不匹配条目")
-            page.locator("#new-case-blocked").fill("无法打开筛选控件")
-            page.locator("#add-case-button").click()
-            page.wait_for_function(
-                "() => document.querySelector('#plan-cases').textContent.includes('筛选后仍显示匹配项')"
-            )
-            assert "A-05" in page.locator("#plan-cases").inner_text()
-            assert "A-01" in page.locator("#plan-explore").inner_text() or True
+            assert "预计用量" in plan_text
+            assert "金额暂无法估算" in plan_text
+            assert "本地隔离 Chrome" in page.locator("#plan-mode").inner_text()
+            assert "DeepSeek" in page.locator("#plan-mode").inner_text()
+            # Secret never rendered into the page.
+            assert "test-key" not in page.locator("body").inner_text()
 
             page.locator("#confirm-run-button").click()
             page.wait_for_url(lambda url: "/live/r-new-1" in url)
             assert "run_id=r-new-1" in page.locator("#live-stub").inner_text()
             run_reqs = state.find_requests("POST", "/api/runs")
             assert len(run_reqs) == 1
+            assert run_reqs[0]["body"]["model_config"] == {
+                "deepseek": {"model": "deepseek-chat", "api_key": "test-key"}
+            }
             plan = run_reqs[0]["body"]["plan"]
             assert plan["target"]["entry"] == "http://127.0.0.1:8765/"
-            assert len(plan["users"]) == 3
-            cases_by_id = {case["case_id"]: case for case in plan["cases"]}
-            assert "A-01" not in cases_by_id  # excluded
-            assert cases_by_id["A-02"]["scope"] == "must"
-            assert cases_by_id["A-03"]["scope"] == "must"
-            assert cases_by_id["A-04"]["scope"] == "must"  # promoted explore
-            assert cases_by_id["A-05"]["scope"] == "must"
-            assert cases_by_id["A-05"]["title"] == "筛选后仍显示匹配项"
-            assert cases_by_id["A-05"]["user_id"] == "U2"
+            assert len(plan["users"]) == 5
             assert_clean(errors)
 
 
-def test_site_error_states_credentials_503_403_and_retry_real_chrome(
-    chrome_browser: Any, tmp_path: Path
+def test_site_v2_graceful_degradation_without_model_settings_real_chrome(
+    chrome_browser: Any,
 ) -> None:
-    state = StubState()
+    state = _site_state(with_model_files=False)
     with StubServer(state) as srv:
-        with open_page(chrome_browser) as (page, errors):
+        with open_page(chrome_browser, width=1280, height=800) as (page, errors):
             page.goto(srv.url("/"), wait_until="domcontentloaded")
-            page.wait_for_selector("#connection-status[data-state='connected']")
-
-            # Credentials in URL are rejected locally, never sent and never echoed.
-            page.locator("#url-input").fill("http://alice:secretpass@127.0.0.1:8765/")
+            _wait_sample_ready(page)
+            page.locator("#demo-skip").click()
+            # Model settings module is absent: page still works; note explains the gap.
+            page.locator("#tj-model-settings-open").click()
+            page.wait_for_selector("#model-settings-note:not([hidden])")
+            note = _normalize(page.locator("#model-settings-note").inner_text())
+            assert "model-settings.js" in note
+            page.locator("#url-input").fill("http://127.0.0.1:8765/")
+            page.locator("#user-count").select_option("2")
+            assert _normalize(page.locator("#plan-count-line").inner_text()) == "计划让 2 名 AI 用户试用"
             page.locator("#start-button").click()
-            page.wait_for_selector("#analyze-error:not([hidden])")
-            error_text = _normalize(page.locator("#analyze-error").inner_text())
-            assert "凭据" in error_text
-            assert "secretpass" not in page.locator("#analyze-error").inner_text()
+            page.wait_for_function(
+                "() => document.querySelector('#analyze-status').textContent.includes('尚未开始')"
+            )
             assert state.find_requests("POST", "/api/analyze") == []
-            assert page.locator("#url-input").input_value() == "http://alice:secretpass@127.0.0.1:8765/"
-
-            # 503 model unavailable: reason shown, input preserved, retry works.
-            state.analyze_error = (503, {"error": "模型不可用：未配置模型端点", "code": "model_unavailable"})
-            page.locator("#url-input").fill("http://127.0.0.1:8765/")
-            page.locator("#start-button").click()
-            page.wait_for_function(
-                "() => document.querySelector('#analyze-error').textContent.includes('模型不可用')"
-            )
-            assert "未配置模型端点" in page.locator("#analyze-error").inner_text()
+            assert state.find_requests("POST", "/api/runs") == []
             assert page.locator("#url-input").input_value() == "http://127.0.0.1:8765/"
-            assert page.locator("#retry-analyze-button").count() == 1
-            assert len(state.find_requests("POST", "/api/analyze")) == 1
-
-            state.analyze_error = None
-            page.locator("#retry-analyze-button").click()
-            page.wait_for_selector("#plan-preview:not([hidden])")
-            assert len(state.find_requests("POST", "/api/analyze")) == 2
-
-            # 403 remote URL: clear reason + authorization hint, keep input.
-            state.analyze_error = (403, {"error": "目标未授权：仅允许本机回环地址", "code": "forbidden"})
-            page.locator("#url-input").fill("https://example.test/")
-            page.locator("#start-button").click()
-            page.wait_for_function(
-                "() => document.querySelector('#analyze-error').textContent.includes('目标未获授权')"
-            )
-            error403 = _normalize(page.locator("#analyze-error").inner_text())
-            assert "仅允许本机回环地址" in error403
-            assert "授权" in error403
-            assert page.locator("#url-input").input_value() == "https://example.test/"
-
-            # 422 planning failure is also shown with reason + retry.
-            state.analyze_error = (422, {"error": "规划失败：输出未通过计划校验", "code": "plan_invalid"})
-            page.locator("#url-input").fill("http://127.0.0.1:8765/")
-            page.locator("#start-button").click()
-            page.wait_for_function(
-                "() => document.querySelector('#analyze-error').textContent.includes('规划失败')"
-            )
-            assert "输出未通过计划校验" in page.locator("#analyze-error").inner_text()
-            assert page.locator("#retry-analyze-button").count() == 1
-            assert page.locator("#url-input").input_value() == "http://127.0.0.1:8765/"
+            assert page.locator("#user-count").input_value() == "2"
+            assert "样例回放" in page.locator("#sample-title").inner_text()
             assert_clean(errors, allow_http_errors=True)
 
 
-def test_site_capability_fetch_failure_never_fakes_ready_real_chrome(
-    chrome_browser: Any, tmp_path: Path
+def test_site_v2_viewports_no_overflow_and_mobile_thumb_selection_real_chrome(
+    chrome_browser: Any,
 ) -> None:
-    state = StubState()
-    state.capabilities_status = 503
-    state.capabilities_body = {"error": "设备能力服务不可用", "code": "unavailable"}
-    with StubServer(state) as srv:
-        with open_page(chrome_browser) as (page, errors):
-            page.goto(srv.url("/"), wait_until="domcontentloaded")
-            page.wait_for_selector("#capabilities-list .capability-row")
-            text = _normalize(page.locator("#capabilities-list").inner_text())
-            assert "未能读取本机设备能力" in text
-            assert page.locator("#capabilities-list .status-ready").count() == 0
-            assert page.locator("#capabilities-list .capability-row[data-status='not_verified']").count() == 3
-            page.locator("#mode-app").click()
-            assert page.locator("#app-panel").is_visible()
-            assert "未能读取本机设备能力" in page.locator("#app-capabilities").inner_text()
-            assert_clean(errors, allow_http_errors=True)
-
-
-def test_site_mobile_layout_and_menu_real_chrome(chrome_browser: Any, tmp_path: Path) -> None:
-    state = StubState()
+    state = _site_state()
     with StubServer(state) as srv:
         for width, height in ((1440, 900), (1280, 800)):
-            with open_page(chrome_browser, width=width, height=height) as (page, errors):
+            with open_page(chrome_browser, width=width, height=height, reduced_motion="reduce") as (page, errors):
                 page.goto(srv.url("/"), wait_until="domcontentloaded")
-                page.wait_for_selector("#connection-status[data-state='connected']")
-                page.wait_for_selector("#capabilities-list .capability-row")
+                _wait_sample_ready(page)
                 metrics = page.evaluate(
                     "() => ({scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth})"
                 )
                 assert metrics["scrollWidth"] <= metrics["innerWidth"] + 1, metrics
-                assert not page.locator("#mobile-menu-button").is_visible()
+                assert page.locator(".sample-window:visible").count() == 3
+                assert page.locator("#mobile-thumbs").is_hidden()
+                assert page.locator("#mobile-menu-button").is_hidden()
                 assert page.locator("#site-nav").is_visible()
+                # Desktop layout roughly matches the dimension table (three equal windows aligned on top).
+                tops = page.locator(".sample-window").evaluate_all(
+                    "els => els.map(el => Math.round(el.getBoundingClientRect().top))"
+                )
+                assert len(set(tops)) == 1, tops
+                widths = page.locator(".sample-window").evaluate_all(
+                    "els => els.map(el => Math.round(el.getBoundingClientRect().width))"
+                )
+                assert max(widths) - min(widths) <= 1, widths
                 assert_clean(errors)
+
         for width, height in ((390, 844), (320, 700)):
-            with open_page(chrome_browser, width=width, height=height) as (page, errors):
+            with open_page(chrome_browser, width=width, height=height, reduced_motion="reduce") as (page, errors):
                 page.goto(srv.url("/"), wait_until="domcontentloaded")
-                page.wait_for_selector("#connection-status[data-state='connected']")
-                page.wait_for_selector("#capabilities-list .capability-row")
+                _wait_sample_ready(page)
                 metrics = page.evaluate(
                     "() => ({scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth})"
                 )
                 assert metrics["scrollWidth"] <= metrics["innerWidth"] + 1, metrics
                 assert page.locator("#mobile-menu-button").is_visible()
-                assert not page.locator("#site-nav").is_visible()
+                assert page.locator("#site-nav").is_hidden()
                 page.locator("#mobile-menu-button").click()
                 assert page.locator("#site-nav").is_visible()
-                assert page.locator("#mobile-menu-button").get_attribute("aria-expanded") == "true"
                 page.keyboard.press("Escape")
-                assert not page.locator("#site-nav").is_visible()
+                assert page.locator("#site-nav").is_hidden()
+                assert page.locator(".sample-window:visible").count() == 1
+                assert page.locator('.sample-window[data-mobile-active="true"]').get_attribute("data-case-id") == "N-03"
+                assert page.locator("#mobile-thumbs").is_visible()
+                assert page.locator(".mobile-thumb").count() == 3
+                thumbs = page.locator(".mobile-thumb img").evaluate_all(
+                    "imgs => imgs.map(i => [i.complete, i.naturalWidth])"
+                )
+                assert all(w > 0 for _, w in thumbs), thumbs
+                page.locator('.mobile-thumb[data-thumb-slot="1"]').click()
+                assert page.locator('.sample-window[data-mobile-active="true"]').get_attribute("data-case-id") == "N-01"
+                assert page.locator('.mobile-thumb[data-thumb-slot="1"]').get_attribute("aria-selected") == "true"
+                assert page.locator('.sample-window[data-case-id="N-01"] .window-name').is_visible()
+                assert "正在查看" in page.locator('.mobile-thumb[data-thumb-slot="1"]').inner_text()
+                assert "正在查看" not in page.locator('.mobile-thumb[data-thumb-slot="3"]').inner_text()
+                start_box = page.locator("#start-button").bounding_box()
+                assert start_box and start_box["height"] >= 44
                 assert page.locator("#url-input").is_visible()
-                assert page.locator("#start-button").is_visible()
-                box = page.locator("#start-button").bounding_box()
-                assert box and box["height"] >= 44
                 assert_clean(errors)
+
+
+def test_site_v2_scroll_sections_final_states_evidence_and_issue_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            page.locator("#demo-skip").click()
+
+            # Section 1: real evidence frames side by side, annotations toggle, original links.
+            page.locator("#evidence-north").scroll_into_view_if_needed()
+            page.wait_for_function("() => document.querySelector('#evidence-north').dataset.state === 'done'")
+            assert page.locator("#evidence-north").get_attribute("data-play-count") == "1"
+            ev_srcs = page.locator("#evidence-north [data-evidence-img]").evaluate_all(
+                "imgs => imgs.map(i => i.getAttribute('src'))"
+            )
+            assert "samples/replay-demo/evidence/N-03/step-0002.png" in [
+                img.get_attribute("data-sample-path") for img in page.locator("#evidence-north [data-evidence-img]").all()
+            ]
+            assert ev_srcs[0] == "/runs/t019-replay-source4/evidence/N-03/step-0002.png"
+            assert ev_srcs[1] == "/runs/t019-replay-source4/evidence/N-03/step-0014.png"
+            page.wait_for_function(
+                "() => [...document.querySelectorAll('#evidence-north [data-evidence-img]')].every(i => i.complete && i.naturalWidth === 1280 && i.naturalHeight === 800)"
+            )
+            orig_hrefs = page.locator("#evidence-north a[data-evidence-original]").evaluate_all(
+                "links => links.map(a => a.getAttribute('href'))"
+            )
+            assert orig_hrefs == [
+                "/runs/t019-replay-source4/evidence/N-03/step-0002.png",
+                "/runs/t019-replay-source4/evidence/N-03/step-0014.png",
+            ]
+            cap_text = _normalize(page.locator("#evidence-compare").inner_text())
+            assert "保存后" in cap_text and "重开后" in cap_text
+            assert "北门" in page.locator(".diff-tag").first.inner_text()
+            assert "东门" in page.locator(".diff-tag").nth(1).inner_text()
+            assert page.locator("#evidence-compare .diff-annotation").first.is_visible()
+            page.locator("#evidence-annotations-toggle").click()
+            assert page.locator("#evidence-annotations-toggle").get_attribute("aria-pressed") == "true"
+            assert _normalize(page.locator("#evidence-annotations-toggle").inner_text()) == "显示标注"
+            assert page.locator("#evidence-compare .diff-annotation").first.is_hidden()
+            page.locator("#evidence-annotations-toggle").click()
+            assert page.locator("#evidence-compare .diff-annotation").first.is_visible()
+            # Returning to the section keeps the state and never replays.
+            page.evaluate("() => window.scrollTo(0, 0)")
+            page.wait_for_timeout(150)
+            page.locator("#evidence-north").scroll_into_view_if_needed()
+            page.wait_for_timeout(150)
+            assert page.locator("#evidence-north").get_attribute("data-play-count") == "1"
+            assert page.locator("#evidence-north").get_attribute("data-state") == "done"
+
+            # Section 2: P0 row, expandable details, real evidence thumbs, no auto-check.
+            page.locator("#fix-first").scroll_into_view_if_needed()
+            page.wait_for_function("() => document.querySelector('#fix-first').dataset.state === 'done'")
+            row_text = _normalize(page.locator("#p0-row").inner_text())
+            assert "P0" in row_text
+            assert "保存成功后重开，修改丢失" in row_text
+            assert "影响 1 人" in row_text
+            assert "展开" in row_text
+            assert page.locator("#issue-detail").is_hidden()
+            assert page.locator("#example-handle-checkbox").is_disabled()
+            assert page.locator("#example-handle-checkbox").is_checked() is False
+            page.wait_for_function(
+                "() => [...document.querySelectorAll('#evidence-tag img')].every(i => i.complete && i.naturalWidth === 1280)"
+            )
+            page.locator("#issue-toggle").click()
+            assert page.locator("#issue-detail").is_visible()
+            assert page.locator("#issue-toggle").get_attribute("aria-expanded") == "true"
+            detail_text = _normalize(page.locator("#issue-detail").inner_text())
+            for word in ("预期", "实际", "复现", "建议", "原证据", "查看复测方法", "示例只读，不代勾选"):
+                assert word in detail_text, word
+            assert "周六在北门集合" in detail_text and "周六在东门集合" in detail_text
+            assert page.locator("#issue-detail a[data-evidence-original]").count() == 2
+            assert page.locator("#example-handle-checkbox").is_checked() is False
+            page.locator("#retest-method summary").click()
+            assert "相同 case_id" in page.locator("#retest-method").inner_text()
+
+            # Section 3: schematic message, live/report/retest entries, truthful hosts, footer.
+            page.locator("#skill").scroll_into_view_if_needed()
+            page.wait_for_function("() => document.querySelector('#skill').dataset.state === 'done'")
+            agent_text = _normalize(page.locator("#skill").inner_text())
+            assert "调用示意" in agent_text
+            assert _normalize(page.locator("#schematic-message-text").inner_text()) == "测试这个网页"
+            assert "不会执行真实命令" in agent_text
+            assert page.locator("#sample-live-link").get_attribute("href") == "/live/t019-replay-source4?replay=1"
+            assert page.locator("#sample-report-link").get_attribute("href") == "/report/t019-replay-source4"
+            assert page.locator("#sample-retest-link").get_attribute("href") == "/report/t019-replay-source4#issues-section"
+            hosts_text = _normalize(page.locator("#host-notes").inner_text())
+            assert "Codex" in hosts_text and "Claude Code" in hosts_text and "DeepSeek Harness" in hosts_text
+            assert "尚未实测/未验收" in hosts_text
+            assert page.locator("footer a[href='/site/docs.html']").count() >= 1
+            assert page.locator("footer a[href='/site/docs.html#privacy']").count() == 1
+            assert page.locator("footer a[href='https://github.com/jerrystark7/TapJury']").count() == 1
+            assert_clean(errors)
+
+
+def test_site_v2_fast_scroll_and_background_pause_real_chrome(chrome_browser: Any) -> None:
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1280, height=800) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            page.locator("#demo-skip").click()
+            # Fast-scroll past every narrative section: no scroll hijack, sections end readable.
+            page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+            page.wait_for_timeout(300)
+            for section_id in ("evidence-north", "fix-first", "skill"):
+                assert page.locator("#" + section_id).get_attribute("data-state") == "done"
+            page.evaluate("() => window.scrollTo(0, 0)")
+            page.wait_for_timeout(200)
+            # Returning to top does not replay the hero build demo.
+            assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
+            assert page.locator("#tj-demo-layer").is_hidden()
+            # Backgrounding the tab pauses sample playback instead of letting it run on.
+            page.locator("#sample-replay").click()
+            page.wait_for_timeout(120)
+            assert _normalize(page.locator("#sample-toggle").inner_text()) == "暂停"
+            page.evaluate(
+                "() => { Object.defineProperty(document, 'hidden', {value: true, configurable: true});"
+                " Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});"
+                " document.dispatchEvent(new Event('visibilitychange')); }"
+            )
+            page.wait_for_timeout(120)
+            assert _normalize(page.locator("#sample-toggle").inner_text()) in ("继续", "重看")
+            assert_clean(errors)
 
 
 # ---------------------------------------------------------------------------
@@ -943,3 +1160,69 @@ def test_report_mobile_layout_stacks_frames_and_no_overflow_real_chrome(
                 assert retest_box and retest_box["height"] >= 44
                 assert page.locator("#report-conclusion").inner_text().startswith("先修 1 项")
                 assert_clean(errors)
+
+
+def test_report_runtime_mode_and_execution_location_real_chrome(
+    chrome_browser: Any, tmp_path: Path
+) -> None:
+    state = StubState()
+    deepseek_report = synthetic_buggy_report()
+    deepseek_report["run_id"] = "r-runtime-deepseek"
+    deepseek_report["report_id"] = "rep-r-runtime-deepseek"
+    deepseek_report["runtime"] = {"location": "local_isolated_chrome", "model_mode": "deepseek"}
+    deepseek_dir = write_run_fixture(tmp_path, deepseek_report)
+    register_run(state, deepseek_report, deepseek_dir)
+
+    jev_report = synthetic_buggy_report()
+    jev_report["run_id"] = "r-runtime-jev"
+    jev_report["report_id"] = "rep-r-runtime-jev"
+    jev_report["model_mode"] = "deepseek+jev"
+    jev_dir = write_run_fixture(tmp_path, jev_report)
+    register_run(state, jev_report, jev_dir)
+
+    legacy_report = synthetic_buggy_report()
+    legacy_report["run_id"] = "r-runtime-legacy"
+    legacy_report["report_id"] = "rep-r-runtime-legacy"
+    legacy_dir = write_run_fixture(tmp_path, legacy_report)
+    register_run(state, legacy_report, legacy_dir)
+
+    runmeta_report = synthetic_buggy_report()
+    runmeta_report["run_id"] = "r-runtime-runmeta"
+    runmeta_report["report_id"] = "rep-r-runtime-runmeta"
+    runmeta_dir = write_run_fixture(
+        tmp_path,
+        runmeta_report,
+        run_meta_extra={"runtime": {"location": "local_isolated_chrome", "model_mode": "deepseek"}},
+    )
+    register_run(state, runmeta_report, runmeta_dir)
+
+    with StubServer(state) as srv:
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/r-runtime-deepseek"), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+            assert _normalize(page.locator("#report-runtime").inner_text()) == "本地隔离 Chrome · DeepSeek"
+            assert page.locator("#report-runtime").is_visible()
+            assert "先修 1 项" in page.locator("#report-conclusion").inner_text()
+            assert_clean(errors)
+
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/r-runtime-jev"), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+            runtime_text = _normalize(page.locator("#report-runtime").inner_text())
+            assert "DeepSeek + Jev" in runtime_text
+            assert "本地隔离 Chrome" in runtime_text
+            assert_clean(errors)
+
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/r-runtime-legacy"), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+            assert _normalize(page.locator("#report-runtime").inner_text()) == "本地隔离 Chrome"
+            assert "Jev" not in page.locator("#report-content").inner_text()
+            assert "先修 1 项" in page.locator("#report-conclusion").inner_text()
+            assert_clean(errors)
+
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/r-runtime-runmeta"), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+            assert _normalize(page.locator("#report-runtime").inner_text()) == "本地隔离 Chrome · DeepSeek"
+            assert_clean(errors)

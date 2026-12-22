@@ -47,6 +47,7 @@
     runId: null,
     report: null,
     runInfo: null,
+    runMeta: null,
     runInfoError: null,
     retests: [],
     retestsError: null,
@@ -601,6 +602,118 @@
     document.title = "报告不可用 · TapJury";
   }
 
+  function hasRuntimeFields(value) {
+    if (!value || typeof value !== "object") return false;
+    return ["runtime", "model_mode", "execution_location", "execution", "mode"].some(
+      (key) => value[key] !== undefined && value[key] !== null && value[key] !== ""
+    );
+  }
+
+  function normalizeRuntimeLocation(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const value = raw.trim();
+    const low = value.toLowerCase();
+    if (/云端|隔离云|cloud|remote/.test(low)) return "隔离云浏览器";
+    if (/已连接的本机|connected.?local|local.?browser/.test(low)) return "已连接的本机浏览器";
+    if (/本地隔离|local.?isolated|isolated.?chrome|local.?chrome|本地.*chrome|chrome/.test(low)) return "本地隔离 Chrome";
+    return value;
+  }
+
+  function runtimeKeyFor(label) {
+    return String(label || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "runtime";
+  }
+
+  function deriveRuntimeDisplay() {
+    const report = state.report && typeof state.report === "object" ? state.report : {};
+    const runMeta = state.runMeta && typeof state.runMeta === "object" ? state.runMeta : {};
+    const runInfo = state.runInfo && typeof state.runInfo === "object" ? state.runInfo : {};
+    const sources = [report, runMeta, runInfo];
+    const runtimeValues = sources
+      .map((source) => source.runtime)
+      .filter((value) => value !== undefined && value !== null);
+    for (const value of runtimeValues) {
+      if (typeof value === "string" && value.trim()) {
+        const trimmed = value.trim();
+        // Only an already-composed label ("本地隔离 Chrome · DeepSeek") is shown verbatim;
+        // identifier-like strings go through normalization below.
+        if (trimmed.length <= 120 && trimmed.includes("·")) {
+          return { label: trimmed, key: runtimeKeyFor(trimmed) };
+        }
+      }
+    }
+    let location = null;
+    let deepseek = false;
+    let jev = false;
+    let jevExplicitFalse = false;
+    let fallbackText = "";
+    const visitString = (text) => {
+      if (typeof text !== "string") return;
+      const value = text.trim();
+      if (!value) return;
+      const low = value.toLowerCase();
+      if (!location) {
+        const normalized = normalizeRuntimeLocation(value);
+        if (normalized && /chrome|云|browser|本地|本机|cloud|isolated/i.test(low)) location = normalized;
+      }
+      if (low.includes("deepseek")) deepseek = true;
+      if (low.includes("jev") || low.includes("ultrafast")) {
+        const negated = /未启用|未调用|without|no.?jev|not.?used|disabled|\boff\b/.test(low);
+        if (!negated) jev = true;
+      }
+    };
+    const visit = (value, depth) => {
+      if (value === undefined || value === null || depth > 4) return;
+      if (typeof value === "string") {
+        visitString(value);
+        return;
+      }
+      if (Array.isArray(value)) {
+        value.forEach((item) => visit(item, depth + 1));
+        return;
+      }
+      if (typeof value !== "object") return;
+      if (typeof value.label === "string" && value.label.trim()) {
+        fallbackText = fallbackText || value.label.trim();
+      }
+      if (value.jev === true) jev = true;
+      else if (value.jev === false) jevExplicitFalse = true;
+      else if (value.jev !== undefined) visit(value.jev, depth + 1);
+      if (value.jev_enabled === true || value.jev_used === true || value.jev_called === true) jev = true;
+      if (value.deepseek === true) deepseek = true;
+      else if (value.deepseek !== undefined && value.deepseek !== false) visit(value.deepseek, depth + 1);
+      Object.keys(value).forEach((key) => {
+        if (["jev", "deepseek", "run_id", "id", "schema_version"].includes(key)) return;
+        if (value[key] !== undefined && value[key] !== null) visit(value[key], depth + 1);
+      });
+    };
+    sources.forEach((source) => {
+      if (!source || typeof source !== "object") return;
+      ["runtime", "model_mode", "execution_location", "execution", "mode", "model", "models", "provider", "action_model"].forEach((key) => {
+        if (source[key] !== undefined && source[key] !== null) visit(source[key], 0);
+      });
+    });
+    if (jevExplicitFalse) jev = false;
+    let modelLabel = "";
+    if (jev && deepseek) modelLabel = "DeepSeek + Jev";
+    else if (jev) modelLabel = "Jev";
+    else if (deepseek) modelLabel = "DeepSeek";
+    const locLabel = location || "本地隔离 Chrome";
+    let label = modelLabel ? locLabel + " · " + modelLabel : locLabel;
+    if (!location && !modelLabel && fallbackText) label = fallbackText;
+    return { label: label, key: runtimeKeyFor(label) };
+  }
+
+  function renderRuntimeDisplay() {
+    const el = $("#report-runtime");
+    if (!el) return;
+    const runtime = deriveRuntimeDisplay();
+    el.textContent = runtime.label;
+    el.dataset.runtime = runtime.key;
+  }
+
   function renderHeader() {
     const report = state.report;
     const product = report.product || {};
@@ -730,6 +843,7 @@
   }
 
   function renderHero(counts) {
+    renderRuntimeDisplay();
     const report = state.report;
     const product = report.product || {};
     const run = report.run || {};
@@ -2296,6 +2410,16 @@
     }
 
     state.report = report;
+    if (!hasRuntimeFields(report) && !hasRuntimeFields(runInfo)) {
+      try {
+        const metaResult = await fetchJSON("/runs/" + encoded + "/run.json");
+        if (metaResult.response.ok && metaResult.data && typeof metaResult.data === "object") {
+          state.runMeta = metaResult.data;
+        }
+      } catch (err) {
+        state.runMeta = null;
+      }
+    }
     state.evidenceById = new Map(
       (Array.isArray(report.evidence) ? report.evidence : [])
         .filter((item) => item && typeof item === "object" && item.id)

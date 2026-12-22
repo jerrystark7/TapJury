@@ -792,6 +792,7 @@ def write_run_fixture(
     *,
     copy_from: Path | None = None,
     extra_files: dict[str, bytes] | None = None,
+    run_meta_extra: dict[str, Any] | None = None,
 ) -> Path:
     run_id = str(report["run_id"])
     run_dir = tmp_path / "runs" / run_id
@@ -802,18 +803,16 @@ def write_run_fixture(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     (run_dir / "report.md").write_text(f"# {report.get('report_id', run_id)}\n", encoding="utf-8")
+    run_meta: dict[str, Any] = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "status": (report.get("run") or {}).get("status", "completed"),
+        "product": report.get("product"),
+    }
+    if run_meta_extra:
+        run_meta.update(run_meta_extra)
     (run_dir / "run.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "run_id": run_id,
-                "status": (report.get("run") or {}).get("status", "completed"),
-                "product": report.get("product"),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
+        json.dumps(run_meta, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     # Ensure every evidence path served by the stub is a real non-empty PNG.
@@ -975,6 +974,8 @@ class StubState:
         self.retest_result: dict[str, Any] | Callable[[str, dict[str, Any]], dict[str, Any]] | None = None
         self.report_overrides: dict[str, tuple[int, dict[str, Any]]] = {}
         self.run_info_overrides: dict[str, tuple[int, dict[str, Any]]] = {}
+        self.model_settings_js: str | None = None
+        self.model_settings_css: str | None = None
         self.retests_error: tuple[int, dict[str, Any]] | None = None
         self.requests: list[dict[str, Any]] = []
         self.lock = threading.Lock()
@@ -1139,6 +1140,12 @@ class _Handler(BaseHTTPRequestHandler):
             relative = path[len("/site/") :]
             if relative == "":
                 relative = "index.html"
+            if relative == "model-settings.js" and state.model_settings_js is not None:
+                self._send(200, state.model_settings_js.encode("utf-8"), "application/javascript; charset=utf-8")
+                return
+            if relative == "model-settings.css" and state.model_settings_css is not None:
+                self._send(200, state.model_settings_css.encode("utf-8"), "text/css; charset=utf-8")
+                return
             target = _safe_join(self.web_dir / "site", relative)
             if target is not None and target.is_file():
                 self._send_file(target)
@@ -1290,3 +1297,50 @@ class StubServer:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.stop()
+
+
+# ---------------------------------------------------------------------------
+# Fixed sample replay helpers
+# ---------------------------------------------------------------------------
+
+SAMPLE_REPLAY_DIR = REPO_ROOT / "samples" / "replay-demo"
+
+
+def register_replay_sample(state: StubState, replay_dir: Path | None = None) -> str:
+    """Register the fixed read-only samples/replay-demo snapshot as source=replay."""
+    source = replay_dir or SAMPLE_REPLAY_DIR
+    meta = json.loads((source / "run.json").read_text(encoding="utf-8"))
+    run_id = str(meta["run_id"])
+    state.run_dirs[run_id] = source
+    state.runs.append(
+        {
+            "run_id": run_id,
+            "status": "completed",
+            "started_at": meta.get("started_at"),
+            "finished_at": meta.get("finished_at"),
+            "product": meta.get("product"),
+            "must_total": len(meta.get("cases_planned") or []),
+            "counts": None,
+            "retest_of": None,
+            "has_live": True,
+            "has_report": True,
+            "source": "replay",
+        }
+    )
+    return run_id
+
+
+MODEL_SETTINGS_STUB_JS = """
+(function () {
+  window.__modelStub = {
+    ready: true,
+    config: { deepseek: { model: "deepseek-chat", api_key: "test-key" } },
+    opens: [],
+  };
+  window.TapJuryModelSettings = {
+    isReady: function () { return Boolean(window.__modelStub.ready); },
+    open: function (options) { window.__modelStub.opens.push(options || null); },
+    getModelConfig: function () { return window.__modelStub.config; },
+  };
+})();
+"""
