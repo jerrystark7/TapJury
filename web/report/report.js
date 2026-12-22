@@ -42,6 +42,7 @@
     android: "Android 真机",
     ios: "iOS 真机",
   };
+  const BRAND_SHORT_NAMES = { U1: "小禾", U2: "阿迅", U3: "小岚", U4: "阿简", U5: "安安" };
 
   const state = {
     runId: null,
@@ -124,13 +125,137 @@
     return "c" + (((number - 1) % 5) + 1);
   }
 
-  function userChip(userId, userName, index) {
-    const label = [userId, userName].filter(Boolean).join(" ");
-    return h(
-      "span",
-      { class: "user-chip", dataset: { userColor: userColorToken(userId, index) } },
-      label || "用户"
+  function brandShortName(userId) {
+    const key = String(userId || "").trim().toUpperCase();
+    if (!key) return "";
+    return Object.prototype.hasOwnProperty.call(BRAND_SHORT_NAMES, key) ? BRAND_SHORT_NAMES[key] : "";
+  }
+
+  function splitUserName(rawName) {
+    const text = String(rawName || "").trim();
+    const index = text.search(/[·•]/);
+    if (index > 0) {
+      return { short: text.slice(0, index).trim(), role: text.slice(index + 1).trim() };
+    }
+    return { short: text, role: "" };
+  }
+
+  function computeUserIdentity(userId, rawName) {
+    const uid = String(userId || "").trim();
+    const raw = String(rawName || "").trim();
+    if (raw) {
+      const parts = splitUserName(raw);
+      if (parts.short && parts.role) return { short: parts.short, role: parts.role };
+      const mapped = brandShortName(uid);
+      if (mapped) return { short: mapped, role: raw };
+      return { short: raw, role: "" };
+    }
+    const mapped = brandShortName(uid);
+    if (mapped) return { short: mapped, role: "" };
+    return { short: uid, role: "" };
+  }
+
+  // T-039: builder-provided fields win; legacy report.json (without
+  // user_short_name / user_role) falls back to the same stable mapping as
+  // the live page (resolveIdentity in web/live/live.js).
+  function resolveUserIdentity(userId, rawName, shortName, roleName) {
+    const uid = String(userId || "").trim();
+    const raw = String(rawName || "").trim();
+    if (typeof shortName === "string") {
+      return {
+        id: uid,
+        short: shortName.trim(),
+        role: typeof roleName === "string" ? roleName.trim() : "",
+      };
+    }
+    const computed = computeUserIdentity(uid, raw);
+    return { id: uid, short: computed.short, role: computed.role };
+  }
+
+  function recordIdentity(record) {
+    if (!record || typeof record !== "object") return { id: "", short: "", role: "" };
+    return resolveUserIdentity(
+      record.user_id,
+      record.user_name,
+      typeof record.user_short_name === "string" ? record.user_short_name : undefined,
+      typeof record.user_role === "string" ? record.user_role : undefined
     );
+  }
+
+  function userLabel(parts) {
+    const id = parts && parts.id ? String(parts.id) : "";
+    const short = parts && parts.short ? String(parts.short) : "";
+    const role = parts && parts.role ? String(parts.role) : "";
+    return [id, short, role].filter(Boolean).join(" · ");
+  }
+
+  function userLabelFromRecord(record) {
+    return userLabel(recordIdentity(record));
+  }
+
+  function caseForUser(userId, caseId) {
+    if (caseId && state.casesById && state.casesById.has(String(caseId))) {
+      return state.casesById.get(String(caseId));
+    }
+    const uid = String(userId || "");
+    if (!uid) return null;
+    const cases = state.report && Array.isArray(state.report.cases) ? state.report.cases : [];
+    return cases.find((item) => item && item.user_id === uid) || null;
+  }
+
+  function userPartsForId(userId, caseId) {
+    const caseItem = caseForUser(userId, caseId);
+    if (caseItem) return recordIdentity(caseItem);
+    const sessions = state.report && Array.isArray(state.report.sessions) ? state.report.sessions : [];
+    const session = sessions.find((item) => item && item.user_id === userId);
+    if (session) return recordIdentity(session);
+    return resolveUserIdentity(userId, "", undefined, undefined);
+  }
+
+  function userChipForUser(userId, caseId, index) {
+    const record = caseForUser(userId, caseId);
+    if (record) {
+      return userChip(
+        record.user_id || userId,
+        record.user_name || "",
+        index,
+        record.user_short_name,
+        record.user_role
+      );
+    }
+    const sessions = state.report && Array.isArray(state.report.sessions) ? state.report.sessions : [];
+    const session = sessions.find((item) => item && item.user_id === userId);
+    if (session) {
+      return userChip(
+        session.user_id || userId,
+        session.user_name || "",
+        index,
+        session.user_short_name,
+        session.user_role
+      );
+    }
+    return userChip(userId, "", index);
+  }
+
+  function userChip(userId, userName, index, shortName, roleName) {
+    const parts = resolveUserIdentity(userId, userName, shortName, roleName);
+    const chip = h("span", {
+      class: "user-chip",
+      dataset: { userColor: userColorToken(userId || parts.id, index) },
+    });
+    const segments = [];
+    if (parts.id) segments.push(["user-chip-id", parts.id]);
+    if (parts.short) segments.push(["user-chip-short", parts.short]);
+    if (parts.role) segments.push(["user-chip-role", parts.role]);
+    if (!segments.length) {
+      chip.textContent = "用户";
+      return chip;
+    }
+    segments.forEach((segment, segIndex) => {
+      if (segIndex > 0) chip.append(h("span", { class: "user-chip-sep", text: " · " }));
+      chip.append(h("span", { class: segment[0], text: segment[1] }));
+    });
+    return chip;
   }
 
   function resultClass(result) {
@@ -631,6 +756,8 @@
       caseTitle: caseItem.title || "",
       userId: caseItem.user_id || "",
       userName: caseItem.user_name || "",
+      userShortName: typeof caseItem.user_short_name === "string" ? caseItem.user_short_name : undefined,
+      userRole: typeof caseItem.user_role === "string" ? caseItem.user_role : undefined,
       save: frames.save,
       close: frames.close,
       reopen: frames.reopen,
@@ -1221,8 +1348,11 @@
             .filter((item) => item.user_id === userId)
             .map((item) => item.case_id + "（" + item.result + "）")
             .join("、");
+          const identityRecord =
+            caseItem.user_name || typeof caseItem.user_short_name === "string"
+              ? caseItem
+              : session || caseItem;
           const detail = [
-            caseItem.user_name || "",
             started ? "已开始" : "未开始",
             session ? "会话 " + (session.status || "未知") + " · " + (session.steps || 0) + " 步" : "无会话记录",
             tasks ? "任务 " + tasks : "无关联任务",
@@ -1231,7 +1361,13 @@
             h(
               "li",
               {},
-              userChip(userId, caseItem.user_name || "", participants.plannedIds.indexOf(userId) + 1),
+              userChip(
+                userId,
+                identityRecord.user_name || "",
+                participants.plannedIds.indexOf(userId) + 1,
+                identityRecord.user_short_name,
+                identityRecord.user_role
+              ),
               " " + detail.join(" · ")
             )
           );
@@ -1347,8 +1483,8 @@
       "div",
       { class: "frame-block-head" },
       h("h3", { text: frames.caseId + " · " + (frames.caseTitle || "失败任务") }),
-      frames.userName || frames.userId
-        ? userChip(frames.userId, frames.userName, 1)
+      frames.userName || frames.userShortName || frames.userId
+        ? userChip(frames.userId, frames.userName, 1, frames.userShortName, frames.userRole)
         : null,
       h("span", { class: "badge", text: frames.source === "trace" ? "步骤快照 · 来自轨迹" : "证据对照" })
     );
@@ -1391,8 +1527,8 @@
     const caseLabels = affectedCases.map((caseId) => {
       const caseItem = state.casesById.get(caseId);
       if (!caseItem) return String(caseId);
-      const userLabel = [caseItem.user_name, caseItem.user_id].filter(Boolean).join(" ");
-      return caseId + (userLabel ? "（" + userLabel + "，" + caseItem.result + "）" : "");
+      const label = userLabel(recordIdentity(caseItem));
+      return caseId + (label ? "（" + label + "，" + caseItem.result + "）" : "");
     });
     const field = (label, value, full) => {
       if (!value) return null;
@@ -1433,10 +1569,7 @@
     if (affectedUsers.length) {
       const chips = h("div", { class: "chip-list" }, h("span", { class: "muted", text: "关联用户：" }));
       affectedUsers.forEach((userId, index) => {
-        const caseItem = affectedCases
-          .map((caseId) => state.casesById.get(caseId))
-          .find((item) => item && item.user_id === userId);
-        chips.append(userChip(userId, caseItem ? caseItem.user_name : "", index + 1));
+        chips.append(userChipForUser(userId, "", index + 1));
       });
       chips.append(h("span", { class: "muted", text: "关联任务：" + (caseLabels.join("、") || "无") }));
       detail.append(chips);
@@ -1782,7 +1915,9 @@
             "div",
             { class: "case-summary" },
             h("h4", { text: item.case_id + " · " + (caseItem.title || "受阻任务") }),
-            caseItem.user_id ? userChip(caseItem.user_id, caseItem.user_name || "", 1) : null,
+            caseItem.user_id
+              ? userChip(caseItem.user_id, caseItem.user_name || "", 1, caseItem.user_short_name, caseItem.user_role)
+              : null,
             h("span", { class: "badge badge-blocked", text: "BLOCKED" })
           ),
           h("p", { text: "原因：" + (item.reason || "无法验证") }),
@@ -1806,7 +1941,9 @@
               "div",
               { class: "case-summary" },
               h("h4", { text: item.case_id + " · " + (caseItem.title || "未测任务") }),
-              caseItem.user_id ? userChip(caseItem.user_id, caseItem.user_name || "", 1) : null,
+              caseItem.user_id
+                ? userChip(caseItem.user_id, caseItem.user_name || "", 1, caseItem.user_short_name, caseItem.user_role)
+                : null,
               h("span", { class: "badge badge-not-run", text: "NOT_RUN" })
             ),
             h("p", { text: "原因：" + (item.reason || "停止时尚未开始") }),
@@ -1891,7 +2028,7 @@
         "div",
         { class: "case-summary" },
         h("h3", { text: caseId + " · " + (caseItem.title || "") }),
-        userChip(caseItem.user_id, caseItem.user_name, 1),
+        userChip(caseItem.user_id, caseItem.user_name, 1, caseItem.user_short_name, caseItem.user_role),
         h("span", { class: "badge " + resultClass(result), text: result })
       );
       const metaBits = [
@@ -1992,12 +2129,18 @@
         }
       );
       if (!url) state.unavailableEvidence.add(evidenceId);
+      const identityLabel = userLabel(userPartsForId(item.user_id, item.case_id));
       const head = h(
         "div",
         { class: "case-summary" },
         h("h3", { class: "mono", text: evidenceId }),
         h("span", { class: "badge", text: item.checkpoint || "observation" }),
-        h("span", { class: "muted", text: String(item.case_id || "") + " · " + String(item.user_id || "") + " · 第 " + textOrDash(item.step) + " 步" })
+        h("span", {
+          class: "muted",
+          text: [String(item.case_id || ""), identityLabel, "第 " + textOrDash(item.step) + " 步"]
+            .filter(Boolean)
+            .join(" · "),
+        })
       );
       const body = h("div", { class: "evidence-body" });
       const thumb = h("div", { class: "evidence-thumb" });
@@ -2117,11 +2260,13 @@
       const list = h("ul", {});
       context.not_retested_cases.forEach((item) => {
         const issueIds = Array.isArray(item.issue_ids) ? item.issue_ids : [];
+        const label = userLabelFromRecord(item);
         list.append(
-          h(
-            "li",
-            { text: item.case_id + (item.user_name ? " · " + item.user_name : "") + " · 原结果 " + (item.result || "未记录") + " · 原问题 " + (issueIds.length ? issueIds.join("、") : "无") }
-          )
+          h("li", {
+            text: [item.case_id, label, "原结果 " + (item.result || "未记录"), "原问题 " + (issueIds.length ? issueIds.join("、") : "无")]
+              .filter(Boolean)
+              .join(" · "),
+          })
         );
       });
       block.append(list);
@@ -2224,10 +2369,24 @@
       const ul = h("ul", {});
       sessions.forEach((session) => {
         const link = session.trace ? runFileUrl(session.trace) : null;
+        const sessionCase = state.casesById.get(String(session.case_id || ""));
+        const identityRecord =
+          session.user_name || typeof session.user_short_name === "string"
+            ? session
+            : sessionCase || session;
+        const identityLabel = userLabel(recordIdentity(identityRecord));
         const li = h(
           "li",
           {},
-          String(session.case_id || "") + " · " + String(session.user_id || "") + " · " + String(session.status || "") + " · " + String(session.steps || 0) + " 步 · 截图 " + String(session.screenshot_count || 0) + " 张" + (link ? " · " : "")
+          [
+            String(session.case_id || ""),
+            identityLabel,
+            String(session.status || ""),
+            String(session.steps || 0) + " 步",
+            "截图 " + String(session.screenshot_count || 0) + " 张",
+          ]
+            .filter(Boolean)
+            .join(" · ") + (link ? " · " : "")
         );
         if (link) li.append(h("a", { href: link, target: "_blank", rel: "noopener" }, "查看轨迹"));
         ul.append(li);
@@ -2257,7 +2416,7 @@
     }
     const acceptance = caseItem.acceptance && typeof caseItem.acceptance === "object" ? caseItem.acceptance : {};
     summary.textContent =
-      "用户 " + [caseItem.user_name, caseItem.user_id].filter(Boolean).join(" ") +
+      "用户 " + (userLabelFromRecord(caseItem) || "未记录") +
       " · 目标：" + (caseItem.goal || "未记录") +
       " · 等价起点：" + (caseItem.preconditions || "沿用原测试资料") +
       " · 通过依据：" + (acceptance.pass_when || "沿用原验收判据");
@@ -2294,7 +2453,9 @@
         select.append(
           h("option", {
             value: caseItem.case_id,
-            text: caseItem.case_id + " · " + (caseItem.user_name || "") + "（" + (caseItem.user_id || "") + "）· " + (caseItem.title || ""),
+            text: [caseItem.case_id, userLabelFromRecord(caseItem), caseItem.title || ""]
+              .filter(Boolean)
+              .join(" · "),
           })
         );
       });

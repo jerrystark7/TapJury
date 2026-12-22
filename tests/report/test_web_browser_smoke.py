@@ -1769,3 +1769,147 @@ def test_report_runtime_mode_and_execution_location_real_chrome(
             assert _normalize(page.locator("#report-runtime").inner_text()) == "本地隔离 Chrome · 模型模式未记录"
             assert "Jev" not in page.locator("#report-content").inner_text()
             assert_clean(errors)
+
+
+def test_report_identity_short_names_roles_and_legacy_fallback_real_chrome(
+    chrome_browser: Any, tmp_path: Path
+) -> None:
+    # --- Built report: user_short_name / user_role drive the page.
+    built_state = StubState()
+    run_dir = standard_buggy_run(tmp_path / "built", run_id="r-ident-built")
+    report = build_run_report(run_dir)
+    assert report["cases"][0]["user_short_name"] == "小禾"
+    assert report["cases"][0]["user_role"] == "新手"
+    register_run(built_state, report, run_dir)
+    with StubServer(built_state) as srv:
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/r-ident-built"), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+
+            chip1 = page.locator(".case-card[data-case-id='N-01'] .user-chip")
+            assert _normalize(chip1.inner_text()) == "U1 · 小禾 · 新手"
+            assert chip1.get_attribute("data-user-color") == "c1"
+            assert chip1.locator(".user-chip-id").inner_text() == "U1"
+            assert chip1.locator(".user-chip-short").inner_text() == "小禾"
+            assert chip1.locator(".user-chip-role").inner_text() == "新手"
+            assert chip1.locator(".user-chip-sep").count() == 2
+
+            chip2 = page.locator(".case-card[data-case-id='N-02'] .user-chip")
+            assert _normalize(chip2.inner_text()) == "U2 · 阿迅 · 高频用户"
+            assert chip2.get_attribute("data-user-color") == "c2"
+            chip3 = page.locator(".case-card[data-case-id='N-03'] .user-chip")
+            assert _normalize(chip3.inner_text()) == "U3 · 小岚 · 回访者"
+            assert chip3.get_attribute("data-user-color") == "c3"
+
+            participants = _normalize(page.locator("#coverage-details-body").text_content() or "")
+            assert "U1 · 小禾 · 新手" in participants
+            assert "U2 · 阿迅 · 高频用户" in participants
+            assert "U3 · 小岚 · 回访者" in participants
+
+            page.locator(".issue-toggle").first.click()
+            detail = page.locator("#issue-detail-I-01")
+            assert detail.is_visible()
+            detail_text = _normalize(detail.inner_text())
+            assert "U3 · 小岚 · 回访者" in detail_text
+            assert "N-03（U3 · 小岚 · 回访者，FAIL）" in detail_text
+
+            page.wait_for_selector("#key-frames:not([hidden])")
+            frame_chip = page.locator("#key-frames .frame-block .user-chip").first
+            assert _normalize(frame_chip.inner_text()) == "U3 · 小岚 · 回访者"
+
+            evidence_head = _normalize(page.locator("#evidence-E08 .case-summary").inner_text())
+            assert "N-03 · U3 · 小岚 · 回访者 · 第 0 步" in evidence_head
+
+            details_text = _normalize(page.locator("#details-body").text_content() or "")
+            assert "N-01 · U1 · 小禾 · 新手 · finished" in details_text
+            assert "N-03 · U3 · 小岚 · 回访者 · finished" in details_text
+
+            page.locator(".retest-button").first.click()
+            page.wait_for_selector("#retest-dialog[open]")
+            summary = _normalize(page.locator("#retest-selected-summary").inner_text())
+            assert "用户 U3 · 小岚 · 回访者" in summary
+            option_text = _normalize(page.locator("#retest-case option").first.inner_text())
+            assert option_text.startswith("N-03 · U3 · 小岚 · 回访者")
+            page.locator("#retest-cancel").click()
+            assert_clean(errors, allow_http_errors=True)
+
+    # --- Old report.json (samples/replay-demo has no user_short_name/user_role).
+    legacy_state = StubState()
+    legacy_report = json.loads((SAMPLE_REPLAY_DIR / "report.json").read_text(encoding="utf-8"))
+    for case in legacy_report["cases"]:
+        assert "user_short_name" not in case
+        assert "user_role" not in case
+    legacy_dir = write_run_fixture(tmp_path / "legacy-sample", legacy_report)
+    register_run(legacy_state, legacy_report, legacy_dir)
+    with StubServer(legacy_state) as srv:
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/" + legacy_report["run_id"]), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+            expected_chips = {
+                "N-01": "U1 · 小禾 · 新手",
+                "N-02": "U2 · 阿迅 · 高频用户",
+                "N-03": "U3 · 小岚 · 回访者",
+            }
+            for case_id, expected in expected_chips.items():
+                chip = page.locator(f".case-card[data-case-id='{case_id}'] .user-chip")
+                assert _normalize(chip.inner_text()) == expected
+                assert chip.locator(".user-chip-id").count() == 1
+                assert chip.locator(".user-chip-short").count() == 1
+                assert chip.locator(".user-chip-role").count() == 1
+            ev_head = _normalize(page.locator("#evidence-E01 .case-summary").inner_text())
+            assert "N-01 · U1 · 小禾 · 新手" in ev_head
+            details_text = _normalize(page.locator("#details-body").text_content() or "")
+            assert "N-03 · U3 · 小岚 · 回访者" in details_text
+            assert_clean(errors, allow_http_errors=True)
+
+    # --- Old report with explicit "·"/"•" names and an unknown user id.
+    split_state = StubState()
+    split_report = synthetic_buggy_report()
+    split_report["run_id"] = "r-ident-split"
+    split_report["report_id"] = "rep-r-ident-split"
+    split_cases = {c["case_id"]: c for c in split_report["cases"]}
+    split_cases["N-01"]["user_id"] = "U1"
+    split_cases["N-01"]["user_name"] = "小禾·新手"
+    split_cases["N-02"]["user_id"] = "U2"
+    split_cases["N-02"]["user_name"] = "阿迅•急性子"
+    split_cases["N-03"]["user_id"] = "X9"
+    split_cases["N-03"]["user_name"] = "外部访客"
+    for case in split_report["cases"]:
+        assert "user_short_name" not in case
+        assert "user_role" not in case
+    split_report["issues"][0]["affected_users"] = ["X9"]
+    for item in split_report["evidence"]:
+        if item["case_id"] == "N-03":
+            item["user_id"] = "X9"
+    for session in split_report["sessions"]:
+        if session["case_id"] == "N-03":
+            session["user_id"] = "X9"
+    split_dir = write_run_fixture(tmp_path / "split", split_report)
+    register_run(split_state, split_report, split_dir)
+    with StubServer(split_state) as srv:
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/r-ident-split"), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+            chip1 = page.locator(".case-card[data-case-id='N-01'] .user-chip")
+            assert _normalize(chip1.inner_text()) == "U1 · 小禾 · 新手"
+            chip2 = page.locator(".case-card[data-case-id='N-02'] .user-chip")
+            assert _normalize(chip2.inner_text()) == "U2 · 阿迅 · 急性子"
+            chip3 = page.locator(".case-card[data-case-id='N-03'] .user-chip")
+            assert _normalize(chip3.inner_text()) == "X9 · 外部访客"
+            assert chip3.locator(".user-chip-id").inner_text() == "X9"
+            assert chip3.locator(".user-chip-short").inner_text() == "外部访客"
+            assert chip3.locator(".user-chip-role").count() == 0
+            assert chip3.locator(".user-chip-sep").count() == 1
+
+            page.locator(".issue-toggle").first.click()
+            detail_text = _normalize(page.locator("#issue-detail-I-01").inner_text())
+            assert "X9 · 外部访客" in detail_text
+            assert "N-03（X9 · 外部访客，FAIL）" in detail_text
+            evidence_head = _normalize(page.locator("#evidence-E06 .case-summary").inner_text())
+            assert "X9 · 外部访客" in evidence_head
+            details_text = _normalize(page.locator("#details-body").text_content() or "")
+            assert "N-03 · X9 · 外部访客" in details_text
+            page.wait_for_selector("#key-frames:not([hidden])")
+            frame_chip = page.locator("#key-frames .frame-block .user-chip").first
+            assert _normalize(frame_chip.inner_text()) == "X9 · 外部访客"
+            assert_clean(errors, allow_http_errors=True)

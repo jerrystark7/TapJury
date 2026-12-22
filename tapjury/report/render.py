@@ -21,6 +21,8 @@ import re
 from typing import Any
 from urllib.parse import quote
 
+from tapjury.report.identity import identity_fields
+
 CATEGORY_LABELS = {
     "data_loss": "数据丢失",
     "functional": "功能失败",
@@ -203,15 +205,63 @@ def _trace_ref(
     return "无轨迹文件"
 
 
+def _user_label(record: Any) -> str:
+    """Render *短名（角色，编号）* with the numbered identity kept explicit."""
+    if not isinstance(record, dict):
+        return ""
+    uid = str(record.get("user_id") or "").strip()
+    short, role = identity_fields(record)
+    if not short:
+        short = str(record.get("user_name") or "").strip()
+    if not short and not uid:
+        return ""
+    short_text = md_text(short) if short else ""
+    role_text = md_text(role) if role else ""
+    id_text = md_id(uid) if uid else ""
+    if short_text and role_text and id_text:
+        return f"{short_text}（{role_text}，{id_text}）"
+    if short_text and id_text:
+        return f"{short_text}（{id_text}）"
+    if short_text and role_text:
+        return f"{short_text}（{role_text}）"
+    return short_text or role_text or id_text
+
+
+def _user_label_for_id(user_id: Any, cases_by_id: dict[str, dict[str, Any]]) -> str:
+    uid = str(user_id or "").strip()
+    if not uid:
+        return ""
+    for case in cases_by_id.values():
+        if str(case.get("user_id") or "").strip() == uid:
+            return _user_label(case)
+    return _user_label({"user_id": uid})
+
+
+def _session_user_label(
+    session: dict[str, Any], cases_by_id: dict[str, dict[str, Any]]
+) -> str:
+    raw_name = session.get("user_name")
+    short_name = session.get("user_short_name")
+    if (isinstance(raw_name, str) and raw_name.strip()) or (
+        isinstance(short_name, str) and short_name.strip()
+    ):
+        return _user_label(session)
+    case = cases_by_id.get(str(session.get("case_id") or ""))
+    if isinstance(case, dict):
+        return _user_label(case)
+    return _user_label(session)
+
+
 def _case_label(case_id: Any, cases_by_id: dict[str, dict[str, Any]]) -> str:
     cid = str(case_id)
     case = cases_by_id.get(cid)
     if not case:
         return md_id(cid)
-    return (
-        f"{md_id(cid)}（{md_text(case.get('user_name') or '')} "
-        f"{md_id(case.get('user_id') or '')}，{md_id(case.get('result') or '')}）"
-    )
+    user_label = _user_label(case)
+    result_label = md_id(case.get("result") or "")
+    if user_label:
+        return f"{md_id(cid)}（{user_label}，{result_label}）"
+    return f"{md_id(cid)}（{result_label}）"
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -423,7 +473,13 @@ def render_markdown(report: dict[str, Any]) -> str:
             add(f"    - 关联任务：{case_refs}")
             add(
                 "    - 关联用户："
-                + ("、".join(md_id(uid) for uid in affected_users) if affected_users else "无")
+                + (
+                    "、".join(
+                        _user_label_for_id(uid, cases_by_id) for uid in affected_users
+                    )
+                    if affected_users
+                    else "无"
+                )
             )
             issue_features = issue.get("features") if isinstance(issue.get("features"), list) else []
             if not issue_features and issue.get("feature"):
@@ -571,11 +627,15 @@ def render_markdown(report: dict[str, Any]) -> str:
     for case in ordered_cases:
         case_id = str(case.get("case_id") or "")
         result = str(case.get("result") or "")
-        add(
-            f"- {md_id(case_id)} · {md_text(case.get('user_name') or '')}"
-            f"（{md_id(case.get('user_id') or '')}）· {md_id(result)} · "
-            f"{md_text(case.get('title') or '')}"
-        )
+        user_label = _user_label(case)
+        if user_label:
+            line = f"- {md_id(case_id)} · {user_label}· {md_id(result)}"
+        else:
+            line = f"- {md_id(case_id)} · {md_id(result)}"
+        title_text = md_text(case.get("title") or "")
+        if title_text:
+            line += f" · {title_text}"
+        add(line)
         add(
             f"    - 功能：{md_text(case.get('feature') or '')} · "
             f"任务优先级：{md_id(case.get('priority') or '')} · "
@@ -716,10 +776,21 @@ def render_markdown(report: dict[str, Any]) -> str:
                 trace_part = md_link(trace_value, trace_value)
             else:
                 trace_part = "无轨迹文件"
+            user_label = _session_user_label(session, cases_by_id)
             add(
-                f"- {md_id(case_id)} · {md_id(session.get('user_id') or '')} · "
-                f"{md_id(session.get('status') or '')} · {session.get('steps', 0)} 步 · "
-                f"截图 {session.get('screenshot_count', 0)} 张 · 轨迹：{trace_part}"
+                "- "
+                + " · ".join(
+                    part
+                    for part in (
+                        md_id(case_id),
+                        user_label,
+                        md_id(session.get("status") or ""),
+                        f"{session.get('steps', 0)} 步",
+                        f"截图 {session.get('screenshot_count', 0)} 张",
+                        f"轨迹：{trace_part}",
+                    )
+                    if part
+                )
             )
     else:
         add("本轮没有已启动会话。")
@@ -982,11 +1053,16 @@ def _render_comparison(
         for orig_case in not_retested:
             case_id = str(orig_case.get("case_id") or "")
             issue_ids = [str(i) for i in orig_case.get("issue_ids") or []]
+            user_label = _user_label(orig_case)
+            if user_label:
+                line = f"- {md_id(case_id)} · {user_label}·"
+            else:
+                line = f"- {md_id(case_id)} ·"
             add(
-                f"- {md_id(case_id)} · {md_text(orig_case.get('user_name') or '')}"
-                f"（{md_id(orig_case.get('user_id') or '')}）· "
-                f"原结果 {md_id(orig_case.get('result') or '')} · "
-                f"原问题 {'、'.join(md_id(i) for i in issue_ids) if issue_ids else '无'}"
+                line
+                + f" 原结果 {md_id(orig_case.get('result') or '')} · "
+                "原问题 "
+                + ("、".join(md_id(i) for i in issue_ids) if issue_ids else "无")
             )
         add("")
     else:

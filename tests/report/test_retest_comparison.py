@@ -145,8 +145,8 @@ def test_retest_sample_verified_resolved_and_original_untouched(tmp_path: Path) 
     assert "新增问题（new）：无" in section06
     assert "修复效果未确认（unverified，保留前次失败）：无" in section06
     assert "未复测项（保留原报告 r-b 结果，本轮未重跑，不宣称新版本已通过）：" in section06
-    assert "N-01 · 新手（U1）· 原结果 PASS" in section06
-    assert "N-02 · 高频用户（U2）· 原结果 PASS" in section06
+    assert "N-01 · 小禾（新手，U1）· 原结果 PASS" in section06
+    assert "N-02 · 阿迅（高频用户，U2）· 原结果 PASS" in section06
     assert "本轮仅复测 1 项：N-03。" in section06
     assert "3/3" not in md  # never claims the full B plan passed on C
 
@@ -230,6 +230,8 @@ def test_retest_partial_related_cases_note_verified_1_of_2(tmp_path: Path) -> No
             "title": "另一用户重开后也读回旧地点",
             "user_id": "U4",
             "user_name": "谨慎的回访者",
+            "user_short_name": "阿简",
+            "user_role": "谨慎的回访者",
             "result": "FAIL",
             "issue_ids": ["I-01"],
         }
@@ -239,7 +241,7 @@ def test_retest_partial_related_cases_note_verified_1_of_2(tmp_path: Path) -> No
     assert "已验证 1/2，另 1 项仍待复测" in section06
     assert "已验证解决（issues fixed）：无" in section06
     assert "已验证改善（本任务通过，关联问题仍待其余任务复测）：N-03" in section06
-    assert "N-04 · 谨慎的回访者（U4）· 原结果 FAIL · 原问题 I-01" in section06
+    assert "N-04 · 阿简（谨慎的回访者，U4）· 原结果 FAIL · 原问题 I-01" in section06
 
 
 def test_retest_still_failing_creates_new_issue_with_retest_record(tmp_path: Path) -> None:
@@ -494,7 +496,7 @@ def test_retest_new_issue_on_previously_passing_case(tmp_path: Path) -> None:
     assert "仍失败（still failing）：无" in section06
     assert "新增问题（new）：I-01" in section06
     assert "原结果为 PASS，本次出现新失败（新增问题）" in section06
-    assert "N-02 · 高频用户（U2）· 原结果 PASS" in section06
+    assert "N-02 · 阿迅（高频用户，U2）· 原结果 PASS" in section06
 
 
 def test_retest_evidence_before_uses_original_report_ids(tmp_path: Path) -> None:
