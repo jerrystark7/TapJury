@@ -28,6 +28,7 @@ from fakes import (
 )
 from tapjury import __version__
 from tapjury.core import LLMClient, LLMError, RunOutcome, run_plan
+from tapjury.shared.executor import ActionResult
 from tapjury.shared.models import Plan, PlanError
 
 
@@ -872,6 +873,182 @@ def test_retest_of_is_recorded_in_run_json(tmp_path: Path) -> None:
     assert outcome.exit_code == 0
     run_meta = read_json(outcome.run_dir / "run.json")
     assert run_meta["retest_of"] == retest_of
+
+
+def test_safety_blocked_error_appends_trace_event_and_keeps_verdict_chain(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：假执行器返回 safety-blocked 错误，不使用真实浏览器。"""
+    plan_data = multi_plan(["N-01"])
+    plan_data["safety"]["redact"] = ["SECRET_LITERAL"]
+    replies = [
+        operator_reply("点击入口", {"type": "click", "target": "e2"}),
+        operator_reply("看到被阻止，结束", {"type": "done", "summary": "完成"}),
+    ]
+    blocked_error = (
+        "safety-blocked: 支付 in 立即支付 SECRET_LITERAL "
+        "alice@example.com /Users/alice"
+    )
+
+    def operator(info) -> str:
+        return replies[info.index - 1]
+
+    def act_hook(session, action, step):
+        if action.type == "click":
+            return ActionResult(
+                ok=False,
+                error=blocked_error,
+                observation=session._observe(step),
+            )
+        return None
+
+    executor = FakeExecutor(act_hook=act_hook)
+    llm = ScriptedLLM(operator=operator, judge=pass_judge_at_step(0))
+    outcome = run_plan(
+        write_plan(tmp_path, plan_data),
+        tmp_path / "runs",
+        run_id="r-safety-blocked",
+        executor=executor,
+        llm=llm,
+    )
+    assert outcome.status == "completed"
+    assert outcome.exit_code == 0
+    verdict = outcome.verdicts[0]
+    assert verdict["result"] == "PASS"
+    assert verdict["operator"]["finished_by"] == "done"
+
+    run_dir = outcome.run_dir
+    events = read_trace(run_dir, "N-01")
+    action_index = next(
+        i
+        for i, event in enumerate(events)
+        if event["kind"] == "action" and event["step"] == 1
+    )
+    action_event = events[action_index]
+    assert action_event["ok"] is False
+    assert action_event["error"].startswith("safety-blocked:")
+    safety_event = events[action_index + 1]
+    assert list(safety_event.keys()) == ["ts", "case_id", "kind", "step", "event", "detail"]
+    assert safety_event["case_id"] == "N-01"
+    assert safety_event["kind"] == "event"
+    assert safety_event["step"] == 1
+    assert safety_event["event"] == "safety_blocked"
+    assert safety_event["detail"] == action_event["error"]
+    assert "[redacted]" in safety_event["detail"]
+    assert "[redacted-email]" in safety_event["detail"]
+    trace_text = json.dumps(events, ensure_ascii=False)
+    for secret in ("SECRET_LITERAL", "alice@example.com", "/Users/alice"):
+        assert secret not in trace_text
+    # The observation and subsequent step follow immediately, preserving the chain.
+    assert events[action_index + 2]["kind"] == "observation"
+    assert events[action_index + 2]["step"] == 1
+    assert [e["step"] for e in events if e["kind"] == "observation"] == [0, 1, 2]
+    session_meta = read_json(run_dir / "sessions" / "N-01" / "session.json")
+    assert session_meta["steps"] == 2
+    assert session_meta["finish_reason"] == "done"
+    judge_content = llm.judge_calls()[0].content
+    assert "safety_blocked" in judge_content
+    assert "SECRET_LITERAL" not in judge_content
+
+
+@pytest.mark.parametrize(
+    "bad_run_id",
+    [
+        "../escape",
+        "/abs",
+        "a/b",
+        "",
+        "   ",
+        ".",
+        "..",
+        "a..b",
+        "a\\b",
+        "bad id",
+        "-leading-dot",
+        "x" * 129,
+        123,
+    ],
+    ids=[
+        "parent_escape",
+        "absolute",
+        "slash",
+        "empty",
+        "whitespace",
+        "dot",
+        "dotdot",
+        "embedded_dotdot",
+        "backslash",
+        "space",
+        "leading_punct",
+        "too_long",
+        "non_string",
+    ],
+)
+def test_run_plan_rejects_unsafe_run_ids_without_creating_files(
+    tmp_path: Path, bad_run_id
+) -> None:
+    """非实机证据：假执行器等，不变更任何文件系统产物之外的状态。"""
+    plan_path = write_plan(tmp_path, multi_plan(["N-01"]))
+    before = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+    runs_dir = tmp_path / "runs"
+    with pytest.raises(PlanError, match="run_id"):
+        run_plan(
+            plan_path,
+            runs_dir,
+            run_id=bad_run_id,
+            executor=FakeExecutor(),
+            llm=ScriptedLLM(operator=two_step_operator, judge=pass_judge_at_step(0)),
+        )
+    after = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+    assert after == before
+    assert not runs_dir.exists()
+
+
+def test_run_plan_rejects_run_dir_resolving_outside_runs_dir(tmp_path: Path) -> None:
+    """非实机证据：用 symlink 模拟 run_dir 越界，断言不创建/写入文件。"""
+    plan_path = write_plan(tmp_path, multi_plan(["N-01"]))
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = runs_dir / "r-escape"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:  # pragma: no cover - environment without symlinks
+        pytest.skip(f"symlink not supported: {exc}")
+    before = sorted(
+        p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")
+    )
+    with pytest.raises(PlanError, match="escapes"):
+        run_plan(
+            plan_path,
+            runs_dir,
+            run_id="r-escape",
+            executor=FakeExecutor(),
+            llm=ScriptedLLM(operator=two_step_operator, judge=pass_judge_at_step(0)),
+        )
+    after = sorted(
+        p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")
+    )
+    assert after == before
+    assert list(outside.iterdir()) == []
+    assert link.is_symlink()
+
+
+def test_valid_safe_run_id_still_works(tmp_path: Path) -> None:
+    """非实机证据：合法 run_id 仍正常创建运行目录与工件。"""
+    llm = ScriptedLLM(operator=two_step_operator, judge=pass_judge_at_step(1))
+    outcome = run_plan(
+        write_plan(tmp_path, multi_plan(["N-01"])),
+        tmp_path / "runs",
+        run_id="r-ok_1.2",
+        executor=FakeExecutor(),
+        llm=llm,
+    )
+    assert outcome.run_id == "r-ok_1.2"
+    assert outcome.exit_code == 0
+    assert outcome.run_dir == tmp_path / "runs" / "r-ok_1.2"
+    assert (outcome.run_dir / "run.json").exists()
 
 
 def test_core_exports_and_llm_client_constructor() -> None:

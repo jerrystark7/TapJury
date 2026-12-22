@@ -171,10 +171,11 @@ def test_control_stop_all_stops_running_cases_and_marks_queued_case_not_run(
         stopped_events = [e for e in events if e["kind"] == "event" and e["event"] == "stopped"]
         assert len(stopped_events) == 1
         assert stopped_events[0]["detail"] == "control:stop_all"
-        assert any(e["kind"] == "action" and e["ok"] is False for e in events)
-        assert any(
-            e["kind"] == "action" and e["error"] == "stopped before action" for e in events
-        )
+        # A case stopped before its decision has no action event; one stopped
+        # after the decision records action(ok=false, "stopped before action").
+        actions = [e for e in events if e["kind"] == "action"]
+        assert all(e["ok"] is False for e in actions)
+        assert all(e["error"] == "stopped before action" for e in actions)
         # The proposed action after stop was never executed.
         assert not any(e["step"] == 1 and e["kind"] == "observation" for e in events)
         meta = read_json(run_dir / "sessions" / case_id / "session.json")
