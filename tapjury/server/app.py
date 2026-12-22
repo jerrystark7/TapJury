@@ -136,7 +136,9 @@ class ServerConfig:
 
     @property
     def public_hosts(self) -> frozenset[str]:
-        return frozenset(urlsplit(origin).hostname or "" for origin in self.public_origins)
+        return frozenset(
+            _normalized_hostname(urlsplit(origin).hostname or "") for origin in self.public_origins
+        )
 
     @property
     def analyses_dir(self) -> Path:
@@ -215,6 +217,26 @@ def _host_from_header(host_header: str) -> str:
         end = value.find("]")
         return value[1:end].lower() if end != -1 else value.lower()
     return value.split(":")[0].lower()
+
+
+def _normalized_hostname(value: str) -> str:
+    """Canonical hostname for self-target comparisons (N-16).
+
+    Lowercases, maps Unicode dot variants to '.', strips trailing dots and
+    applies IDNA so ``tap.example.com.`` / full-width dots cannot slip past
+    the public-host equality check.
+    """
+    host = str(value or "").strip()
+    for dot in ("\u3002", "\uff0e", "\uff61"):
+        host = host.replace(dot, ".")
+    host = host.rstrip(".").lower()
+    if not host:
+        return ""
+    try:
+        host = host.encode("idna").decode("ascii").rstrip(".").lower()
+    except Exception:
+        pass
+    return host
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -1592,7 +1614,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         if cfg.public_mode:
             if not self._require_https_for_credentials():
                 return self._error(403, "https_required", "公网模式需要可信 HTTPS 才能提交目标与模型凭据")
-            if (parsed.hostname or "").lower() in cfg.public_hosts:
+            if _normalized_hostname(parsed.hostname or "") in cfg.public_hosts:
                 return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
             if not _validate_public_target(url):
                 return self._error(
@@ -1774,7 +1796,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                     "remote_not_allowed",
                     "公网模式要求计划目标为已授权公网地址（safety.allow_remote=true）",
                 )
-            if (urlsplit(plan.target.entry).hostname or "").lower() in cfg.public_hosts:
+            if _normalized_hostname(urlsplit(plan.target.entry).hostname or "") in cfg.public_hosts:
                 return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
             if not _validate_public_target(plan.target.entry):
                 return self._error(
@@ -1999,7 +2021,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             if cfg.public_mode:
                 if not isinstance(entry, str) or not _validate_public_target(entry):
                     return self._error(400, "target_not_allowed", "复测入口必须为公网 http(s) 地址")
-                if (urlsplit(entry).hostname or "").lower() in cfg.public_hosts:
+                if _normalized_hostname(urlsplit(entry).hostname or "") in cfg.public_hosts:
                     return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
             elif not isinstance(entry, str) or not _is_loopback_url(entry):
                 if not (isinstance(entry, str) and cfg.allow_remote and urlsplit(entry).hostname and urlsplit(entry).scheme in ("http", "https")):
@@ -2035,7 +2057,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 return self._error(*denied_cfg)
             if not _validate_public_target(plan.target.entry):
                 return self._error(400, "target_not_allowed", "公网模式仅允许公网 IP 目标")
-            if (urlsplit(plan.target.entry).hostname or "").lower() in cfg.public_hosts:
+            if _normalized_hostname(urlsplit(plan.target.entry).hostname or "") in cfg.public_hosts:
                 return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
             if not plan.safety.require_public_ips:
                 return self._error(403, "remote_not_allowed", "公网复测要求原计划启用 require_public_ips")
@@ -2043,7 +2065,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 origin_url = str(origin).rstrip("/") + "/"
                 if not _validate_public_target(origin_url):
                     return self._error(400, "target_not_allowed", "allowed_origins 仅允许公网地址")
-                if (urlsplit(origin_url).hostname or "").lower() in cfg.public_hosts:
+                if _normalized_hostname(urlsplit(origin_url).hostname or "") in cfg.public_hosts:
                     return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
             if not self.server.allow_rate_client(self._session(), self._client_ip(), "run", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
                 return self._error(429, "rate_limited", "请求过于频繁，请稍后再试")

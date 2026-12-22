@@ -1314,3 +1314,13 @@ def test_public_target_rejects_backslash_and_userinfo(monkeypatch) -> None:
     assert server_app._validate_public_target("https://user@public.test/") is False
     assert server_app._validate_public_target("https://public.test/\x00") is False
     assert server_app._validate_public_target(" https://public.test/") is False
+
+
+def test_public_self_target_comparison_normalizes_trailing_dot(public_env, monkeypatch) -> None:
+    monkeypatch.setattr(server_app, "_validate_public_target", lambda url: True)
+    a = _Browser(public_env)
+    a.get("/")
+    mc = {"deepseek": {"api_key": "sk-USER-A-KEY-000000000000"}}
+    for target in ("https://tap.example.com./", "https://TAP.EXAMPLE.COM./", "https://tap.example.com\u3002/"):
+        status, data = a.post("/api/analyze", {"url": target, "model_config": mc})
+        assert status == 400 and data["code"] == "target_not_allowed", target

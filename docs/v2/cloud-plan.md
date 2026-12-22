@@ -25,7 +25,7 @@
 
 - 使用主 CLI `tapjury serve --public --host 127.0.0.1 --port <私有端口> --runs-dir <独立目录> --replay-dir <release>/samples/replay-demo`（V-01 修复后可用）；不得以非 public 模式挂在公网反代之后。
 - 环境变量：`TAPJURY_PUBLIC_ORIGIN=https://<线上域名>`、`TAPJURY_SESSION_SECRET=<随机 64hex>`（仅存 systemd EnvironmentFile，0600）、`TAPJURY_PUBLIC_MAX_RUNS=1`（2G 内存主机先 1）、`TAPJURY_PUBLIC_RUN_TTL_HOURS=12`、`TAPJURY_PUBLIC_MAX_USERS=3`（云端内存实测后可调 5）；**不设置**任何 `ANTHROPIC_*`/`TAPJURY_LLM_*`/`DEEPSEEK_API_KEY`/`JEV_API_KEY` 开发者变量。
-- nginx：仅 443 TLS（可信证书），`proxy_set_header Host $host; proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Forwarded-Host $host;` 反代到 `127.0.0.1:<私有端口>`；不暴露 8790；限制请求体（如 1m）与连接数；`/api/runs/<id>/events` 关闭 `proxy_buffering`、放宽读超时。
+- nginx：仅 443 TLS（可信证书），反代到 `127.0.0.1:<私有端口>`，**必须由反代覆盖客户端可伪造的头**（N-14）：`proxy_set_header Host $host; proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Forwarded-Host $host; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`（应用按 X-Real-IP / X-Forwarded-For 最右跳做按 IP 限流；不覆盖则客户端轮换该头可绕过并投毒他人桶）；不暴露 8790；限制请求体（如 1m）与连接数；`/api/runs/<id>/events` 关闭 `proxy_buffering`、放宽读超时。
 - 公网目标限制（V-08）：首轮上线验收使用自包含、单源静态资源的公网测试页（无第三方 CDN/跨域 iframe/Service Worker）；对含大量第三方资源的站点，公网执行会因 origin 白名单拦截而呈现不完整——须在线上说明与验收记录中如实标注，后续再评估受控 `allowed_origins`。
 - 部署后从外部验证：入口/首屏分镜、模型设置（用户自带 DeepSeek Key 测试连接→analyze→实况→报告）、跨会话隔离、公网目标拒绝私网/回环/元数据、速率与并发上限、`.tapjury/secrets` 无残留、停止与回滚。
 
