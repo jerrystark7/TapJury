@@ -100,7 +100,7 @@ uv run python -c "from tapjury.shared.models import Plan; a=Plan.load('samples/n
 
 3. 预期结果：产生新的运行目录（`retest_of` 指向原 B 运行），原运行目录的任何文件都不被修改；新报告的 `comparison` 中 N-03 为 `current_result: PASS`、`status: verified_resolved`，原 FAIL 证据与结论保留；未重跑的 N-01/N-02 不更新。
 
-说明：`tapjury run/retest/report` 等 CLI 由 TJBridge（T-007）提供；当前 T-005 基线中的 `tapjury` 仍是占位命令（除 `--version`/`--help` 外返回退出码 3）。在 T-006/T-007 合并前，先按 [acceptance.md](acceptance.md) 的手工/脚本步骤自测；合并后再按 acceptance.md 做同一候选 SHA 的 TapJury 端到端实机验收。
+说明：`tapjury` CLI（`run/retest/report/handle/stop/status`）、core、web 执行器与 report 已合入 `main`；T-008 对候选 `ebe1e7d` 的独立端到端实机验收记录见 `docs/qa/T-008-acceptance.md`（PASS）。升级后的 Web 流程（`tapjury serve`、`/api/analyze` 自动规划、`/live/<id>` 实况、`/report/<id>` 报告、`run/retest --live` 与三宿主 Skill）以 `docs/qa/T-019-upgrade-acceptance.md`、`docs/product/upgrade/*` 与 `docs/contracts-live.md` 为准；基线尚未合入 T-017（`tapjury serve`/`--live`、Skill 可视化），相关项在升级验收计划中记录阻塞与恢复条件。
 
 ## 自检（真实 Chrome 黑盒测试）
 
@@ -112,4 +112,4 @@ uv run pytest tests/samples -q
 - 不使用 Playwright 自带 Chromium 或任何 Mock/测试替身顶替真实 Chrome；只有本机确实找不到 Chrome 时才 `pytest.skip` 并写明原因（跳过的测试不计为实机通过）。
 - 测试内以 `sys.executable` 子进程启动 `samples/notes-app/server.py --port 0`（模块级 fixture 分别启动 good/buggy/fixed），每个测试使用独立 browser context（localStorage 隔离），断言均为真实浏览器操作与可见结果。
 
-相关文档：[acceptance.md](acceptance.md)（黑盒验收步骤与预期结果）、`docs/qa/T-005-notes-sample.md`（T-005 验收记录）。
+相关文档：[acceptance.md](acceptance.md)（黑盒验收步骤与预期结果）、`docs/qa/T-005-notes-sample.md`（T-005 验收记录）、`docs/qa/T-008-acceptance.md`（T-008 端到端实机验收记录）、`docs/qa/T-019-upgrade-acceptance.md`（升级验收计划与基线初测）。

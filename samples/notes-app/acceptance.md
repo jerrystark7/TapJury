@@ -1,10 +1,10 @@
-# 本地笔记样例黑盒验收（T-005 / T-006 / T-007）
+# 本地笔记样例黑盒验收（T-005 / T-006 / T-007 及后续）
 
-## 1. 验证边界（当前阶段）
+## 1. 验证边界与当前状态
 
-- **T-005 当前阶段**交付并已实测的是：本地笔记样例应用（good/buggy/fixed）、两份计划文件，以及真实 Google Chrome 黑盒自测 `tests/samples/test_notes_app.py`（`uv run pytest tests/samples -q`）。它验证样例在三种模式下的真实浏览器行为，以及用户预置资料、查找资料和判定真值是否可靠。
-- 本文件描述的 **TapJury 端到端实机验收**（AI 用户试用、独立判定、本地报告、问题合并与单项复测）待 **T-006（报告与复测对比）** 和 **T-007（CLI + Skill）** 合并后，对同一候选 SHA 按本文件执行。
-- 在 T-006/T-007 合并前，下文“预期结果表”是验收预期，不是已测得的 TapJury 结论；当前 `tapjury` 基线 CLI 是占位实现（`run/retest/report` 等返回退出码 3）。
+- **T-005** 交付并已实测的是：本地笔记样例应用（good/buggy/fixed）、两份计划文件，以及真实 Google Chrome 黑盒自测 `tests/samples/test_notes_app.py`（`uv run pytest tests/samples -q`）。它验证样例在三种模式下的真实浏览器行为，以及用户预置资料、查找资料和判定真值是否可靠。
+- 当前 `main` 已合入 core（操作者循环与独立判定器）、web（真实 Chrome 执行器）、report（报告与复测对比）与 CLI 子命令 `run/retest/report/handle/stop/status`。本文件描述的 **TapJury 端到端实机验收**（AI 用户试用、独立判定、本地报告、问题合并与单项复测）已由 T-008 对候选 `ebe1e7d` 执行并记录在 `docs/qa/T-008-acceptance.md`（PASS：A good 3/3 PASS 无误报；B buggy N-01/N-02 PASS + N-03 FAIL 且唯一 P0 `data_loss`；C fixed 对 B 的 N-03 复测 `verified_resolved` 且原 B 运行目录不变；D–G 检查均通过）。
+- 下文“预期结果表”与手工/端到端命令仍是本样例的验收预期与操作说明。升级后的 Web 流程（`tapjury serve`、`/api/analyze` 自动规划、`/live/<id>` 实况、`/report/<id>` 报告、`run/retest --live` 与三宿主 Skill）以 `docs/qa/T-019-upgrade-acceptance.md`、`docs/product/upgrade/*` 与 `docs/contracts-live.md` 为准；基线尚未合入 T-017（`tapjury serve` 子命令、`--live` 与 Skill 可视化），相关项按升级验收计划逐条记录阻塞与恢复条件。
 
 ## 2. 三版本、启动与入口
 
@@ -56,10 +56,10 @@
 
 ## 5. 手工与脚本核对步骤
 
-### 5.1 脚本自测（当前阶段已执行）
+### 5.1 脚本自测（已执行）
 
 ```sh
-cd /Users/jerrystark/orca/workspaces/TapJury/tjqa
+cd ~/orca/workspaces/TapJury/tjqa
 uv run pytest tests/samples -q
 ```
 
@@ -115,7 +115,7 @@ PY
    - 用 B 的运行目录执行 `tapjury retest --run <B run> --case N-03 --target-version C --entry http://127.0.0.1:8765/`。
    - 预期：新运行目录、`comparison` 中 N-03 为 `verified_resolved`；B 的 `report.*`、`verdicts.json`、`trace.jsonl` 等文件哈希与复测前一致；复测轨迹中的重开观察（`reopen_view`）由真实关闭→重新打开后读到最新正文。
 
-### 5.4 端到端命令序列（T-006/T-007 合并后执行）
+### 5.4 端到端命令序列（当前 CLI 已支持）
 
 ```sh
 # 1) A 版
@@ -166,6 +166,6 @@ uv run tapjury retest --run .tapjury/runs/<B-run-id> --case N-03 --target-versio
 | 停止时尚未启动的必测 | **NOT_RUN**（reason 说明停止时尚未开始）；不计入已尝试 |
 | E-01 探索未选 | 默认不运行，不计入必测分母，不得宣称通过；若显式运行，资料未就绪/查找入口未确认等按 BLOCKED 记录 |
 | 缺少 Chrome / 真实浏览器不可用 | 真实 Chrome 黑盒自测跳过并写明原因（不计为实机通过）；TapJury 实机验收应记为阻塞或待恢复，不得用模拟/演示记录补足 |
-| T-006/T-007 未合并 | 端到端 `run/retest/report` 不可用；只能执行本文件的样例手工步骤与 `uv run pytest tests/samples -q`，端到端结论保持“待验证” |
+| 升级 Web 流程未就绪（如 `tapjury serve`/`--live` 尚未合入、实况页资源或数据链路缺失） | 本地 CLI `run/retest/report/handle/stop/status` 已可用，可按 §5.4 对本样例执行并记录；升级后的 Web 流程按 `docs/qa/T-019-upgrade-acceptance.md` 逐条记录状态、阻塞与恢复条件，不用旧流程或文件读取冒充升级验收 |
 
-当前阶段结论见 `docs/qa/T-005-notes-sample.md`；下一阶段（T-006/T-007 合并后）用同一候选 SHA 按本文件执行完整实机验收并另行记录。
+样例级验证结论见 `docs/qa/T-005-notes-sample.md`；端到端实机验收结论见 `docs/qa/T-008-acceptance.md`（候选 `ebe1e7d`，PASS）；升级验收计划、基线初测与依赖阻塞见 `docs/qa/T-019-upgrade-acceptance.md`。

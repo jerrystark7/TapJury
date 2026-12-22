@@ -1,0 +1,10 @@
+{
+  "case_id": "N-01",
+  "user_id": "U1",
+  "status": "finished",
+  "finish_reason": "done",
+  "steps": 6,
+  "started_at": "2026-12-22T04:08:11Z",
+  "finished_at": "2026-12-22T04:08:17Z",
+  "operator_summary": "已保存《出门清单》，在列表看到该笔记，并回来确认正文为“带钥匙、雨伞和水杯”。"
+}

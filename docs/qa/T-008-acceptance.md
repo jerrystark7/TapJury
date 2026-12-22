@@ -7,7 +7,7 @@
 | 任务编号 | T-008（TJQA 独立验收；非开发任务） |
 | 候选 SHA | `ebe1e7d2bcd59a0f2e5b6c95ef3f88a899e1950f`（`role/tjqa` 上 `git merge main` 快进后 HEAD 与候选一致；验收前后未改动任何生产代码/样例/测试/共享契约） |
 | 验收日期 | 2026-12-22（CST，UTC 记录见各运行目录 `run.json`） |
-| 工作目录 | `/Users/jerrystark/orca/workspaces/TapJury/tjqa` |
+| 工作目录 | 仓库工作树根目录 `~/orca/workspaces/TapJury/tjqa` |
 | 分支 | `role/tjqa`（本地提交，未 push） |
 | 操作系统 | macOS 27.2.1（Darwin 27.2.0） |
 | Python | 3.12.15（`uv sync` 本地 `.venv`） |
@@ -203,7 +203,7 @@ uv run tapjury stop --run .tapjury/runs/t008-good --json
 
 | 检查模式 | 命中数 |
 | --- | --- |
-| 绝对路径 `/Users/`、`/home/`、`/private/var/folders/`、`/var/folders/` | **0** / **0** / **0** / **0** |
+| 绝对路径前缀：主目录（`~` 展开形式）、`/home/`、`/private/var/folders/`、`/var/folders/` | **0** / **0** / **0** / **0** |
 | 邮箱正则 `[\w.+-]+@[\w-]+\.[\w.]+` | **0** |
 | `sk-` 前缀密钥（含 `sk-` 独立词） | **0** |
 | `Bearer <token>` 文本（忽略大小写） | **0** |
@@ -319,7 +319,7 @@ uv run tapjury stop --run .tapjury/runs/t008-good --json
 ### 7.2 脱敏扫描摘要（G.1）
 
 - 范围：`t008-good`、`t008-buggy`、`t008-retest-c`、`t008-stop-all`、`t008-stop-case`、`t008-sigint` 的全部文本工件（65 个文件、344,129 字符；脚本 `.tapjury/t008/scan.py`，输出 `.tapjury/t008/scan-output.txt`）。
-- 命中数：`/Users/` 0、`/home/` 0、`/private/var/folders/` 0、`/var/folders/` 0、邮箱 0、`sk-` 密钥 0、`Bearer ` 0、环境令牌值布尔比较 0（`ANTHROPIC_AUTH_TOKEN` 已设置并参与比较；未打印任何值）。本地地址 `127.0.0.1:8765` 正常出现，非敏感。
+- 命中数：主目录绝对路径（`~` 展开形式）0、`/home/` 0、`/private/var/folders/` 0、`/var/folders/` 0、邮箱 0、`sk-` 密钥 0、`Bearer ` 0、环境令牌值布尔比较 0（`ANTHROPIC_AUTH_TOKEN` 已设置并参与比较；未打印任何值）。本地地址 `127.0.0.1:8765` 正常出现，非敏感。
 
 ### 7.3 关键证据编号与路径
 
