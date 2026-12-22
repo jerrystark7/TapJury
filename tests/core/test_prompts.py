@@ -341,3 +341,39 @@ def test_judge_system_prompt_defines_issue_categories_without_overriding_priorit
         SECRET_FEATURE,
     ):
         assert forbidden not in system
+
+
+def test_operator_system_prompt_includes_generic_safety_boundary(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：仅断言操作者提示文本，不调用真实模型或浏览器。"""
+    plan = make_plan(tmp_path)
+    case = plan.case("N-01")
+    user = plan.user("U1")
+    system, messages = build_operator_request(
+        case, user, sample_observation(), [], redact_literals=plan.safety.redact
+    )
+    assert "不得执行真实支付、外部发信、删除、发布等不可逆操作" in system
+    assert "如果界面只有这类入口或目标要求这类操作，使用 blocked 说明原因" in system
+    rendered = system + "\n" + messages[0]["content"]
+    for forbidden in (
+        SECRET_ACCEPTANCE_PASS,
+        SECRET_ACCEPTANCE_FAIL,
+        SECRET_ACCEPTANCE_BLOCKED,
+        SECRET_CHECKPOINT_WHEN,
+        "SECRET_CP_ID",
+        SECRET_VERSION,
+        SECRET_TARGET_NOTES,
+        SECRET_PRODUCT_NAME,
+        SECRET_CASE_TITLE,
+        SECRET_FEATURE,
+        "验收判据",
+        "检查点",
+        "data_loss",
+        "functional",
+        "ux",
+        "priority",
+        "缺陷",
+        "版本",
+    ):
+        assert forbidden not in rendered, f"operator prompt leaked {forbidden!r}"

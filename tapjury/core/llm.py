@@ -16,6 +16,9 @@ Implements docs/contracts.md section 6:
   ``LLMError``.
 - The API token is never written to logs, traces, reports, exception text, or
   repr(). Error strings are redacted before they leave this module.
+- HTTP redirects (3xx) are never followed and ``Authorization`` is never
+  forwarded to a redirect target; the request fails with a sanitized
+  ``LLMError`` without retrying.
 """
 from __future__ import annotations
 
@@ -35,6 +38,35 @@ MAX_RETRIES = 2  # retries after the initial attempt (at most 3 requests)
 
 class LLMError(RuntimeError):
     """Model client failure. The message is always safe to log (token-free)."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx response; never follow it or forward Authorization."""
+
+    def _refuse(self, req, fp, code, msg, headers):
+        try:
+            fp.close()
+        except Exception:
+            pass
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "redirect refused",
+            headers,
+            None,
+        )
+
+    http_error_301 = _refuse
+    http_error_302 = _refuse
+    http_error_303 = _refuse
+    http_error_307 = _refuse
+    http_error_308 = _refuse
+
+
+def _open_url(request: urllib.request.Request, timeout: float):
+    """Open one request with an opener that never follows redirects."""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(request, timeout=timeout)
 
 
 def _first_env(*names: str) -> str:
@@ -176,7 +208,7 @@ class LLMClient:
             fatal_error: str | None = None
             try:
                 request = urllib.request.Request(url, data=data, headers=headers, method="POST")
-                response = urllib.request.urlopen(request, timeout=self.timeout)
+                response = _open_url(request, timeout=self.timeout)
                 raw = response.read()
             except urllib.error.HTTPError as exc:
                 status = int(getattr(exc, "code", 0) or 0)
@@ -189,12 +221,18 @@ class LLMClient:
                         exc.close()
                     except Exception:
                         pass
-                snippet = self._sanitize(body.strip())[:300]
-                last_error = f"HTTP {status}" + (f": {snippet}" if snippet else "")
-                if (status == 429 or 500 <= status <= 599) and attempt < attempts - 1:
-                    retry_after_error = True
-                else:
+                if 300 <= status <= 399:
+                    # Redirects are never followed; the request is not retried
+                    # and no headers (especially Authorization) go elsewhere.
+                    last_error = f"HTTP {status} redirect refused"
                     fatal_error = self._sanitize(f"model request failed ({last_error})")
+                else:
+                    snippet = self._sanitize(body.strip())[:300]
+                    last_error = f"HTTP {status}" + (f": {snippet}" if snippet else "")
+                    if (status == 429 or 500 <= status <= 599) and attempt < attempts - 1:
+                        retry_after_error = True
+                    else:
+                        fatal_error = self._sanitize(f"model request failed ({last_error})")
             except (
                 urllib.error.URLError,
                 TimeoutError,

@@ -38,8 +38,9 @@ from tapjury.shared.models import (
     Scope,
     UserProfile,
 )
-from tapjury.shared.paths import RunPaths, new_run_id, utc_now
+from tapjury.shared.paths import RunPaths, is_safe_run_id, new_run_id, utc_now
 from tapjury.shared.redact import redact_text
+from tapjury.shared.safety import SAFETY_BLOCKED_PREFIX
 
 MAX_WORKERS = 3
 DEFAULT_MAX_STEPS = 20
@@ -728,7 +729,14 @@ def _run_case_worker(
             error_text = (
                 redact_text(str(error_raw), literals) if error_raw else None
             )
+            safety_blocked = error_raw is not None and str(error_raw).startswith(
+                SAFETY_BLOCKED_PREFIX
+            )
+            if safety_blocked:
+                ok = False
             trace.action(round_no, action_dict, ok, error_text)
+            if safety_blocked:
+                trace.event(round_no, "safety_blocked", error_text or "")
             current_step = round_no
             new_obs_raw = getattr(result, "observation", None)
             if new_obs_raw is None:
@@ -966,13 +974,22 @@ def run_plan(
         )
 
     if run_id is not None:
-        if not isinstance(run_id, str) or not run_id.strip():
-            raise PlanError("run_id must be a non-empty string")
-        chosen_run_id = run_id.strip()
+        if not is_safe_run_id(run_id):
+            raise PlanError(f"invalid run_id: {run_id!r}")
+        chosen_run_id = run_id
     else:
         chosen_run_id = new_run_id()
+        if not is_safe_run_id(chosen_run_id):
+            raise PlanError(f"invalid run_id: {chosen_run_id!r}")
 
+    runs_root = Path(runs_dir).resolve()
     run_dir = Path(runs_dir) / chosen_run_id
+    try:
+        resolved_run_dir = run_dir.resolve()
+    except OSError as exc:
+        raise PlanError(f"cannot resolve run directory {run_dir}: {exc}") from None
+    if resolved_run_dir == runs_root or not resolved_run_dir.is_relative_to(runs_root):
+        raise PlanError(f"run directory escapes runs_dir: {run_dir}")
     if run_dir.exists():
         raise PlanError(f"run directory already exists: {run_dir}")
     try:

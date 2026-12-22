@@ -1,15 +1,19 @@
-"""Unit tests for tapjury.core.llm using fake HTTP transports.
+"""Unit tests for tapjury.core.llm using fake transports and loopback servers.
 
-非实机证据 / NOT evidence from a real browser or real product. These tests
-exercise the Anthropic Messages-compatible client against in-process fake
-``urlopen`` responses; they do not call a real model endpoint.
+非实机证据 / NOT evidence from a real browser or real product. Most tests use
+in-process fake responses; the redirect tests use temporary local HTTP servers
+bound to 127.0.0.1 only with a synthetic token. No test here calls a real model
+endpoint or external network.
 """
 from __future__ import annotations
 
 import http.client
+import http.server
 import io
 import json
+import threading
 import urllib.error
+from contextlib import contextmanager
 
 import pytest
 
@@ -108,7 +112,7 @@ def test_repr_and_error_never_expose_token(monkeypatch: pytest.MonkeyPatch) -> N
     def failing_urlopen(request, timeout=None):
         raise http_error(request.full_url, 500, f"upstream echo {token}".encode())
 
-    monkeypatch.setattr("urllib.request.urlopen", failing_urlopen)
+    monkeypatch.setattr("tapjury.core.llm._open_url", failing_urlopen)
     with pytest.raises(LLMError) as excinfo:
         client.complete("sys", [{"role": "user", "content": "hello"}])
     message = str(excinfo.value)
@@ -138,7 +142,7 @@ def test_request_protocol_and_text_only_extraction(monkeypatch: pytest.MonkeyPat
             }
         )
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("tapjury.core.llm._open_url", fake_urlopen)
     client = LLMClient(
         base_url="https://api.example.test/",
         token="tok-123",
@@ -172,7 +176,7 @@ def test_retry_429_and_5xx_then_success(monkeypatch: pytest.MonkeyPatch) -> None
             raise http_error(request.full_url, 429, b"rate limited")
         return FakeResponse({"content": [{"type": "text", "text": "ok"}]})
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("tapjury.core.llm._open_url", fake_urlopen)
     client = LLMClient(
         base_url="https://api.example.test", token="t", model="m", backoff_seconds=0
     )
@@ -189,7 +193,7 @@ def test_retry_stops_after_two_retries_and_4xx_is_not_retried(
         calls["n"] += 1
         raise http_error(request.full_url, 503, b"down")
 
-    monkeypatch.setattr("urllib.request.urlopen", always_500)
+    monkeypatch.setattr("tapjury.core.llm._open_url", always_500)
     client = LLMClient(
         base_url="https://api.example.test",
         token="tok-secret",
@@ -207,7 +211,7 @@ def test_retry_stops_after_two_retries_and_4xx_is_not_retried(
         calls["n"] += 1
         raise http_error(request.full_url, 400, b"bad")
 
-    monkeypatch.setattr("urllib.request.urlopen", bad_request)
+    monkeypatch.setattr("tapjury.core.llm._open_url", bad_request)
     with pytest.raises(LLMError):
         client.complete("s", [{"role": "user", "content": "x"}])
     assert calls["n"] == 1
@@ -220,7 +224,7 @@ def test_connection_errors_retry_then_fail(monkeypatch: pytest.MonkeyPatch) -> N
         calls["n"] += 1
         raise urllib.error.URLError("connection refused tok-secret")
 
-    monkeypatch.setattr("urllib.request.urlopen", conn_error)
+    monkeypatch.setattr("tapjury.core.llm._open_url", conn_error)
     client = LLMClient(
         base_url="https://api.example.test",
         token="tok-secret",
@@ -252,7 +256,7 @@ def test_invalid_json_response_raises_llm_error_without_retry(
         calls["n"] += 1
         return RawFake(b"not-json")
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("tapjury.core.llm._open_url", fake_urlopen)
     client = LLMClient(
         base_url="https://api.example.test", token="t", model="m", backoff_seconds=0
     )
@@ -285,7 +289,7 @@ def test_incomplete_read_while_reading_response_retries_and_succeeds(
             return broken
         return FakeResponse({"content": [{"type": "text", "text": "recovered"}]})
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("tapjury.core.llm._open_url", fake_urlopen)
     client = LLMClient(
         base_url="https://api.example.test",
         token="tok-secret",
@@ -317,7 +321,7 @@ def test_http_exception_from_urlopen_retries_then_succeeds(
             raise make_error()
         return FakeResponse({"content": [{"type": "text", "text": "ok"}]})
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("tapjury.core.llm._open_url", fake_urlopen)
     client = LLMClient(
         base_url="https://api.example.test", token="t", model="m", backoff_seconds=0
     )
@@ -343,7 +347,7 @@ def test_http_exception_exhaustion_caps_attempts_and_never_leaks_token(
         calls["n"] += 1
         raise make_error(token)
 
-    monkeypatch.setattr("urllib.request.urlopen", always_fail)
+    monkeypatch.setattr("tapjury.core.llm._open_url", always_fail)
     client = LLMClient(
         base_url="https://api.example.test",
         token=token,
@@ -371,10 +375,149 @@ def test_4xx_except_429_is_still_not_retried(
         calls["n"] += 1
         raise http_error(request.full_url, status, b"client error")
 
-    monkeypatch.setattr("urllib.request.urlopen", client_error)
+    monkeypatch.setattr("tapjury.core.llm._open_url", client_error)
     client = LLMClient(
         base_url="https://api.example.test", token="t", model="m", backoff_seconds=0
     )
     with pytest.raises(LLMError):
         client.complete("s", [{"role": "user", "content": "x"}])
     assert calls["n"] == 1
+
+
+def _make_recording_handler(
+    records: list[dict],
+    *,
+    redirect_status: int | None = None,
+    location: str | None = None,
+):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002 - quiet test server
+            return
+
+        def _handle(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(length) if length else b""
+            records.append(
+                {
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body,
+                }
+            )
+            if redirect_status is not None:
+                self.send_response(redirect_status)
+                if location is not None:
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            payload = json.dumps(
+                {"content": [{"type": "text", "text": "redirect target"}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = _handle
+        do_POST = _handle
+
+    return Handler
+
+
+@contextmanager
+def _local_http_server(
+    records: list[dict],
+    *,
+    redirect_status: int | None = None,
+    location: str | None = None,
+):
+    handler = _make_recording_handler(
+        records, redirect_status=redirect_status, location=location
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_3xx_redirects_are_refused_without_forwarding_authorization(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """Local loopback two-server test (127.0.0.1 only, synthetic token).
+
+    非实机/非外部网络证据：不访问真实模型端点。
+    """
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    token = "sk-SUPERSECRETTOKEN1234567890"
+    source_records: list[dict] = []
+    target_records: list[dict] = []
+    with _local_http_server(target_records) as target_server:
+        target_port = target_server.server_address[1]
+        location = f"http://127.0.0.1:{target_port}/v1/messages"
+        with _local_http_server(
+            source_records, redirect_status=status, location=location
+        ) as source_server:
+            source_port = source_server.server_address[1]
+            client = LLMClient(
+                base_url=f"http://127.0.0.1:{source_port}",
+                token=token,
+                model="m",
+                timeout=5,
+                max_retries=2,
+                backoff_seconds=0,
+            )
+            with pytest.raises(LLMError) as excinfo:
+                client.complete("sys", [{"role": "user", "content": "ping"}])
+
+    error = excinfo.value
+    # The configured endpoint got the original request once; 3xx is not retried.
+    assert len(source_records) == 1
+    assert source_records[0]["method"] == "POST"
+    assert source_records[0]["headers"].get("authorization") == f"Bearer {token}"
+    # The redirect target was never contacted and never saw Authorization.
+    assert target_records == []
+    assert not any("authorization" in rec["headers"] for rec in target_records)
+    assert f"HTTP {status}" in str(error)
+    assert "redirect refused" in str(error).lower()
+    assert token not in str(error)
+    assert token not in repr(error)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def test_loopback_configured_endpoint_still_works_with_no_redirect_opener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local loopback test only (synthetic token, no external network)."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    token = "sk-SYNTHETICLOOPBACKTOKEN123456"
+    records: list[dict] = []
+    with _local_http_server(records) as server:
+        port = server.server_address[1]
+        client = LLMClient(
+            base_url=f"http://127.0.0.1:{port}",
+            token=token,
+            model="m",
+            timeout=5,
+            backoff_seconds=0,
+        )
+        out = client.complete("sys", [{"role": "user", "content": "ping"}])
+    assert out == "redirect target"
+    assert len(records) == 1
+    assert records[0]["method"] == "POST"
+    assert records[0]["path"] == "/v1/messages"
+    assert records[0]["headers"].get("authorization") == f"Bearer {token}"
+    assert records[0]["headers"].get("anthropic-version") == "2023-06-01"
