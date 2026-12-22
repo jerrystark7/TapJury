@@ -68,8 +68,9 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
 - R1 单次涟漪：`ensureWindows()` 仅在新增/乱序时 `insertBefore`，不重挂已有
   `.window`；避免每次 `renderAll` 重启仍在场 `.ripple` 的 CSS 动画。
 - R2 活动画面：`frame` 事件预加载后替换 `.frame-img`，按帧间 `seq`/`ts_ms`
-  与 step 丢弃乱序旧帧；T-062 起活动帧为主画面（见下节），非 closed 的
-  `observation` 不再用步骤快照覆盖活动帧；`.window`/`.frame-img` 记录
+  与 step 丢弃乱序旧帧；T-062 起活动帧为主画面（见下节）；T-066（B-01）改为
+  “先活动帧、停留 ≥ MIN_ACTIVITY_DWELL_MS（500ms）后同动作权威 observation
+  快照接替”（见 T-066 增补）；`.window`/`.frame-img` 记录
   `data-frame-ts`、`data-frame-interval-ms`、`data-frame-display-latency-ms`、
   `data-last-hit-ts`；轨迹抽屉显示“活动帧 #n · 采集 +x.xxs · 间隔 Nms”。
 - R6 聚焦右栏：`.win-name-short` 首行完整短名，`.win-name-role` 与任务编号
@@ -82,17 +83,20 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
 
 ## T-030R2 R9/R10 增补
 
-- R9 结果晚于命中（T-062 更新）：T-058 事件顺序 `action(moves)` → 动作期间
-  `frame` → `observation`。`applyFrame()` 在 `c.inFlight` 动画期间只把最新帧
-  暂存为 `c.pendingActivity`（按 `seq`/采集 `ts_ms` 覆盖，可后台预加载但不
-  替换可见 `<img>`）；`finishInFlightAnimation()` 在 `hit`/`focus` 涟漪/焦点
-  触发一次后，优先取 `pendingActivity`（该动作期间采集的最新活动帧）预加载
-  切换（无白屏）并 `renderAll`，同动作 `pendingObs` 的步数/focus 元数据通过
-  `applyObservationMetadata` 并入；仅当无 `pendingActivity` 时才走
-  `pendingObs` 步骤快照。新 step 的 `action`/`observation`/`frame` 到达、
-  `finishObservationPreload` 的新 step 分支与 `cancelInFlightAnimation` 同步
-  清空 `pendingActivity`，丢弃过期旧帧；时序属性在帧实际显示时计算。真实
-  Chrome 用例
+- R9 结果晚于命中（T-062 更新 + T-066 B-01）：T-058 事件顺序 `action(moves)`
+  → 动作期间 `frame` → `observation`。`applyFrame()` 在 `c.inFlight` 动画期间
+  只把最新帧暂存为 `c.pendingActivity`（按 `seq`/采集 `ts_ms` 覆盖，可后台
+  预加载但不替换可见 `<img>`）；`finishInFlightAnimation()` 在 `hit`/`focus`
+  涟漪/焦点触发一次后，优先取 `pendingActivity`（该动作期间采集的最新活动帧）
+  预加载切换（无白屏）并 `renderAll`，同动作 `pendingObs` 的步数/focus 元数据
+  通过 `applyObservationMetadata` 并入；仅当无 `pendingActivity` 时才走
+  `pendingObs` 步骤快照。T-066 起活动帧显示后至少停留
+  `MIN_ACTIVITY_DWELL_MS`（500ms），同动作/不早于该帧的 open observation
+  快照在停留到期后预加载接替（修复 B-01：动作期间采集的活动帧可能早于输入
+  生效，永久保留会显示旧文字）；新 step 的 `action`/`observation`/`frame`
+  到达、`finishObservationPreload` 的新 step 分支与 `cancelInFlightAnimation`
+  同步清空 `pendingActivity` 与停留计时器，丢弃过期旧帧/暂存快照；时序属性在
+  帧实际显示时计算。真实 Chrome 用例
   `test_live_r9_moves_hold_result_frames_until_hit_then_latest_frame_no_blank`、
   `test_live_r9_observation_during_action_does_not_displace_activity_frame`、
   `test_live_r9_frame_newer_than_observation_during_action_wins`、
@@ -117,12 +121,12 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
   `pendingActivity` → `releasePendingActivity` 预加载并在 rAF 提交最新活动
   帧；`pendingObs` 仅并入元数据（`applyObservationMetadata`），无
   `pendingActivity` 时才走 `pendingObs` 快照。
-- 活动帧为主画面：`commitObservationDisplay()` 当当前 view 为活动帧且该
-  case 已收到真实帧（`c.hasFrames`/`c.frame`）时，非 `closed` 的
-  `observation` 只更新 `c.obs`/`c.step`/focus/pageKey 元数据与 pending 逻辑，
-  不切换 view；活动帧预加载进行中（`c.framePending`）到达的 open observation
-  同样等待该帧，避免快照闪现；`closed` 仍显示“应用已关闭”占位，`open_app`
-  后等新活动帧或快照；无 frame 的旧运行/回放保持步骤快照行为。
+- 活动帧为主画面（已被 T-066 取代）：T-062 曾让 `commitObservationDisplay()`
+  在显示过活动帧后对一切非 `closed` observation 只更新元数据、不切换 view；
+  T-032R4 复审 B-01 证明这会在活动帧早于输入生效时永久显示旧文字，T-066
+  已改为“活动帧停留 `MIN_ACTIVITY_DWELL_MS` 后由同动作权威 observation
+  快照接替”（见下节）；`closed` 仍显示“应用已关闭”占位，`open_app` 后仍先
+  显示新活动帧并按停留/接替规则处理；无 frame 的旧运行/回放保持步骤快照。
 - 帧过期与初始/无移动动作帧：`frameIsStale()` 删除与 observation view `seq`
   的比较，只比较帧间 `seq`/采集 `ts_ms` 与 step；真实 frame 无 `step` 时按
   inFlight/lastAction 推断（`frameStepContext`）；非 inFlight 的 frame 正常预加载
@@ -132,10 +136,48 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
   `data-frame-interval-ms`/`data-frame-display-latency-ms`/`data-frame-index`/
   `data-last-hit-ts` 在实际显示时写入；轨迹仍列出所有有效 frame 事件。
 - 用例：新增
-  `test_live_t062_real_runner_order_activity_frames_primary_visible`（真实顺序
-  端到端 + 初始帧 + open_app/done + close 占位 + 40ms DOM 采样占比/持续时长/
-  帧序号/涟漪时序/轨迹）；更新 `test_live_r2_frame_events_*`、
+  `test_live_t062_real_runner_order_activity_frames_dwell_then_snapshot`
+  （T-066 更新后的名称；真实顺序端到端 + 初始帧 + open_app/done + close 占位 +
+  40ms DOM 采样占比/持续时长/帧序号/涟漪时序/轨迹）；更新 `test_live_r2_frame_events_*`、
   `test_live_r2_replay_advances_frames_*` 与 `test_live_r9_*` 中“observation
   覆盖活动帧”的旧断言为新语义。`TAPJURY_HEADLESS=1 uv run pytest
   tests/web/test_live_page.py -q` → 42 passed；`tests/web -q` → 149 passed,
   1 skipped。
+
+
+## T-066 增补（B-01：先活动帧、可感知停留后权威 observation 快照接替）
+
+- 背景：T-032R4 复审 B-01 指出 T-062 的 `observationKeepsActivityFrame()`
+  在显示过活动帧后让一切非 closed observation 永不覆盖画面；真实 runner 在
+  `act` 期间缓冲的活动帧可能早于输入生效（200ms 节流），固定样例 3/6 个
+  fill 动作（N-01 第 2 步标题“出门清单”、N-02 第 2 步正文“周六去灵隐”、
+  N-03 第 1 步正文“周六在北门集合”）命中/聚焦后一直显示旧画面，正确的
+  observation 快照被丢弃。
+- 新显示语义（`web/live/live.js`）：常量 `MIN_ACTIVITY_DWELL_MS = 500`
+  （`window.__tjLiveTiming` 可读，直播与回放同值）。活动帧在命中/聚焦后
+  仍优先提交（R9 不早于命中/涟漪，R2 真实活动帧可见）；`commitFrameDisplay()`
+  记录 `activityShownAt` 并 `scheduleAuthorityReveal()` 安排停留到期计时器
+  （`activityDwellTimer`/`activityDwellToken`）。
+  `observationIsNewerThanFrame()` 只把 step 与事件 `seq` 均不早于当前活动帧
+  的 open observation 视为权威结果；`presentObservation()` 在活动帧显示后
+  同动作 observation 到达时先 `applyObservationMetadata()` 并入步数/focus
+  元数据，等停留到期（或已过停留时长）后经 `queueObservationDisplay()`
+  `new Image()` 预加载再原子切换（不清空旧图、无白屏）。停留期间新
+  action/step、关闭、重置（`resetDerived` 清计时器）均取消计时器并丢弃过期
+  暂存快照；`closed` 立即显示占位；无活动帧保持步骤快照；open→open 的
+  `obsPageKey`（url/viewport）变化（N-04）提前接替（closed↔open 不停留提前）；
+  观察快照后到达的更高 `seq`/step 真实活动帧正常显示并重新按停留/接替规则
+  处理；迟到（`seq` 早于当前帧）observation 不回滚更新的帧。静态 seek/
+  `animate=false` 立即显示权威快照（或该时刻最新帧），不启动停留计时器、
+  不重触发涟漪。
+- 用例：`test_live_t062_real_runner_order_activity_frames_dwell_then_snapshot`
+  （真实 runner 顺序直播端到端 + 停留/接替 + 新 step 丢弃 step-0003 快照 +
+  40ms 采样 + close/open_app/done/初始帧），
+  `test_live_t066_real_sample_replay_fill_dwell_then_snapshot_content`
+  （固定真实样例回放 N-01 第 2 步/N-02 第 2 步/N-03 第 1 步/N-01 第 4 步：
+  活动帧停留 ≥dwell→对应真实 observation 快照，真实文件 1280×800 与像素
+  签名区分旧/新内容、无白屏、填充无涟漪/点击单次涟漪），
+  `test_live_t066_replay_seek_static_authority_snapshot_and_no_retrigger`，
+  `test_live_t066_page_key_change_reveals_authority_snapshot_early`；
+  `tests/web/live_stub_server.py` 增加可选 `sample_root` 以提供真实样例文件。
+  既有 T-062/R2/R9 断言已更新为“停留后接替”语义。

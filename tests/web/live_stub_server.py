@@ -7,6 +7,7 @@ No external network access.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import struct
 import threading
@@ -106,6 +107,10 @@ class StubState:
         self.sse_sinces: list[int] = []
         self.stop_bodies: list[dict[str, Any]] = []
         self.requests: list[tuple[str, str]] = []
+        # Optional: serve real files (e.g. samples/replay-demo) for /runs/... image
+        # paths instead of the placeholder 1280x800 PNG / 1x1 JPEG.
+        self.sample_root: Path | None = None
+        self.served_sample_files: dict[str, str] = {}
         self.closed = False
         self.shutdown = False
 
@@ -185,11 +190,16 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/assets/brand/logo-mark.svg":
             self._send(200, _LOGO, "image/svg+xml")
             return
-        if path.startswith("/runs/") and path.endswith(".png"):
-            self._send(200, _SHOT_PNG, "image/png")
-            return
-        if path.startswith("/runs/") and path.endswith(".jpg"):
-            self._send(200, _SHOT_JPG, "image/jpeg")
+        if path.startswith("/runs/") and (path.endswith(".png") or path.endswith(".jpg")):
+            content_type = "image/png" if path.endswith(".png") else "image/jpeg"
+            sample = self._sample_file(path)
+            if sample is not None:
+                data = sample.read_bytes()
+                with state.cond:
+                    state.served_sample_files[path] = hashlib.sha256(data).hexdigest()
+                self._send(200, data, content_type)
+                return
+            self._send(200, _SHOT_PNG if path.endswith(".png") else _SHOT_JPG, content_type)
             return
         if path.startswith("/report/"):
             self._send(200, "<!doctype html><title>报告</title><p>报告</p>".encode("utf-8"), "text/html; charset=utf-8")
@@ -216,6 +226,22 @@ class _Handler(BaseHTTPRequestHandler):
                 self._stream_events(since)
                 return
         self._send(404, b"", "text/plain")
+
+    def _sample_file(self, path: str) -> Path | None:
+        root = self.stub.state.sample_root
+        if root is None:
+            return None
+        parts = [p for p in path.split("/") if p]
+        if len(parts) < 3 or parts[0] != "runs":
+            return None
+        rel = "/".join(parts[2:])
+        try:
+            candidate = (root / rel).resolve()
+            if not candidate.is_file() or root.resolve() not in candidate.parents:
+                return None
+            return candidate
+        except (OSError, ValueError):
+            return None
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
