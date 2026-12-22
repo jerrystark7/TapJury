@@ -21,7 +21,9 @@
 ## 消费的 API
 
 - `GET /api/runs/<id>`：读取 `source`、`status/pending`、`live.available`、
-  `report_available`、`product`；`source=="replay"` 自动进入回放模式，
+  `report_available`、`product`、`runtime`（T-041 F-02：`runtime.executor`
+  缺省 `local-chrome`，`runtime.model_mode` 仅在实际调用有记录时为
+  `deepseek` 或 `deepseek+jev`）；`source=="replay"` 自动进入回放模式，
   URL `?replay=1` 也强制回放模式。
 - `GET /api/runs/<id>/events?since=<seq>`（SSE `event: live` /
   `event: closed` / `event: unavailable`）：按 `seq` 去重；断线后以
@@ -87,7 +89,13 @@
   “回放”状态旁常驻第二枚 `#snapshot-badge`“步骤快照”小标（连接重试/已结束期间
   同样保留；旧运行无实时事件时沿用原“步骤快照”提示），不宣称连续活动帧。
 - 顶部：产品/平台、回放徽标、连接状态（实时/连接重试中·最后更新于/已结束/
-  步骤快照）、实际耗时、运行编号、本轮计划、活跃/排队/已验证/已发现问题/
+  步骤快照）、**实际运行模式与执行位置**（`#runtime-label`，带 `data-runtime`；
+  只由 `GET /api/runs/<id>` 的 `runtime` 计算：`local-chrome` 显示
+  `本地隔离 Chrome`，云/其他可读值显示 `隔离云浏览器` 或原值；`deepseek` →
+  `DeepSeek`、`deepseek+jev` → `DeepSeek + Jev`，缺失/空/未知显示
+  `模型模式未记录`，不从计划或 plan.json 推断，也不展示任何凭据；实时与回放
+  模式都显示，meta 未返回/失败时保持“模型模式未记录”占位）、实际耗时、运行
+  编号、本轮计划、活跃/排队/已验证/已发现问题/
   阻塞（全部由事件计算；计划未形成显示“正在规划”）、查看报告入口、减弱动效
   开关（同时尊重 `prefers-reduced-motion`，保留静态指针与静态命中环）。
 - 底部控制栏：总览、用户切换、聚焦、轨迹（抽屉，带真实时间与真实快照链接，

@@ -1528,6 +1528,193 @@ def test_live_b1_replay_with_moves_ripples_once_per_step(browser):
             assert errors == [], f"page errors: {errors}"
 
 
+# ------------------------------------------- T-041 F-02 runtime label (live/replay)
+
+
+def _single_case_events() -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+
+    def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+        seq = len(events) + 1
+        events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+    add("run_started", {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": [{"user_id": "U1", "name": "小禾·新手", "color_index": 0}],
+        "cases": [{"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建笔记", "priority": "P1", "scope": "must", "goal": "创建一条笔记"}],
+        "must_total": 1, "explore_total": 0,
+    })
+    add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建一条笔记", "priority": "P1", "title": "创建笔记"}, "A-01")
+    add("observation", _obs_data(0, "A-01"), "A-01")
+    add("verdict", {"case_id": "A-01", "result": "PASS", "reason": "内容一致", "issue": None, "missing": []}, "A-01")
+    add("run_finished", {"status": "completed"})
+    return events
+
+
+@contextmanager
+def open_page_with_console(browser: Browser, viewport: tuple[int, int] = (1440, 900)) -> Iterator[tuple[Page, list[str], list[str]]]:
+    context = browser.new_context(viewport={"width": viewport[0], "height": viewport[1]}, locale="zh-CN")
+    page = context.new_page()
+    errors: list[str] = []
+    console_errors: list[str] = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+    try:
+        yield page, errors, console_errors
+    finally:
+        try:
+            context.close()
+        except Exception:
+            pass
+
+
+def _rects_overlap(a: dict[str, float], b: dict[str, float]) -> bool:
+    return not (
+        a["x"] + a["width"] <= b["x"] + 1
+        or b["x"] + b["width"] <= a["x"] + 1
+        or a["y"] + a["height"] <= b["y"] + 1
+        or b["y"] + b["height"] <= a["y"] + 1
+    )
+
+
+def _assert_runtime_label_visible(page: Page, viewport: tuple[int, int]) -> None:
+    vw, vh = viewport
+    label = page.locator("#runtime-label")
+    expect(label).to_be_visible()
+    box = _bbox(label)
+    assert box["width"] > 0 and box["height"] > 0, box
+    assert box["x"] >= -1, f"runtime label clipped left: {box}"
+    assert box["x"] + box["width"] <= vw + 1, f"runtime label overflows {vw}px: {box}"
+    assert box["y"] >= -1, f"runtime label above viewport: {box}"
+    assert box["y"] + box["height"] <= vh + 1, f"runtime label below viewport {vh}px: {box}"
+    metrics = page.evaluate("() => ({sw: document.documentElement.scrollWidth, iw: window.innerWidth})")
+    assert metrics["sw"] <= metrics["iw"] + 1, f"horizontal overflow: {metrics}"
+    for sel in ("#product-label", "#stream-chip", "#snapshot-badge", "#replay-badge", "#elapsed", "#btn-plan", "#run-id"):
+        other = page.locator(sel)
+        if other.count() and other.is_visible():
+            ob = other.bounding_box()
+            if ob:
+                assert not _rects_overlap(box, ob), f"runtime label overlaps {sel}: {box} vs {ob}"
+    on_top = page.evaluate("""() => {
+      const node = document.querySelector('#runtime-label');
+      if (!node) return false;
+      const r = node.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!(hit && (hit === node || node.contains(hit)));
+    }""")
+    assert on_top, "runtime label is occluded or off-screen"
+
+
+def test_live_runtime_label_static_contract_unit():
+    html = (LIVE_DIR / "live.html").read_text(encoding="utf-8")
+    js = (LIVE_DIR / "live.js").read_text(encoding="utf-8")
+    css = (LIVE_DIR / "live.css").read_text(encoding="utf-8")
+    assert 'id="runtime-label"' in html
+    assert 'data-runtime=' in html
+    assert "模型模式未记录" in html
+    for token in ("本地隔离 Chrome", "隔离云浏览器", "DeepSeek + Jev", "DeepSeek", "模型模式未记录", "实际模式："):
+        assert token in js, f"live.js missing runtime wording: {token}"
+    assert "runtime-label" in css and ".runtime-label" in css
+    assert "overflow-wrap: anywhere" in css
+    fn = js[js.index("function deriveRuntimeDisplay"):js.index("function renderRuntimeLabel")]
+    assert "meta" in fn and ".runtime" in fn
+    assert "plan" not in fn.lower()
+    assert "api_key" not in js.lower() and "Authorization" not in js
+
+
+@requires_chrome
+@pytest.mark.parametrize(
+    ("executor", "model_mode", "expected", "expected_key"),
+    [
+        ("local-chrome", "deepseek", "本地隔离 Chrome · DeepSeek", "local-chrome-deepseek"),
+        ("local-chrome", "deepseek+jev", "本地隔离 Chrome · DeepSeek + Jev", "local-chrome-deepseek-jev"),
+        ("local-chrome", None, "本地隔离 Chrome · 模型模式未记录", "local-chrome-unrecorded"),
+        ("cloud", "deepseek", "隔离云浏览器 · DeepSeek", "cloud-browser-deepseek"),
+        ("local-chrome", "custom-model-v2", "本地隔离 Chrome · custom-model-v2", "local-chrome-other"),
+        ("local-chrome", "sk-live-secret-1234567890", "本地隔离 Chrome · 模型模式未记录", "local-chrome-unrecorded"),
+    ],
+)
+def test_live_runtime_label_reflects_actual_runtime_live(browser, executor, model_mode, expected, expected_key):
+    events = _single_case_events()
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        runtime: dict[str, Any] = {"executor": executor}
+        if model_mode is not None:
+            runtime["model_mode"] = model_mode
+        # plan preview model mention is a decoy: only runtime.model_mode is authoritative
+        srv.state.meta.update({"runtime": runtime, "plan": {"model_mode": "deepseek+jev"}})
+        srv.state.set_events(events, hold_open=True)
+        for viewport in ((1440, 900), (390, 844)):
+            with open_page_with_console(browser, viewport) as (page, errors, console_errors):
+                page.goto(f"{srv.base_url}/live/{RUN_ID}")
+                label = page.locator("#runtime-label")
+                expect(label).to_contain_text(expected)
+                expect(label).to_have_attribute("data-runtime", expected_key)
+                if "模型模式未记录" in expected:
+                    expect(label).not_to_contain_text("DeepSeek")
+                    expect(label).not_to_contain_text("Jev")
+                if "sk-" in (model_mode or ""):
+                    assert "sk-live-secret" not in page.content()
+                _assert_runtime_label_visible(page, viewport)
+                assert errors == [], f"page errors: {errors}"
+                assert console_errors == [], f"console errors: {console_errors}"
+
+
+@requires_chrome
+def test_live_runtime_label_replay_mode_shows_actual_runtime(browser):
+    events = _single_case_events()
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.meta.update({
+            "status": "completed",
+            "source": "replay",
+            "report_available": True,
+            "runtime": {"executor": "local-chrome", "model_mode": "deepseek+jev"},
+        })
+        srv.state.set_events(events, hold_open=False)
+        for viewport in ((1440, 900), (390, 844)):
+            with open_page_with_console(browser, viewport) as (page, errors, console_errors):
+                page.goto(f"{srv.base_url}/live/{RUN_ID}?replay=1")
+                expect(page.locator("#replay-badge")).to_be_visible()
+                label = page.locator("#runtime-label")
+                expect(label).to_contain_text("本地隔离 Chrome · DeepSeek + Jev")
+                expect(label).to_have_attribute("data-runtime", "local-chrome-deepseek-jev")
+                _assert_runtime_label_visible(page, viewport)
+                assert errors == [], f"page errors: {errors}"
+                assert console_errors == [], f"console errors: {console_errors}"
+
+
+@requires_chrome
+def test_live_runtime_label_old_replay_demo_shows_unrecorded_not_plan(browser):
+    events_path = REPO_ROOT / "samples" / "replay-demo" / "live" / "events.jsonl"
+    assert events_path.is_file(), "samples/replay-demo snapshot missing"
+    raw_events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.meta.pop("runtime", None)
+        srv.state.meta.update({
+            "status": "completed",
+            "source": "replay",
+            "report_available": True,
+            # decoy: plan/preview mentions must never be inferred as actual runtime
+            "plan": {"model_mode": "deepseek+jev"},
+        })
+        srv.state.set_events(raw_events, hold_open=False)
+        for viewport in ((1440, 900), (390, 844)):
+            with open_page_with_console(browser, viewport) as (page, errors, console_errors):
+                page.goto(f"{srv.base_url}/live/{RUN_ID}?replay=1")
+                expect(page.locator("#replay-badge")).to_be_visible()
+                expect(page.locator(".window")).to_have_count(3)
+                label = page.locator("#runtime-label")
+                expect(label).to_have_text("实际模式：本地隔离 Chrome · 模型模式未记录")
+                expect(label).to_have_attribute("data-runtime", "local-chrome-unrecorded")
+                expect(label).not_to_contain_text("DeepSeek")
+                expect(label).not_to_contain_text("Jev")
+                _assert_runtime_label_visible(page, viewport)
+                assert errors == [], f"page errors: {errors}"
+                assert console_errors == [], f"console errors: {console_errors}"
+
+
 # ----------------------------------------------------------- replay requests order
 
 
