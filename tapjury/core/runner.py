@@ -1120,6 +1120,41 @@ def _observed_steps(trace_events: list[dict[str, Any]]) -> set[int]:
     return steps
 
 
+def _observation_step_texts(trace_events: list[dict[str, Any]]) -> dict[int, str]:
+    """Extract the per-step visible text/state the judge sees in the trace.
+
+    Matches what ``render_judge_user_content`` renders for each observation
+    event (app_state, title, url, text and element id/role/name/value) so
+    evidence summaries can be bound to the same visible content. Trace events
+    are already redacted by ``_TraceWriter``.
+    """
+    step_texts: dict[int, str] = {}
+    for event in trace_events:
+        if not (
+            isinstance(event, dict)
+            and event.get("kind") == "observation"
+            and isinstance(event.get("step"), int)
+            and not isinstance(event.get("step"), bool)
+        ):
+            continue
+        parts: list[str] = []
+        for key in ("app_state", "title", "url", "text"):
+            value = event.get(key)
+            if isinstance(value, str) and value:
+                parts.append(value)
+        elements = event.get("elements")
+        if isinstance(elements, list):
+            for element in elements:
+                if not isinstance(element, dict):
+                    continue
+                for key in ("id", "role", "name", "value"):
+                    value = element.get(key)
+                    if isinstance(value, str) and value:
+                        parts.append(value)
+        step_texts[event["step"]] = "\n".join(parts)
+    return step_texts
+
+
 def _safe_stop(session: Any) -> None:
     try:
         session.stop()
@@ -1161,11 +1196,14 @@ def _format_rejudge_correction(
     lines.append(
         "要求：仅为每个必须检查点引用上述合法 id（逐字一致），step 只能取上述整数步，"
         "summary 必须陈述该步画面中正面观察到的事实（不得使用“未出现/不存在/无正面证据”等负面自述）；"
-        "FAIL 仍需完整 issue。"
+        "evidence summary 必须用引号逐字引用该步观察文本中的可见文字/状态"
+        "（如 “…”/「…」/『…』/《…》/ \"...\" / '...'），且引文必须能在该 step 的 observation 文本"
+        "（text/title/elements）中找到；FAIL 仍需完整 issue。"
     )
     lines.append(
         "不可观察的检查点（条件在轨迹中未出现、不存在或无法观察）不得编造正面证据或勉强引用："
-        "必须写入 missing 并给 BLOCKED（含检查点 id 与原因）。请基于同一轨迹重新输出完整 JSON。"
+        "不可观察/不存在的检查点不得引用，必须列入 missing 并给 BLOCKED（含检查点 id 与原因）；"
+        "该检查点 id 与原因写入 missing，必须给 BLOCKED。请基于同一轨迹重新输出完整 JSON。"
     )
     lines.append(
         "对“不应出现错误/不弹出提示/不崩溃”类条件，正面观察是“未出现/未崩溃/正常”等，可引用；"
@@ -1184,6 +1222,7 @@ def _request_judge_verdict(
     llm: Any,
     literals: tuple[str, ...],
     review: bool,
+    step_texts: Mapping[int, str] | None = None,
 ) -> dict[str, Any]:
     label = "复核判定" if review else "判定"
     correction: str | None = None
@@ -1201,6 +1240,7 @@ def _request_judge_verdict(
             operator_finished_by=finish_reason,
             operator_summary=operator_summary,
             redact_literals=literals,
+            step_texts=step_texts,
         )
 
     def blocked_unavailable(detail: str) -> dict[str, Any]:
@@ -1280,7 +1320,9 @@ def _request_judge_verdict(
         data["verdict"] = normalized
 
         if normalized in ("PASS", "FAIL"):
-            problems = evidence_reference_problems(case, data, observed_steps)
+            problems = evidence_reference_problems(
+                case, data, observed_steps, step_texts=step_texts
+            )
             if problems and rejudge_left > 0:
                 rejudge_left -= 1
                 rejudge_pending = data
@@ -1338,6 +1380,7 @@ def _judge_case(
     literals: tuple[str, ...],
 ) -> dict[str, Any]:
     observed_steps = _observed_steps(trace_events)
+    step_texts = _observation_step_texts(trace_events)
     verdict = _request_judge_verdict(
         case,
         trace_events,
@@ -1347,6 +1390,7 @@ def _judge_case(
         llm=llm,
         literals=literals,
         review=False,
+        step_texts=step_texts,
     )
     if verdict.get("result") != "FAIL":
         return verdict
@@ -1362,6 +1406,7 @@ def _judge_case(
         llm=llm,
         literals=literals,
         review=True,
+        step_texts=step_texts,
     )
     if review_verdict.get("result") == "FAIL":
         # Both independent judgments agree on FAIL with complete checkpoint

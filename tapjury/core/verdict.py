@@ -8,8 +8,12 @@ Implements the TJCore validation rules in docs/contracts.md section 6:
    ``evidence`` with an integer step that has an observation event in the trace
    and a non-empty summary that states a positively observed fact; a summary
    that admits the checkpoint condition was not observed / does not exist /
-   has no positive evidence is not legal evidence; otherwise downgrade to
-   BLOCKED and list what is missing.
+   has no positive evidence is not legal evidence. A summary must quote at
+   least one visible text/state with quotation marks; when per-step
+   observation texts (``step_texts``) are supplied, at least one quoted span
+   must appear verbatim (after whitespace/quote/punctuation normalisation) in
+   that step's observation text; otherwise downgrade to BLOCKED and list what
+   is missing.
 3. FAIL requires ``issue.category`` in {data_loss, functional, ux} and a
    non-empty ``issue.signature``; otherwise downgrade to BLOCKED with missing
    containing "判定输出不完整：issue".
@@ -20,6 +24,7 @@ Implements the TJCore validation rules in docs/contracts.md section 6:
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Iterable, Mapping
 
 from tapjury.shared.models import PRIORITY_BY_CATEGORY, Case
@@ -113,9 +118,6 @@ _NEGATIVE_SUMMARY_META_PHRASES = (
     "无证据支持",
     "没有证据支持",
     "指向不存在的",
-    "未满足",
-    "无法满足",
-    "未达成",
     "no positive evidence",
     "no positive observation",
     "no evidence available",
@@ -128,17 +130,22 @@ _NEGATIVE_SUMMARY_META_PHRASES = (
 # Negated observation statements ("未出现", "未观察到", "不存在", "未见"...).
 # A matched phrase is only rejected when it is not a safe absence-of-defect
 # observation such as "页面未出现报错，保存成功" for a no-error checkpoint.
+_UI_NOUNS = (
+    "按钮|控件|入口|选项|字段|文本|文字|标签|链接|标题|正文|列表|页面|界面|"
+    "提示|元素|图标|菜单|弹窗|内容|结果|截图"
+)
 _NEGATED_OBSERVATION_ZH_RE = re.compile(
     r"(?:"
-    r"(?:均|都|始终|一直|全程|全部|从未|从没|并|也|却|仍|仍未|尚未|还未|还)?未(?:曾)?(?:能|可)?"
-    r"(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现|渲染(?:出)?|弹出|出现过)"
-    r"|(?:没有|没)(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现|渲染(?:出)?|弹出)"
+    r"(?:均|都|始终|一直|全程|全部|从未|从没|并|也|却|仍|仍未|尚未|还未|还)?"
+    r"(?:未|不|没有|没)(?:曾|能|可|再|会)?"
+    r"(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现|渲染(?:出)?|加载(?:出)?|弹出|出现过|露出)"
+    r"|(?:没有|没)(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现|渲染(?:出)?|加载(?:出)?|弹出)"
     r"|不存在"
     r"|未见(?:到)?"
     r"|不可见|看不见|看不到|缺席"
     r"|不可(?:观察到|观察|看到|看见|确认)"
-    r"|无法(?:观察到|观察|看到|看见|查看|确认到|确认)"
-    r"|未能(?:观察到|观察|看到|看见|确认到|确认)"
+    r"|无法(?:观察到|观察|看到|看见|查看|确认到|确认|显示|展示|呈现|渲染|加载|弹出|出现|找到|发现)"
+    r"|未能(?:观察到|观察|看到|看见|确认到|确认|显示|展示|呈现|渲染|加载|弹出)"
     r"|(?:看|找)不到"
     r"|(?:均|都|始终|一直|全程|全部|从未|从没|并|也|却|仍|尚未|还未|还)?"
     r"(?:未|没(?:有)?)[^，。；;,\n]{0,4}?"
@@ -146,18 +153,28 @@ _NEGATED_OBSERVATION_ZH_RE = re.compile(
     r"|(?:(?:没有|没|并无)(?:任何|该|此|这个|那个)?"
     r"|无(?!需|须|论|疑|比|限|关|误|穷|缘|视|线|声|形|色|数|尽|止|瑕|缝))"
     r"[^，。；;,\n]{0,12}"
-    r"(?:按钮|控件|入口|选项|字段|文本|文字|标签|链接|标题|正文|列表|页面|界面|提示|元素|图标|菜单|弹窗|内容|结果)"
+    r"(?:" + _UI_NOUNS + r")"
+    r"|(?:" + _UI_NOUNS + r")"
+    r"[^，。；;,\n]{0,10}?(?:完全|均|都)?(?:缺失|缺席|不在(?:页面|界面|截图|画面|屏幕|轨迹)(?:中|里|上)?)"
+    r"|(?:" + _UI_NOUNS + r")"
+    r"[^，。；;,\n]{0,10}?(?:渲染|加载|显示|呈现|展示)(?:失败|不出来|不出|不了)(?=[，。；;！!？?\s]|$)"
+    r"|(?:渲染|加载)(?:失败|出错|异常)"
     r")"
 )
 _NEGATED_OBSERVATION_EN_RE = re.compile(
     r"(?:"
-    r"\bnot\s+(?:observed|seen|visible|found|shown|displayed|present|rendered)\b"
-    r"|\bnever\s+(?:appeared|shown|displayed|observed|rendered)\b"
-    r"|\bdid\s+not\s+(?:appear|show|display|render)\b"
-    r"|\bdoes\s+not\s+(?:exist|appear|show|display|render)\b"
+    r"\bnot\s+(?:observed|seen|visible|found|shown|displayed|present|rendered|there|available|located)\b"
+    r"|\bnever\s+(?:appeared|shown|displayed|observed|rendered|loaded|present)\b"
+    r"|\b(?:did\s+not|didn't)\s+(?:appear|show|display|render|load|see|find|locate|observe|notice|confirm)\b"
+    r"|\b(?:does\s+not|doesn't|do\s+not|don't)\s+(?:exist|appear|show|display|render|load|contain|include)\b"
+    r"|\b(?:is|are|was|were)\s+(?:not\s+there|not\s+visible|not\s+present|not\s+shown|not\s+displayed|not\s+rendered|not\s+found|missing|absent)\b"
+    r"|\b(?:isn't|aren't|wasn't|weren't)\s+(?:there|visible|present|shown|displayed|rendered|found|missing|absent)\b"
     r"|\bnon-?existent\b|\babsent\b|\bmissing\s+from\b"
-    r"|\bcannot\s+be\s+(?:observed|seen|found|located|confirmed)\b"
-    r"|\bunable\s+to\s+(?:observe|see|find|locate|confirm)\b"
+    r"|\b(?:could\s+not|couldn't|cannot|can't|can\s+not|unable\s+to)\s+(?:be\s+)?(?:observe[ds]?|see|seen|find|found|locate[ds]?|confirm(?:ed)?|render(?:ed)?|display(?:ed)?)\b"
+    r"|\bno\s+such\b[^.!?\n]{0,60}?\b(?:exists?|present|visible|found|shown|displayed|rendered)\b"
+    r"|\bno\s+such\s+(?:button|control|element|field|option|label|text|link|menu|dialog|modal|icon|item|entry|page)\b"
+    r"|\bthere\s+(?:is|are)\s+no\b|\bthere's\s+no\b"
+    r"|\bfailed\s+to\s+(?:render|load|show|display|appear|find|locate|observe)\b"
     r")",
     re.IGNORECASE,
 )
@@ -234,19 +251,138 @@ _NEGATIVE_SUMMARY_META_RE = re.compile(
     r"|指向不存在的"
 )
 
-_SCOPE_BOUNDARY_RE = re.compile(r"[，。；;！!？?\n,/]|并且|同时|但是|不过|然而|且|但|而")
+_SCOPE_BOUNDARY_RE = re.compile(r"[，。；;！!？?\n,/.]|并且|同时|但是|不过|然而|且|但|而")
+
+# Bounded window so negation-scope classification stays linear even for very
+# long summaries (N-18).
+_SCOPE_SCAN_WINDOW = 120
+
+# Validation only inspects the leading window of a summary; anything past it
+# would otherwise make classification unbounded (N-18).
+MAX_EVIDENCE_SUMMARY_CHARS = 4000
+
+_QUOTE_PAIRS = ("“”", "「」", "『』", "《》", "‘’")
+_ASCII_SINGLE_QUOTE_RE = re.compile(r"(?<![A-Za-z0-9])'([^'\n]+?)'(?![A-Za-z0-9])")
+_PUNCT_TRANSLATION = str.maketrans(
+    {
+        "“": '"',
+        "”": '"',
+        "„": '"',
+        "‟": '"',
+        "″": '"',
+        "＂": '"',
+        "‘": "'",
+        "’": "'",
+        "‚": "'",
+        "‛": "'",
+        "′": "'",
+        "＇": "'",
+        "「": '"',
+        "」": '"',
+        "『": '"',
+        "』": '"',
+        "《": '"',
+        "》": '"',
+        "，": ",",
+        "。": ".",
+        "；": ";",
+        "：": ":",
+        "！": "!",
+        "？": "?",
+        "（": "(",
+        "）": ")",
+        "【": "[",
+        "】": "]",
+        "、": ",",
+        "　": " ",
+        "—": "-",
+        "–": "-",
+        "－": "-",
+        "…": "...",
+    }
+)
+_CITATION_BINDING_REASON = (
+    "未引用该步观察文本中可见的正面内容"
+    "（evidence summary 必须含至少一处引号引文，且引文须能在该 step 的 "
+    "observation 文本中找到）"
+)
 
 
 def _negation_scope(text: str, start: int, end: int) -> str:
-    """Return the local phrase governed by a negated-observation match."""
-    next_boundary = _SCOPE_BOUNDARY_RE.search(text, end)
-    after_end = next_boundary.start() if next_boundary else len(text)
+    """Return the local phrase governed by a negated-observation match.
+
+    Scans are bounded to a short window so classifying many matches on a long
+    summary is O(n) instead of quadratic.
+    """
+    limit = len(text)
+    after_limit = min(limit, end + _SCOPE_SCAN_WINDOW)
+    next_boundary = _SCOPE_BOUNDARY_RE.search(text, end, after_limit)
+    after_end = next_boundary.start() if next_boundary else after_limit
     after = text[end:after_end].strip()
     if after:
         return after
-    boundaries = list(_SCOPE_BOUNDARY_RE.finditer(text, 0, start))
-    before_start = boundaries[-1].end() if boundaries else 0
+    before_start = max(0, start - _SCOPE_SCAN_WINDOW)
+    last_boundary = None
+    for boundary in _SCOPE_BOUNDARY_RE.finditer(text, before_start, start):
+        last_boundary = boundary
+    if last_boundary is not None:
+        before_start = last_boundary.end()
     return text[before_start:start].strip()
+
+
+def _normalize_visible(text: Any) -> str:
+    """Normalise visible text for quote binding comparisons."""
+    if not isinstance(text, str) or not text:
+        return ""
+    normalized = unicodedata.normalize("NFKC", text)
+    normalized = normalized.translate(_PUNCT_TRANSLATION)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized.casefold()
+
+
+def _extract_quotes(text: str) -> list[str]:
+    """Return non-empty quoted spans from a summary (all supported styles)."""
+    if not isinstance(text, str) or not text:
+        return []
+    quotes: list[str] = []
+    for pair in _QUOTE_PAIRS:
+        opening, closing = pair[0], pair[1]
+        cursor = 0
+        while True:
+            start = text.find(opening, cursor)
+            if start < 0:
+                break
+            end = text.find(closing, start + len(opening))
+            if end < 0:
+                break
+            content = text[start + len(opening) : end].strip()
+            if _normalize_visible(content):
+                quotes.append(content)
+            cursor = end + len(closing)
+    cursor = 0
+    while True:
+        start = text.find('"', cursor)
+        if start < 0:
+            break
+        end = text.find('"', start + 1)
+        if end < 0:
+            break
+        content = text[start + 1 : end].strip()
+        if _normalize_visible(content):
+            quotes.append(content)
+        cursor = end + 1
+    for match in _ASCII_SINGLE_QUOTE_RE.finditer(text):
+        content = match.group(1).strip()
+        if _normalize_visible(content):
+            quotes.append(content)
+    return quotes
+
+
+def _condition_is_absence(condition: str | None) -> bool:
+    if not isinstance(condition, str):
+        return False
+    condition_text = condition.strip()
+    return bool(condition_text) and bool(_NEGATIVE_CONDITION_RE.search(condition_text))
 
 
 def _negative_evidence_reason(summary: str, condition: str | None) -> str | None:
@@ -257,7 +393,7 @@ def _negative_evidence_reason(summary: str, condition: str | None) -> str | None
     satisfy an unobservable checkpoint (e.g. "均未出现…，无正面证据可引用")
     are rejected.
     """
-    text = summary.strip()
+    text = summary.strip()[:MAX_EVIDENCE_SUMMARY_CHARS]
     if not text:
         return None
     lowered = text.lower()
@@ -275,14 +411,7 @@ def _negative_evidence_reason(summary: str, condition: str | None) -> str | None
             f"（命中“{meta_match.group(0)}”）"
         )
 
-    condition_text = condition.strip() if isinstance(condition, str) else ""
-    condition_is_absence = bool(condition_text) and bool(
-        _NEGATIVE_CONDITION_RE.search(condition_text)
-    )
-    condition_lower = condition_text.lower()
-    condition_mentions_defect = any(
-        term in condition_lower for term in _ABSENCE_SAFE_DEFECT_TERMS
-    )
+    condition_is_absence = _condition_is_absence(condition)
 
     for regex in (_NEGATED_OBSERVATION_ZH_RE, _NEGATED_OBSERVATION_EN_RE):
         for match in regex.finditer(text):
@@ -291,14 +420,11 @@ def _negative_evidence_reason(summary: str, condition: str | None) -> str | None
             has_defect_term = any(
                 term in scope_or_match for term in _ABSENCE_SAFE_DEFECT_TERMS
             )
-            if has_defect_term and (
-                not condition_text
-                or condition_is_absence
-                or not condition_mentions_defect
-            ):
-                # Absence of a defect is a positive observation for this
-                # checkpoint (e.g. "未出现报错" when the condition is about
-                # no error rather than a visible failure).
+            if has_defect_term and condition_is_absence:
+                # Absence of a defect is a positive observation only for an
+                # absence-style checkpoint (e.g. "未出现报错" when the
+                # condition is about no error). It is never positive evidence
+                # for an existence-style checkpoint.
                 continue
             matched = match.group(0).strip()
             return (
@@ -308,16 +434,54 @@ def _negative_evidence_reason(summary: str, condition: str | None) -> str | None
     return None
 
 
+def _evidence_summary_problem(
+    summary: str,
+    condition: str | None,
+    *,
+    binding_text: str | None,
+) -> str | None:
+    """Validate one evidence summary.
+
+    ``binding_text`` is ``None`` for direct unit/probe calls without
+    observation texts (quote presence is still required for existence-style
+    conditions but absence-style conditions may omit it). When it is a string
+    (possibly empty), quote binding is enforced against that step's visible
+    observation text for both existence-style and absence-style conditions.
+    """
+    text = summary.strip()[:MAX_EVIDENCE_SUMMARY_CHARS]
+    negative_reason = _negative_evidence_reason(text, condition)
+    if negative_reason is not None:
+        return negative_reason
+    quotes = _extract_quotes(text)
+    if binding_text is not None:
+        if not quotes:
+            return _CITATION_BINDING_REASON
+        if not any(_normalize_visible(quote) in binding_text for quote in quotes):
+            return _CITATION_BINDING_REASON
+        return None
+    if not _condition_is_absence(condition) and not quotes:
+        return _CITATION_BINDING_REASON
+    return None
+
+
 def _normalize_evidence(
     raw_evidence: Any,
     required_ids: list[str],
     observed_steps: set[int],
     conditions: Mapping[str, str] | None = None,
+    *,
+    step_texts: Mapping[int, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Return (legal evidence references, failure reason per required id)."""
     entries = raw_evidence if isinstance(raw_evidence, list) else []
     required_set = set(required_ids)
     condition_map = conditions or {}
+    binding_mode = step_texts is not None
+    normalized_step_texts: dict[int, str] = {}
+    if isinstance(step_texts, Mapping):
+        for step_key, step_value in step_texts.items():
+            if isinstance(step_key, int) and not isinstance(step_key, bool):
+                normalized_step_texts[step_key] = _normalize_visible(step_value)
     legal: list[dict[str, Any]] = []
     seen: set[tuple[str, int, str]] = set()
     failures: dict[str, list[str]] = {cp_id: [] for cp_id in required_ids}
@@ -333,12 +497,21 @@ def _normalize_evidence(
         summary = item.get("summary")
         step_ok = isinstance(step, int) and not isinstance(step, bool) and step in observed_steps
         summary_ok = isinstance(summary, str) and bool(summary.strip())
-        negative_reason = (
-            _negative_evidence_reason(summary, condition_map.get(checkpoint))
-            if summary_ok
-            else None
-        )
-        if step_ok and summary_ok and negative_reason is None:
+        summary_problem: str | None = None
+        if summary_ok:
+            binding_text: str | None = None
+            if binding_mode:
+                binding_text = (
+                    normalized_step_texts.get(step, "")
+                    if isinstance(step, int) and not isinstance(step, bool)
+                    else ""
+                )
+            summary_problem = _evidence_summary_problem(
+                summary,
+                condition_map.get(checkpoint),
+                binding_text=binding_text,
+            )
+        if step_ok and summary_ok and summary_problem is None:
             key = (checkpoint, step, summary)
             if key not in seen:
                 seen.add(key)
@@ -352,8 +525,8 @@ def _normalize_evidence(
             )
         if not summary_ok:
             failures[checkpoint].append("summary 为空")
-        elif negative_reason is not None:
-            failures[checkpoint].append(negative_reason)
+        elif summary_problem is not None:
+            failures[checkpoint].append(summary_problem)
 
     missing_reasons: dict[str, str] = {}
     for cp_id in required_ids:
@@ -370,14 +543,17 @@ def evidence_reference_problems(
     case: Case,
     data: dict[str, Any],
     observed_steps: set[int],
+    *,
+    step_texts: Mapping[int, str] | None = None,
 ) -> list[str]:
     """Describe unfinished evidence references for a PASS/FAIL payload.
 
     Returns an empty list when every ``evidence_required`` checkpoint has at
     least one legal reference (verbatim id, observed integer step, non-empty
-    positively observed summary). This is used to drive the runner's single
-    limited re-judgment; final validation still goes through
-    :func:`finalize_verdict`.
+    positively observed summary whose quoted visible text matches the step's
+    observation text when ``step_texts`` is provided). This is used to drive
+    the runner's single limited re-judgment; final validation still goes
+    through :func:`finalize_verdict`.
     """
     if not isinstance(data, dict):
         return []
@@ -389,7 +565,11 @@ def evidence_reference_problems(
     required_ids = [cp.id for cp in case.evidence_required]
     conditions = {cp.id: cp.when for cp in case.evidence_required}
     _legal, missing_by_checkpoint = _normalize_evidence(
-        data.get("evidence"), required_ids, observed_steps, conditions
+        data.get("evidence"),
+        required_ids,
+        observed_steps,
+        conditions,
+        step_texts=step_texts,
     )
     if not missing_by_checkpoint:
         return []
@@ -455,6 +635,7 @@ def finalize_verdict(
     operator_finished_by: str,
     operator_summary: str,
     redact_literals: Iterable[str] = (),
+    step_texts: Mapping[int, str] | None = None,
 ) -> dict[str, Any]:
     """Validate a parsed judge payload and build the verdicts.json entry."""
     literals = tuple(str(item) for item in redact_literals if str(item))
@@ -468,7 +649,11 @@ def finalize_verdict(
     required_ids = [cp.id for cp in case.evidence_required]
     conditions = {cp.id: cp.when for cp in case.evidence_required}
     legal_evidence, missing_by_checkpoint = _normalize_evidence(
-        data.get("evidence"), required_ids, observed_steps, conditions
+        data.get("evidence"),
+        required_ids,
+        observed_steps,
+        conditions,
+        step_texts=step_texts,
     )
     ux_findings = _normalize_ux_findings(data.get("ux_findings"))
 

@@ -94,7 +94,7 @@ def pass_judge_at(step: int = 0, *, reason: str = "依据轨迹"):
             "PASS",
             reason,
             evidence=[
-                {"checkpoint": cp, "step": step, "summary": f"第 {step} 步证据 {cp}"}
+                {"checkpoint": cp, "step": step, "summary": f"第 {step} 步证据 “笔记正文” {cp}"}
                 for cp in checkpoints
             ],
         )
@@ -136,7 +136,7 @@ def test_live_events_normal_run_sequence_redaction_and_no_thought(
                 {
                     "checkpoint": cp,
                     "step": 1,
-                    "summary": "证据 SECRET_LITERAL",
+                    "summary": "证据 “[redacted]” SECRET_LITERAL",
                 }
                 for cp in checkpoints
             ],

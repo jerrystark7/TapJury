@@ -451,7 +451,7 @@ class ScriptedLLM:
 def generic_pass_judge(info: CallInfo) -> str:
     checkpoints = checkpoints_from_judge_content(info.content)
     evidence = [
-        {"checkpoint": cp, "step": 0, "summary": f"在初始界面看到 {cp} 的证据"}
+        {"checkpoint": cp, "step": 0, "summary": f"在初始界面看到“笔记正文”等证据（{cp}）"}
         for cp in checkpoints
     ]
     return judge_reply("PASS", "所有检查点在轨迹中可见", evidence=evidence)

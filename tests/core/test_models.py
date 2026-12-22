@@ -610,7 +610,7 @@ def _run_plan_scripted_transport(
                     {
                         "checkpoint": cp,
                         "step": 0,
-                        "summary": f"看到 {cp} 的证据 {TOKEN}",
+                        "summary": f"看到“笔记正文”证据 {cp} {TOKEN}",
                     }
                     for cp in checkpoints
                 ],
