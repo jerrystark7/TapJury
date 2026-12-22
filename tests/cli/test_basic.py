@@ -24,7 +24,7 @@ from tapjury import __version__
 from tapjury import cli
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SUBCOMMANDS = ("run", "retest", "report", "handle", "stop", "status", "serve")
+SUBCOMMANDS = ("run", "retest", "models", "report", "handle", "stop", "status", "serve")
 
 
 def test_version_prints_version_and_returns_zero(capsys: pytest.CaptureFixture[str]) -> None:

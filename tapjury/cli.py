@@ -2,8 +2,14 @@
 
 Implements docs/contracts.md sections 9-12 and docs/contracts-live.md section 8:
 
-- ``run``, ``retest``, ``report``, ``handle``, ``stop``, ``status``,
-  ``serve``, ``--version`` and ``--help``;
+- ``run``, ``retest``, ``models test``, ``report``, ``handle``, ``stop``,
+  ``status``, ``serve``, ``--version`` and ``--help``;
+- ``models test`` probes a user-supplied DeepSeek/Jev configuration with
+  ``tapjury.core.models.test_connection`` (redacted output, no credential
+  echo); ``run``/``retest`` accept ``--model-config-file`` (0600 JSON) or the
+  ``TAPJURY_MODEL_CONFIG_FILE`` environment variable and inject the config
+  into the non-live runner or the ``--live`` API request body without ever
+  placing credentials in command-line arguments, logs or output;
 - ``tapjury serve`` forwards to ``tapjury.server.app.run_server`` with the
   contract defaults/exit codes;
 - ``run --live`` / ``retest --live`` ensure a healthy local service (starting
@@ -30,6 +36,7 @@ import json
 import os
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,7 +46,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Mapping
 
 from tapjury import __version__
 from tapjury.shared.live import (
@@ -73,6 +80,28 @@ FINAL_RUN_STATUSES = ("completed", "stopped", "error")
 LIVE_SERVER_KEEP_RUNNING_NOTICE = (
     "本地服务保持运行以便查看实况/报告；如需停止请结束该 tapjury serve 进程"
 )
+MODEL_CONFIG_ENV = "TAPJURY_MODEL_CONFIG_FILE"
+MODEL_CONFIG_MAX_BYTES = 64 * 1024
+MODEL_PROVIDERS = ("deepseek", "jev")
+MODELS_TEST_EXIT_CONNECTED = 0
+MODELS_TEST_EXIT_ERROR = 2
+MODELS_TEST_EXIT_MISSING = 3
+MODELS_TEST_EPILOG = (
+    "配置来源优先级：--model-config-file PATH > 环境变量 "
+    "TAPJURY_MODEL_CONFIG_FILE > stdin JSON。\n"
+    "文件必须仅属主可读写（0600）；缺失、权限过宽、非法 JSON 或格式无效时\n"
+    "退出码 3，且不回显文件内容。\n"
+    "退出码：0 connected；3 missing_config 或配置/用法错误；2 其他未连接状态\n"
+    "（auth_failed / insufficient_balance / rate_limited / timeout / "
+    "incompatible / error）。\n"
+    "--json 仅输出脱敏状态 JSON（kind/ok/status/message/http_status/latency_ms），"
+    "绝不含密钥。\n"
+)
+
+# Per-invocation secret literals used to redact error output. ``main`` resets
+# and restores this around each command; credentials are taken from the
+# loaded model config only and never written to args/logs/summaries.
+_ACTIVE_SECRET_LITERALS: tuple[str, ...] = ()
 
 
 class _CliError(Exception):
@@ -105,8 +134,21 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="command",
         parser_class=_ArgumentParser,
         title="子命令",
-        metavar="{run,retest,report,handle,stop,status,serve}",
+        metavar="{run,retest,models,report,handle,stop,status,serve}",
     )
+
+    def add_model_config_file_argument(target: argparse.ArgumentParser) -> None:
+        target.add_argument(
+            "--model-config-file",
+            default=None,
+            metavar="PATH",
+            help=(
+                "用户自带模型配置 JSON（文件必须仅属主可读写 0600；内容为 "
+                '{"deepseek":{...},"jev":{...}} 或 ModelConfig 字段）。'
+                "显式参数优先于环境 TAPJURY_MODEL_CONFIG_FILE；"
+                "密钥不进入命令行参数、日志或输出"
+            ),
+        )
 
     run_p = subparsers.add_parser(
         "run",
@@ -146,6 +188,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     run_p.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
+    add_model_config_file_argument(run_p)
 
     retest_p = subparsers.add_parser(
         "retest",
@@ -209,6 +252,54 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     retest_p.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
+    add_model_config_file_argument(retest_p)
+
+    models_p = subparsers.add_parser(
+        "models",
+        help="验证用户自带的模型配置（DeepSeek / Jev，不落盘密钥）",
+        description=(
+            "用户自带模型配置工具：验证 DeepSeek 或 Jev 连接。"
+            "凭据仅从 0600 配置文件、TAPJURY_MODEL_CONFIG_FILE 或 stdin 读取，"
+            "不进入命令行参数与输出。"
+        ),
+    )
+    models_sub = models_p.add_subparsers(
+        dest="models_command",
+        parser_class=_ArgumentParser,
+        title="模型子命令",
+        metavar="{test}",
+    )
+    models_test_p = models_sub.add_parser(
+        "test",
+        help="测试 DeepSeek 或 Jev 连接（不含密钥的输出与脱敏错误）",
+        description=(
+            "调用 tapjury.core.models.test_connection 对选定提供方做一次最小真实请求，"
+            "并输出脱敏状态（不含密钥）。"
+        ),
+        epilog=MODELS_TEST_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    models_test_p.add_argument(
+        "--kind",
+        required=True,
+        choices=MODEL_PROVIDERS,
+        help="要验证的模型提供方：deepseek 或 jev",
+    )
+    models_test_p.add_argument(
+        "--model-config-file",
+        default=None,
+        metavar="PATH",
+        help=(
+            "模型配置 JSON 文件（仅属主可读写 0600；可为 {\"deepseek\":{...},\"jev\":{...}} "
+            "或 ModelConfig 字段；PATH 为 - 时读 stdin）。"
+            "显式参数优先于环境 TAPJURY_MODEL_CONFIG_FILE；未提供文件/环境时从 stdin 读取"
+        ),
+    )
+    models_test_p.add_argument(
+        "--json",
+        action="store_true",
+        help="仅输出机器可读 JSON 状态（脱敏，不含密钥）",
+    )
 
     report_p = subparsers.add_parser(
         "report",
@@ -404,6 +495,296 @@ def _load_run_artifacts(
 
 
 # ---------------------------------------------------------------------------
+# User-supplied model configuration (T-028)
+# ---------------------------------------------------------------------------
+
+def _register_secret_literals(values: Iterable[str]) -> None:
+    global _ACTIVE_SECRET_LITERALS
+    merged = [item for item in (*_ACTIVE_SECRET_LITERALS, *values) if isinstance(item, str) and item]
+    _ACTIVE_SECRET_LITERALS = tuple(dict.fromkeys(merged))
+
+
+def _redact_secret_text(text: Any, literals: Iterable[str] = ()) -> str:
+    out = "" if text is None else str(text)
+    for literal in (*_ACTIVE_SECRET_LITERALS, *tuple(literals)):
+        if isinstance(literal, str) and literal:
+            out = out.replace(literal, "[redacted-secret]")
+    return out
+
+
+def _redact_active(text: Any) -> str:
+    return _redact_secret_text(text)
+
+
+def _collect_secret_literals(value: Any, out: list[str]) -> None:
+    """Collect credential values from a config mapping without printing them."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str) and key.strip().lower() in ("api_key", "key", "token"):
+                if isinstance(item, str) and item:
+                    out.append(item)
+                    stripped = item.strip()
+                    if stripped and stripped != item:
+                        out.append(stripped)
+            _collect_secret_literals(item, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_secret_literals(item, out)
+
+
+def _read_secure_model_config_file(path: Path, label: str = "模型配置文件") -> dict[str, Any]:
+    """Read a JSON model config file that must be owner-only (0600, no group/other bits)."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        raise _CliError(f"{label}不存在：{path}") from None
+    except OSError as exc:
+        raise _CliError(
+            f"无法访问{label}：{path}（{exc.strerror or type(exc).__name__}）"
+        ) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise _CliError(f"{label}不是普通文件：{path}")
+    if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+        raise _CliError(f"{label}必须属于当前用户：{path}")
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o077:
+        raise _CliError(
+            f"{label}权限过宽（要求仅属主可读写 0600，当前 {mode:04o}）：{path}"
+        )
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(MODEL_CONFIG_MAX_BYTES + 1)
+    except OSError as exc:
+        raise _CliError(
+            f"无法读取{label}：{path}（{exc.strerror or type(exc).__name__}）"
+        ) from None
+    if len(raw) > MODEL_CONFIG_MAX_BYTES:
+        raise _CliError(f"{label}过大（上限 {MODEL_CONFIG_MAX_BYTES // 1024} KiB）：{path}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _CliError(f"{label}不是有效 UTF-8 JSON：{path}") from None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise _CliError(
+            f"{label}不是有效 JSON：第 {exc.lineno} 行第 {exc.colno} 列（{exc.msg}）"
+        ) from None
+    if not isinstance(data, dict):
+        raise _CliError(f"{label}必须是 JSON 对象：{path}")
+    return data
+
+
+def _stdin_is_readable() -> bool:
+    try:
+        stream = sys.stdin
+        if stream is None:
+            return False
+        isatty = getattr(stream, "isatty", None)
+        if callable(isatty):
+            try:
+                if isatty():
+                    return False
+            except Exception:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _read_stdin_model_config(label: str = "stdin 模型配置") -> dict[str, Any]:
+    try:
+        raw_text = sys.stdin.read(MODEL_CONFIG_MAX_BYTES + 1)
+    except Exception:
+        return {}
+    if isinstance(raw_text, (bytes, bytearray)):
+        try:
+            text = bytes(raw_text).decode("utf-8")
+        except UnicodeDecodeError:
+            raise _CliError(f"{label}不是有效 UTF-8 JSON") from None
+    else:
+        text = str(raw_text or "")
+    if not text.strip():
+        return {}
+    if len(text) + 1 > MODEL_CONFIG_MAX_BYTES:
+        raise _CliError(f"{label}过大（上限 {MODEL_CONFIG_MAX_BYTES // 1024} KiB）")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise _CliError(
+            f"{label}不是有效 JSON：第 {exc.lineno} 行第 {exc.colno} 列（{exc.msg}）"
+        ) from None
+    if not isinstance(data, dict):
+        raise _CliError(f"{label}必须是 JSON 对象")
+    return data
+
+
+def _load_raw_model_config_source(
+    explicit_path: str | None,
+    *,
+    allow_stdin: bool,
+    label: str = "模型配置文件",
+) -> tuple[dict[str, Any], str]:
+    """Load raw JSON config from explicit file > env > stdin; never returns content in errors."""
+    if explicit_path is not None:
+        path_text = str(explicit_path).strip()
+        if not path_text:
+            raise _CliError(f"{label}路径不能为空")
+        if path_text == "-":
+            if not allow_stdin:
+                raise _CliError(f"{label}不支持从 stdin 读取")
+            return _read_stdin_model_config(), "stdin"
+        return _read_secure_model_config_file(Path(path_text).expanduser(), label), "file"
+    env_path = os.environ.get(MODEL_CONFIG_ENV, "").strip()
+    if env_path:
+        return (
+            _read_secure_model_config_file(
+                Path(env_path).expanduser(), f"{label}（{MODEL_CONFIG_ENV}）"
+            ),
+            "env",
+        )
+    if allow_stdin and _stdin_is_readable():
+        return _read_stdin_model_config(), "stdin"
+    return {}, "none"
+
+
+def _declared_provider(data: Mapping[str, Any], default: str | None = None) -> str | None:
+    raw = data.get("provider")
+    if raw in (None, ""):
+        raw = data.get("kind")
+    if raw in (None, ""):
+        return default
+    if not isinstance(raw, str):
+        raise _CliError("模型配置字段 provider/kind 必须是字符串")
+    return raw.strip().lower()
+
+
+def _canonical_provider_entry(
+    provider: str,
+    data: Mapping[str, Any],
+    *,
+    include_provider: bool = False,
+) -> dict[str, Any]:
+    """Extract only known config fields into a canonical, secret-safe mapping."""
+    entry: dict[str, Any] = {}
+    for alias in ("api_key", "key", "token"):
+        value = data.get(alias)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise _CliError(f"模型配置字段 {alias} 必须是字符串（{provider}）")
+        if value.strip():
+            entry["api_key"] = value.strip()
+            break
+    for name in ("model", "base_url", "endpoint"):
+        value = data.get(name)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise _CliError(f"模型配置字段 {name} 必须是字符串（{provider}）")
+        cleaned = value.strip()
+        if cleaned:
+            entry[name] = cleaned
+    if "timeout" in data and data.get("timeout") is not None:
+        raw_timeout = data.get("timeout")
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            raise _CliError(f"模型配置字段 timeout 必须是正数（{provider}）")
+        if not raw_timeout > 0:
+            raise _CliError(f"模型配置字段 timeout 必须是正数（{provider}）")
+        entry["timeout"] = raw_timeout
+    if include_provider:
+        declared = _declared_provider(data)
+        if declared is not None:
+            entry["provider"] = declared
+    return entry
+
+
+def _normalize_model_config(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize wrapper ({deepseek, jev}) or flat ModelConfig fields to a wire shape."""
+    if not isinstance(data, Mapping):
+        raise _CliError("模型配置必须是 JSON 对象")
+    has_wrapper = any(name in data for name in MODEL_PROVIDERS)
+    if has_wrapper:
+        result: dict[str, Any] = {"deepseek": None, "jev": None}
+        for provider in MODEL_PROVIDERS:
+            if provider not in data:
+                continue
+            value = data.get(provider)
+            if value is None:
+                continue
+            if not isinstance(value, Mapping):
+                raise _CliError(f"模型配置中的 {provider} 必须是 JSON 对象")
+            declared = _declared_provider(value, provider)
+            if declared != provider:
+                raise _CliError(f"模型配置中的 {provider} 的 provider 不一致")
+            result[provider] = _canonical_provider_entry(provider, value)
+        return result
+    declared = _declared_provider(data, "deepseek") or "deepseek"
+    if declared not in MODEL_PROVIDERS:
+        raise _CliError(f"不支持的模型提供方：{declared}")
+    result = {"deepseek": None, "jev": None}
+    result[declared] = _canonical_provider_entry(declared, data)
+    return result
+
+
+def _load_command_model_config(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Resolve run/retest model config from --model-config-file or the env var.
+
+    Returns None when neither source is configured (keeps existing behavior and
+    lets the core fall back to environment credentials).
+    """
+    explicit = getattr(args, "model_config_file", None)
+    env_present = bool(os.environ.get(MODEL_CONFIG_ENV, "").strip())
+    if explicit is None and not env_present:
+        return None
+    raw, _source = _load_raw_model_config_source(
+        explicit, allow_stdin=False, label="模型配置文件"
+    )
+    literals: list[str] = []
+    _collect_secret_literals(raw, literals)
+    _register_secret_literals(literals)
+    normalized = _normalize_model_config(raw)
+    _collect_secret_literals(normalized, literals)
+    _register_secret_literals(literals)
+    if normalized.get("deepseek") is None:
+        raise _CliError("模型配置缺少 deepseek 配置")
+    return normalized
+
+
+def _build_provider_model_config(provider: str, entry: Mapping[str, Any]) -> Any:
+    from tapjury.core.models import ModelConfig
+
+    kwargs: dict[str, Any] = {
+        "provider": provider,
+        "model": entry.get("model", ""),
+        "api_key": entry.get("api_key", ""),
+        "base_url": entry.get("base_url", ""),
+        "endpoint": entry.get("endpoint", ""),
+    }
+    if "timeout" in entry:
+        kwargs["timeout"] = entry["timeout"]
+    return ModelConfig(**kwargs)
+
+
+def _extract_models_test_config(kind: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Pick the provider-specific mapping for ``models test --kind``."""
+    if not raw:
+        return {}
+    has_wrapper = any(name in raw for name in MODEL_PROVIDERS)
+    if has_wrapper:
+        value = raw.get(kind)
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise _CliError(f"模型配置中的 {kind} 必须是 JSON 对象")
+        declared = _declared_provider(value, kind)
+        if declared != kind:
+            raise _CliError(f"模型配置中的 {kind} 的 provider 不一致")
+        return _canonical_provider_entry(kind, value)
+    return _canonical_provider_entry(kind, raw, include_provider=True)
+
+
+# ---------------------------------------------------------------------------
 # Counts / summaries
 # ---------------------------------------------------------------------------
 
@@ -564,19 +945,21 @@ def _execute_plan_command(
     report_kind: str,
     original_run_dir: Path | None,
     as_json: bool,
+    model_config: Any = None,
 ) -> int:
     stop_event = threading.Event()
     restore = _install_sigint_handler(stop_event)
     try:
         try:
-            outcome = _call_run_plan(
-                plan_path,
-                runs_dir,
-                run_id=run_id,
-                max_steps=max_steps,
-                retest_of=retest_of,
-                stop_event=stop_event,
-            )
+            call_kwargs: dict[str, Any] = {
+                "run_id": run_id,
+                "max_steps": max_steps,
+                "retest_of": retest_of,
+                "stop_event": stop_event,
+            }
+            if model_config is not None:
+                call_kwargs["model_config"] = model_config
+            outcome = _call_run_plan(plan_path, runs_dir, **call_kwargs)
         except PlanError:
             raise
         except KeyboardInterrupt:
@@ -584,7 +967,10 @@ def _execute_plan_command(
             print("tapjury: 运行被中断，未能生成报告", file=sys.stderr)
             return 4
         except Exception as exc:
-            print(f"tapjury: 运行失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+            print(
+                f"tapjury: 运行失败：{type(exc).__name__}: {_redact_active(exc)}",
+                file=sys.stderr,
+            )
             return 4
 
         run_dir = Path(outcome.run_dir)
@@ -599,7 +985,7 @@ def _execute_plan_command(
             builder, failure_prefix="报告生成失败"
         )
         if report_error is not None:
-            print(report_error, file=sys.stderr)
+            print(_redact_active(report_error), file=sys.stderr)
         exit_code = _resolve_exit_code(outcome, report_failed=report_error is not None)
         summary = _build_summary(outcome, run_dir, report)
         summary["exit_code"] = exit_code
@@ -1068,13 +1454,13 @@ def _poll_live_run(
                 elif status != 404:
                     stop_sent = True
                     print(
-                        f"tapjury: 停止请求失败（{_api_failure_detail(status, body)}）",
+                        f"tapjury: 停止请求失败（{_redact_active(_api_failure_detail(status, body))}）",
                         file=sys.stderr,
                         flush=True,
                     )
             except _TransportError as exc:
                 stop_sent = True
-                print(f"tapjury: 停止请求失败：{exc}", file=sys.stderr, flush=True)
+                print(f"tapjury: 停止请求失败：{_redact_active(exc)}", file=sys.stderr, flush=True)
         try:
             status, detail = _http_json("GET", detail_url, timeout=HTTP_TIMEOUT)
         except _TransportError as exc:
@@ -1190,17 +1576,28 @@ def _execute_live_request(
 def _cmd_run(args: argparse.Namespace) -> int:
     if args.max_steps < 1:
         raise _CliError("--max-steps 必须为正整数")
-    if getattr(args, "live", False):
-        if args.run_id is not None:
-            raise _CliError("--live 模式下 run_id 由本地服务生成，不能使用 --run-id")
+    live = bool(getattr(args, "live", False))
+    if live and args.run_id is not None:
+        raise _CliError("--live 模式下 run_id 由本地服务生成，不能使用 --run-id")
+    model_config = _load_command_model_config(args)
+    if live:
         plan_doc, plan = _load_plan_for_live(Path(args.plan))
+        payload: dict[str, Any] = {"plan": plan_doc, "max_steps": args.max_steps}
+        if model_config is not None:
+            payload["model_config"] = model_config
         return _execute_live_request(
             base_url=_live_base_url(),
             runs_dir=Path(args.runs_dir),
             allow_remote=bool(plan.safety.allow_remote),
             request_path="/api/runs",
-            payload={"plan": plan_doc, "max_steps": args.max_steps},
+            payload=payload,
             as_json=bool(args.json),
+        )
+    run_model_config = None
+    if model_config is not None:
+        assert model_config["deepseek"] is not None
+        run_model_config = _build_provider_model_config(
+            "deepseek", model_config["deepseek"]
         )
     return _execute_plan_command(
         Path(args.plan),
@@ -1211,6 +1608,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         report_kind="run",
         original_run_dir=None,
         as_json=bool(args.json),
+        model_config=run_model_config,
     )
 
 
@@ -1218,6 +1616,8 @@ def _cmd_retest_live(
     args: argparse.Namespace,
     original_dir: Path,
     runs_dir: Path,
+    *,
+    model_config: dict[str, Any] | None = None,
 ) -> int:
     raw_cases = args.case if isinstance(args.case, list) else [args.case]
     requested: list[str] = []
@@ -1264,17 +1664,20 @@ def _cmd_retest_live(
                     "复测入口主机不是本地回环地址；需要原计划显式 allow_remote=true 或使用本地入口"
                 )
     request_path = f"/api/runs/{urllib.parse.quote(original_run_id, safe='')}/retest"
+    payload: dict[str, Any] = {
+        "case_id": case_id,
+        "target_version": target_version,
+        "entry": entry,
+        "max_steps": args.max_steps,
+    }
+    if model_config is not None:
+        payload["model_config"] = model_config
     return _execute_live_request(
         base_url=_live_base_url(),
         runs_dir=runs_dir,
         allow_remote=allow_remote,
         request_path=request_path,
-        payload={
-            "case_id": case_id,
-            "target_version": target_version,
-            "entry": entry,
-            "max_steps": args.max_steps,
-        },
+        payload=payload,
         as_json=bool(args.json),
     )
 
@@ -1287,10 +1690,14 @@ def _cmd_retest(args: argparse.Namespace) -> int:
     _ensure_dir(original_dir, "原运行目录")
     runs_dir = Path(args.runs_dir)
     _reject_runs_dir_inside_original(original_dir, runs_dir)
-    if getattr(args, "live", False):
-        if args.run_id is not None:
-            raise _CliError("--live 模式下新 run_id 由本地服务生成，不能使用 --run-id")
-        return _cmd_retest_live(args, original_dir, runs_dir)
+    live = bool(getattr(args, "live", False))
+    if live and args.run_id is not None:
+        raise _CliError("--live 模式下新 run_id 由本地服务生成，不能使用 --run-id")
+    model_config = _load_command_model_config(args)
+    if live:
+        return _cmd_retest_live(
+            args, original_dir, runs_dir, model_config=model_config
+        )
 
     required = (
         ("plan.json", original_dir / "plan.json"),
@@ -1371,6 +1778,13 @@ def _cmd_retest(args: argparse.Namespace) -> int:
         "target_version_from": original_version,
     }
 
+    run_model_config = None
+    if model_config is not None:
+        assert model_config["deepseek"] is not None
+        run_model_config = _build_provider_model_config(
+            "deepseek", model_config["deepseek"]
+        )
+
     with tempfile.TemporaryDirectory(prefix="tapjury-retest-") as tmp_dir:
         derived_plan_path = Path(tmp_dir) / "plan.json"
         derived.dump(derived_plan_path)
@@ -1383,6 +1797,7 @@ def _cmd_retest(args: argparse.Namespace) -> int:
             report_kind="retest",
             original_run_dir=original_dir,
             as_json=bool(args.json),
+            model_config=run_model_config,
         )
 
 
@@ -1393,7 +1808,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         lambda: _call_build_run_report(run_dir), failure_prefix="报告生成失败"
     )
     if report_error is not None:
-        print(report_error, file=sys.stderr)
+        print(_redact_active(report_error), file=sys.stderr)
         return 4
     assert report is not None
     paths = RunPaths(run_dir)
@@ -1455,7 +1870,7 @@ def _cmd_handle(args: argparse.Namespace) -> int:
     )
     if report_error is not None:
         _restore_handled(handled_path, previous_bytes)
-        print(report_error, file=sys.stderr)
+        print(_redact_active(report_error), file=sys.stderr)
         return 4
     assert report is not None
     payload = {
@@ -1616,6 +2031,64 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_models_test(args: argparse.Namespace) -> int:
+    kind = str(args.kind).strip().lower()
+    if kind not in MODEL_PROVIDERS:
+        raise _CliError("--kind 必须是 deepseek 或 jev")
+    raw, source = _load_raw_model_config_source(
+        args.model_config_file, allow_stdin=True, label="模型配置文件"
+    )
+    literals: list[str] = []
+    _collect_secret_literals(raw, literals)
+    _register_secret_literals(literals)
+    if source == "none" or not raw:
+        config: dict[str, Any] = {}
+    else:
+        config = _extract_models_test_config(kind, raw)
+    _collect_secret_literals(config, literals)
+    _register_secret_literals(literals)
+    try:
+        from tapjury.core.models import test_connection
+
+        result = test_connection(kind, config)
+    except Exception as exc:
+        raise _CliError(
+            f"无法执行连接测试：{type(exc).__name__}"
+        ) from None
+    if not isinstance(result, dict):
+        result = {}
+    status = str(result.get("status") or "error")
+    output = {
+        "kind": kind,
+        "ok": bool(result.get("ok", status == "connected")),
+        "status": status,
+        "message": _redact_secret_text(result.get("message", ""), literals),
+        "http_status": result.get("http_status"),
+        "latency_ms": int(result.get("latency_ms") or 0),
+    }
+    if args.json:
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+    else:
+        print(f"kind: {output['kind']}")
+        print(f"status: {output['status']}")
+        print(f"ok: {'true' if output['ok'] else 'false'}")
+        print(f"message: {output['message']}")
+        print(f"http_status: {output['http_status']}")
+        print(f"latency_ms: {output['latency_ms']}")
+    if status == "connected":
+        return MODELS_TEST_EXIT_CONNECTED
+    if status == "missing_config":
+        return MODELS_TEST_EXIT_MISSING
+    return MODELS_TEST_EXIT_ERROR
+
+
+def _cmd_models(args: argparse.Namespace) -> int:
+    sub = getattr(args, "models_command", None)
+    if sub == "test":
+        return _cmd_models_test(args)
+    raise _CliError("缺少 models 子命令（可用：test）")
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1623,6 +2096,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 _HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
     "run": _cmd_run,
     "retest": _cmd_retest,
+    "models": _cmd_models,
     "report": _cmd_report,
     "handle": _cmd_handle,
     "stop": _cmd_stop,
@@ -1632,6 +2106,7 @@ _HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _ACTIVE_SECRET_LITERALS
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
     try:
@@ -1650,17 +2125,24 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help(sys.stderr)
         return 3
 
+    previous_secrets = _ACTIVE_SECRET_LITERALS
+    _ACTIVE_SECRET_LITERALS = ()
     try:
         return _HANDLERS[command](args)
     except _CliError as exc:
-        print(f"tapjury: {exc}", file=sys.stderr)
+        print(f"tapjury: {_redact_active(exc)}", file=sys.stderr)
         return 3
     except PlanError as exc:
-        print(f"tapjury: {exc}", file=sys.stderr)
+        print(f"tapjury: {_redact_active(exc)}", file=sys.stderr)
         return 3
     except KeyboardInterrupt:
         print("tapjury: 已中断", file=sys.stderr)
         return 4
     except Exception as exc:  # noqa: BLE001 - unexpected errors map to exit code 4
-        print(f"tapjury: 未预期错误：{type(exc).__name__}: {exc}", file=sys.stderr)
+        print(
+            f"tapjury: 未预期错误：{type(exc).__name__}: {_redact_active(exc)}",
+            file=sys.stderr,
+        )
         return 4
+    finally:
+        _ACTIVE_SECRET_LITERALS = previous_secrets
