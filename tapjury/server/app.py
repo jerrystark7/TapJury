@@ -7,6 +7,7 @@ the local-only target/safety boundaries. Standard library only.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -757,7 +758,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 return self._error(400, "invalid_" + name, f"{name} must be a list of strings")
 
         try:
-            from tapjury.core import planner  # type: ignore
+            planner = importlib.import_module("tapjury.core.planner")
         except Exception:
             return self._error(
                 501,
