@@ -93,27 +93,39 @@
   不编造任何中间点，旧点击仍在真实 `hit` 处涟漪。旧 `≤120ms 且 ≤32px` 阈值
   插值已删除。`scroll` 仍按真实坐标同步滚动指示。无动作时指针静止，窗内显示
   真实 `status.label`（如“正在判断下一步”）。
-  **活动帧也等待命中（T-030R2 R9）**：T-058 后事件顺序为 `action(moves)` →
-  动作期间采集的 `frame` → `observation`。移动/聚焦动画进行中到达的活动帧
-  不立即替换画面：`applyFrame()` 将最新帧暂存为 `pendingActivity`（按事件
-  `seq`/采集 `ts_ms` 覆盖旧值，可在后台 `new Image()` 预加载但不改可见
-  `<img>`）；到达 `hit`/`focus` 并起一次涟漪/焦点后才在动画完成时比较
-  `pendingObs` 与 `pendingActivity`（按事件 `seq`，缺失时按到达先后取更新者）：
-  活动帧更新时先预加载（无白屏）再切换到该结果帧并 `renderAll`；观察快照更新
-  时走既有 `pendingObs` 预加载切换。结果帧/快照都不会早于涟漪/焦点出现。
-  新 step 的 `action`/`observation`/`frame` 到达时取消旧动画并同时丢弃旧 step
-  的暂存帧（旧结果不叠到新画面），随后显示新 step 的最新可信帧/快照；
-  `finishObservationPreload`/`cancelInFlightAnimation`/切页同样清理
-  `pendingActivity`。`data-frame-ts`/`data-frame-interval-ms`/
-  `data-frame-display-latency-ms`/`data-last-hit-ts` 仍在帧实际显示时写入。
+  **活动帧也等待命中（T-030R2 R9 + T-062 F-01）**：T-058 后事件顺序为
+  `action(moves)` → 动作期间采集的 `frame` → `observation`。移动/聚焦动画
+  进行中到达的活动帧不立即替换画面：`applyFrame()` 将最新帧暂存为
+  `pendingActivity`（按事件 `seq`/采集 `ts_ms` 覆盖旧值，可在后台
+  `new Image()` 预加载但不改可见 `<img>`）；到达 `hit`/`focus` 并起一次
+  涟漪/焦点后，动画完成时若存在 `pendingActivity` 就预加载并切换到该最新
+  活动帧（无白屏）并 `renderAll`，同时把同动作 `pendingObs` 的步数/focus
+  等元数据并入（`applyObservationMetadata`）；只有不存在 `pendingActivity`
+  时才走 `pendingObs` 步骤快照路径。结果帧/快照都不会早于涟漪/焦点出现。
+  新 step 的 `action`/`observation`/`frame` 到达时取消旧动画并同时丢弃旧
+  step 的暂存帧（旧结果不叠到新画面；`frameIsStale` 只按帧间 `seq`/采集
+  `ts_ms` 与 step 过期判断，不再拿 observation 的更大 `seq` 判活动帧过期），
+  随后显示新 step 的最新可信帧/快照；`finishObservationPreload`/
+  `cancelInFlightAnimation`/关闭占位同样清理 `pendingActivity`。
+  `data-frame-ts`/`data-frame-interval-ms`/`data-frame-display-latency-ms`/
+  `data-last-hit-ts` 在帧实际显示时写入（延迟 = 实际显示时刻 − 采集
+  `ts_ms`，包含等待动画的时间）。
 - **步骤快照 / 活动画面标识（B1，T-049 R2）**：在“实时”/“回放”状态旁常驻
   第二枚 `#snapshot-badge`。运行收到真实 `frame` 事件后显示“活动画面”
   （`badge-activity`）；没有 `frame` 事件的运行/旧回放保留“步骤快照”标识，
   绝不补造中间帧。旧运行无实时事件时仍显示“步骤快照”提示。
-- **活动画面与采集时序（T-049 R2）**：`frame` 事件先 `new Image()` 预加载
-  `/runs/<run_id>/<path>`，成功后替换窗口 `<img>`（不清空、不闪白）；按事件
-  `seq` 与采集 `ts_ms` 忽略乱序旧帧，观察快照与活动帧按最新事件顺序切换
-  （旧快照不会回跳覆盖新帧）。每窗在 `.window` 与当前 `.frame-img` 上记录
+- **活动画面与采集时序（T-049 R2 + T-062 F-01）**：`frame` 事件先
+  `new Image()` 预加载 `/runs/<run_id>/<path>`，成功后替换窗口 `<img>`
+  （不清空、不闪白）；按帧间 `seq`、采集 `ts_ms` 与 step 忽略乱序旧帧。
+  **活动帧为主画面（T-062）**：某 case 收到真实活动帧后，后续非 `closed`
+  的 `observation` 提交不再用步骤快照覆盖当前活动帧画面，只更新步数、
+  `data-frame-step`/hit/focus 等元数据与 pending 逻辑（帧预加载进行中到达
+  的 open observation 也先并入元数据等待该帧，避免快照闪现）；
+  `app_state=="closed"` 仍显示“应用已关闭”占位（`open_app` 后等待新活动帧
+  或观察快照）；无 `frame` 的旧运行/回放保持原“步骤快照”行为。非
+  inFlight 的 `frame`（初始帧、`open_app`/`done` 等无移动动作期间采集帧）
+  同样先预加载再显示，并持续到被下一真实帧或关闭占位取代（不是 1ms 闪现）。
+  每窗在 `.window` 与当前 `.frame-img` 上记录
   `data-frame-ts`（采集 epoch ms）、`data-frame-interval-ms`（与上一显示帧
   间隔）、`data-frame-display-latency-ms`（显示时 `Date.now() - ts_ms`）、
   `data-frame-index`/`data-frame-count`/`data-frame-path` 与
@@ -183,8 +195,16 @@ frame 推进与 seek 不补帧、旧运行保留步骤快照）；R6 聚焦/缩�
 
 T-030R2 R9/R10 回归：`test_live_r9_*` 在真实 Chrome 下验证动作动画期间
 多帧活动帧只暂存不提前替换画面、hit 前图片/`data-frame-step` 保持操作前、
-单次涟漪、动画结束后显示最新结果（活动帧或观察快照，按事件 `seq` 取新）、
-时序属性在实际显示时写入、无白屏，以及新 step 取消旧动画时丢弃旧暂存帧并
-显示最新状态；`test_live_r10_replay_seek_keeps_single_user_button_per_window`
+单次涟漪、动画结束后优先显示最新活动帧（无 pendingActivity 时才显示观察
+快照）、其后的 `observation` 只更新元数据不覆盖活动帧、时序属性在实际
+显示时写入、无白屏，以及新 step 取消旧动画时丢弃旧暂存帧并显示最新状态；
+`test_live_r10_replay_seek_keeps_single_user_button_per_window`
 用固定回放样例多次 seek/回退/重播/结束，断言底栏用户按钮恒为 3 个、无重复
 且高亮 ≤1。
+T-062 F-01：`test_live_t062_real_runner_order_activity_frames_primary_visible`
+按真实 runner 顺序（`observation(step0)` → `action(moves)` → 同动作多帧
+不同 `data.ts_ms` 的 `frame` → `observation(step1)`，再下一动作、初始帧、
+`open_app`/`done` 无移动动作帧、`close_app` 占位）端到端验证活动帧在命中
+后显示、后续 observation 不覆盖、40ms DOM 采样下活动帧占多数且每个已显示
+帧持续 ≥200ms、`frameIndex` 递增、时序/last-hit 属性、轨迹列出全部 frame
+事件；既有 R2/R9 用例已按“活动帧为主画面”语义更新。

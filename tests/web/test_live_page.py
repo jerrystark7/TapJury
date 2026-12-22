@@ -2006,10 +2006,14 @@ def test_live_r2_frame_events_badge_preload_timing_order_and_trace(browser):
             assert any(h and h.endswith("/live/frames/A-01/f-000002.jpg") for h in hrefs), hrefs
             page.click("#btn-trace-close")
 
-            # A newer observation switches the picture; a newer frame then takes over again.
+            # T-062 (F-01): a newer observation folds its step metadata in but
+            # never replaces the activity-frame picture; a newer frame then takes over.
             srv.state.push(make_event(130, "observation", _obs_data(1, "A-01"), case_id="A-01", ts=iso_at(11), run_id=RUN_ID))
-            expect(img).to_have_attribute("src", re.compile(r"evidence/A-01/step-0001\.png"))
+            expect(img).to_have_attribute("src", re.compile(r"/runs/.*/live/frames/A-01/f-000002\.jpg"))
+            expect(img).to_have_attribute("data-frame-step", "1")
             expect(win).to_have_attribute("data-frame-ts", str(base_ms + 1400))  # last frame stats kept on window
+            page.wait_for_timeout(250)
+            assert "f-000002.jpg" in (img.get_attribute("src") or "")
             srv.state.push(make_event(131, "frame", _frame_data("A-01", 3, base_ms + 2000, step=1), case_id="A-01", ts=iso_at(11.5), run_id=RUN_ID))
             expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000003\.jpg"))
             expect(img).to_have_attribute("data-frame-ts", str(base_ms + 2000))
@@ -2021,6 +2025,7 @@ def test_live_r2_frame_events_badge_preload_timing_order_and_trace(browser):
             assert all(not entry["hidden"] for entry in log), log
             srcs = [entry["src"] for entry in log]
             assert not any("stale-000099" in s for s in srcs), srcs
+            assert not any("step-0001.png" in s for s in srcs), srcs
             f1 = next(i for i, s in enumerate(srcs) if "f-000001.jpg" in s)
             f2 = next(i for i, s in enumerate(srcs) if "f-000002.jpg" in s)
             f3 = next(i for i, s in enumerate(srcs) if "f-000003.jpg" in s)
@@ -2092,8 +2097,11 @@ def test_live_r2_replay_advances_frames_and_seek_shows_latest_no_fabrication(bro
             expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000002\.jpg"))
             expect(win).to_have_attribute("data-frame-ts", str(base_ms + 900))
             expect(win).to_have_attribute("data-frame-count", "2")
-            seek(7)  # newer observation snapshot
-            expect(img).to_have_attribute("src", re.compile(r"evidence/A-01/step-0001\.png"))
+            seek(7)  # newer observation metadata: activity frame stays the picture
+            expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000002\.jpg"))
+            expect(img).to_have_attribute("data-frame-step", "1")
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 900))
+            expect(win).to_have_attribute("data-frame-count", "2")
             seek(8)  # f-000003
             expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000003\.jpg"))
             expect(win).to_have_attribute("data-frame-ts", str(base_ms + 1500))
@@ -2347,11 +2355,15 @@ def test_live_r9_moves_hold_result_frames_until_hit_then_latest_frame_no_blank(b
             assert int(frame_img.get_attribute("data-frame-display-latency-ms") or "-1") >= 0
             assert page.locator('.window[data-case-id="A-01"]').get_attribute("data-frame-ts") == str(base_ms + 1200)
 
-            # The newest observation snapshot then takes over without any blank.
+            # T-062 (F-01): the observation arriving right after the hit folds
+            # its metadata in but must not replace the activity frame picture.
             srv.state.push(make_event(105, "observation", _obs_data(1, "A-01"),
                                       case_id="A-01", ts=iso_at(26), run_id=RUN_ID))
-            expect(frame_img).to_have_attribute("src", re.compile(r"evidence/A-01/step-0001\.png"), timeout=3000)
+            page.wait_for_timeout(320)
+            assert "f-000002.jpg" in (frame_img.get_attribute("src") or "")
             expect(frame_img).to_have_attribute("data-frame-step", "1")
+            expect(frame_img).to_have_attribute("data-frame-ts", str(base_ms + 1200))
+            assert page.locator('.window[data-case-id="A-01"]').get_attribute("data-frame-ts") == str(base_ms + 1200)
 
             page.wait_for_timeout(100)
             data = page.evaluate(
@@ -2368,11 +2380,12 @@ def test_live_r9_moves_hold_result_frames_until_hit_then_latest_frame_no_blank(b
             f2_times = [e["t"] for e in events if "f-000002.jpg" in e["src"]]
             assert f2_times and min(f2_times) >= ripple_t - 5, (f2_times, ripple_t)
             assert not any("f-000001.jpg" in e["src"] for e in events), events
+            assert not any("step-0001.png" in e["src"] for e in events), events
             assert errors == [], f"page errors: {errors}"
 
 
 @requires_chrome
-def test_live_r9_observation_during_action_wins_over_held_frames_by_seq(browser):
+def test_live_r9_observation_during_action_does_not_displace_activity_frame(browser):
     with live_stub() as srv:
         with open_page(browser, (1440, 900)) as (page, errors):
             _open_b1_single_case(browser, srv, page, errors)
@@ -2389,7 +2402,8 @@ def test_live_r9_observation_during_action_wins_over_held_frames_by_seq(browser)
             expect(action).to_have_text("正在点击「保存」")
 
             # Full T-058 burst during the animation: action -> frames -> observation.
-            # Observation seq is newest, so after hit/ripple the snapshot wins.
+            # Observation seq is newest, but T-062 (F-01) keeps the newest real
+            # activity frame as the result picture after hit/ripple.
             srv.state.push(make_event(102, "frame", _frame_data("A-01", 1, base_ms + 1000, step=1),
                                       case_id="A-01", ts=iso_at(25.1), run_id=RUN_ID))
             srv.state.push(make_event(103, "frame", _frame_data("A-01", 2, base_ms + 1200, step=1),
@@ -2405,9 +2419,21 @@ def test_live_r9_observation_during_action_wins_over_held_frames_by_seq(browser)
             assert not fit.is_hidden()
 
             expect(ripple).to_have_count(1, timeout=3000)
-            expect(frame_img).to_have_attribute("src", re.compile(r"evidence/A-01/step-0001\.png"), timeout=3000)
+            expect(frame_img).to_have_attribute(
+                "src", re.compile(rf"/runs/{RUN_ID}/live/frames/A-01/f-000002\.jpg"), timeout=3000
+            )
             expect(frame_img).to_have_attribute("data-frame-step", "1")
+            expect(frame_img).to_have_attribute("data-frame-ts", str(base_ms + 1200))
+            expect(frame_img).to_have_attribute("data-frame-interval-ms", "0")
+            assert int(frame_img.get_attribute("data-frame-display-latency-ms") or "-1") >= 0
             assert step_el.inner_text() == "第 1 步"
+            assert action.inner_text() == "点击「保存」"
+
+            # The observation's step metadata was folded in, but the activity
+            # frame stays visible (not a 1ms flash replaced by the snapshot).
+            page.wait_for_timeout(320)
+            assert "f-000002.jpg" in (frame_img.get_attribute("src") or "")
+            expect(frame_img).to_have_attribute("data-frame-step", "1")
 
             page.wait_for_timeout(100)
             data = page.evaluate(
@@ -2420,8 +2446,10 @@ def test_live_r9_observation_during_action_wins_over_held_frames_by_seq(browser)
             assert all(e["src"] for e in events), events
             assert all(not e["hidden"] for e in events), events
             assert all(e["step"] == "0" for e in events if e["t"] < ripple_t - 5), events
-            result_times = [e["t"] for e in events if "step-0001.png" in e["src"]]
-            assert result_times and min(result_times) >= ripple_t - 5, (result_times, ripple_t)
+            f2_times = [e["t"] for e in events if "f-000002.jpg" in e["src"]]
+            assert f2_times and min(f2_times) >= ripple_t - 5, (f2_times, ripple_t)
+            assert not any("f-000001.jpg" in e["src"] for e in events), events
+            assert not any("step-0001.png" in e["src"] for e in events), events
             assert errors == [], f"page errors: {errors}"
 
 
@@ -2525,8 +2553,10 @@ def test_live_r9_newer_step_discards_stale_held_frames_and_shows_latest(browser)
 
             srv.state.push(make_event(206, "observation", _obs_data(3, "A-01"),
                                       case_id="A-01", ts=iso_at(71.2), run_id=RUN_ID))
-            expect(frame_img).to_have_attribute("src", re.compile(r"evidence/A-01/step-0003\.png"), timeout=3000)
+            page.wait_for_timeout(300)
+            assert "f-000003.jpg" in (frame_img.get_attribute("src") or "")
             expect(frame_img).to_have_attribute("data-frame-step", "3")
+            expect(frame_img).to_have_attribute("data-frame-ts", str(base_ms + 2000))
 
             data = page.evaluate(
                 "() => { window.__frameSampling = false; return { events: window.__frameEvents, ripples: window.__rippleAdds }; }"
@@ -2536,6 +2566,7 @@ def test_live_r9_newer_step_discards_stale_held_frames_and_shows_latest(browser)
             assert all(e["src"] for e in events), events
             assert not any("f-000001.jpg" in e["src"] or "f-000002.jpg" in e["src"] for e in events), events
             assert not any(e["step"] == "2" for e in events), events
+            assert not any("step-0003.png" in e["src"] for e in events), events
             assert errors == [], f"page errors: {errors}"
 
 
@@ -2597,4 +2628,276 @@ def test_live_r10_replay_seek_keeps_single_user_button_per_window(browser):
                 page.click("#btn-replay-toggle")
             seek(115)
             assert_bottom_bar_clean(page)
+            assert errors == [], f"page errors: {errors}"
+
+
+# ------------------- T-062 F-01: real runner order keeps activity frames primary
+
+_T062_SAMPLER_JS = """() => {
+  const win = document.querySelector('.window[data-case-id="A-01"]');
+  const img = win.querySelector('.frame-img');
+  window.__t062Samples = [];
+  window.__t062Sampling = true;
+  const snap = () => {
+    if (!window.__t062Sampling) return;
+    window.__t062Samples.push({
+      t: performance.now(),
+      src: img.getAttribute('src') || '',
+      step: img.getAttribute('data-frame-step') || '',
+      frameTs: img.dataset.frameTs || '',
+      interval: img.dataset.frameIntervalMs || '',
+      latency: img.dataset.frameDisplayLatencyMs || '',
+      index: img.dataset.frameIndex || '',
+      path: img.dataset.framePath || '',
+      hit: img.dataset.lastHitTs || '',
+      fitHidden: !!win.querySelector('.frame-fit').hidden,
+      main: (win.querySelector('.stage-empty-main') || {}).textContent || '',
+    });
+  };
+  snap();
+  window.__t062Timer = setInterval(snap, 40);
+}"""
+
+
+@requires_chrome
+def test_live_t062_real_runner_order_activity_frames_primary_visible(browser):
+    base_ms = _epoch_ms(iso_at(0))
+    events: list[dict[str, Any]] = []
+    seq = 0
+
+    def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+    add("run_started", {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": [{"user_id": "U1", "name": "小禾·新手", "color_index": 0}],
+        "cases": [{"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建笔记", "priority": "P1", "scope": "must", "goal": "创建一条笔记"}],
+        "must_total": 1, "explore_total": 0,
+    })
+    add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建一条笔记", "priority": "P1", "title": "创建笔记"}, "A-01")
+    add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01")
+    add("observation", _obs_data(0, "A-01"), "A-01")
+
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(1)
+            img = page.locator('.window[data-case-id="A-01"] .frame-img')
+            win = page.locator('.window[data-case-id="A-01"]')
+            action_el = page.locator('.window[data-case-id="A-01"] .win-action')
+            step_el = page.locator('.window[data-case-id="A-01"] .win-step')
+            ripple = page.locator('.window[data-case-id="A-01"] .ripple')
+            fit = page.locator('.window[data-case-id="A-01"] .frame-fit')
+            empty_main = page.locator('.window[data-case-id="A-01"] .stage-empty-main')
+            page.wait_for_function("""() => {
+                const i = document.querySelector('.window[data-case-id="A-01"] .frame-img');
+                return !!(i && i.complete && i.naturalWidth > 0);
+            }""")
+            expect(img).to_have_attribute("src", re.compile(r"evidence/A-01/step-0000\.png"))
+
+            def push_action(seq_no: int, step: int, typ: str, *, name: str | None = None,
+                            hit: dict[str, float] | None = None, moves: list[list[float]] | None = None,
+                            ts_ms: int | None = None) -> None:
+                desc = {
+                    "click": f"点击「{name or ''}」",
+                    "close_app": "关闭应用",
+                    "open_app": "重新打开应用",
+                    "done": "操作结束",
+                }.get(typ, typ)
+                data: dict[str, Any] = {
+                    "step": step, "type": typ, "ok": True, "error": None,
+                    "description": desc,
+                    "target": {"id": "e1", "role": "button", "name": name} if name else None,
+                    "hit": hit, "focus": None, "scroll": None,
+                    "element_box": {"x": hit["x"] - 40, "y": hit["y"] - 20, "width": 80, "height": 40} if hit else None,
+                }
+                if moves:
+                    data["moves"] = moves
+                ev = make_event(seq_no, "action", data, case_id="A-01", ts=iso_at(20 + seq_no * 0.01), run_id=RUN_ID)
+                if ts_ms is not None:
+                    ev["ts_ms"] = ts_ms
+                srv.state.push(ev)
+
+            page.evaluate(_T062_SAMPLER_JS)
+            page.evaluate(_FRAME_OBSERVER_JS)
+
+            # --- initial frame: real runner frames carry no step and precede their observation
+            srv.state.push(make_event(5, "frame", _frame_data("A-01", 1, base_ms + 300), case_id="A-01", ts=iso_at(20.05), run_id=RUN_ID))
+            srv.state.push(make_event(6, "observation", _obs_data(0, "A-01"), case_id="A-01", ts=iso_at(20.06), run_id=RUN_ID))
+            expect(img).to_have_attribute("src", re.compile(rf"/runs/{RUN_ID}/live/frames/A-01/f-000001\.jpg"), timeout=3000)
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 300))
+            expect(img).to_have_attribute("data-frame-interval-ms", "0")
+            expect(img).to_have_attribute("data-frame-step", "0")
+            expect(page.locator("#snapshot-badge")).to_have_text("活动画面")
+            assert int(img.get_attribute("data-frame-display-latency-ms") or "-1") >= 0
+            page.wait_for_timeout(260)
+            assert "f-000001.jpg" in (img.get_attribute("src") or "")
+
+            # --- action 1: observation(step0) -> action(moves) -> frames -> observation(step1)
+            moves1 = [[100, 100, 0], [200, 150, 260], [300, 200, 520], [400, 250, 800]]
+            action1_ts = base_ms + 1600
+            push_action(7, 1, "click", name="保存", hit={"x": 400, "y": 250}, moves=moves1, ts_ms=action1_ts)
+            expect(action_el).to_have_text("正在点击「保存」")
+            assert "f-000001.jpg" in (img.get_attribute("src") or "")
+            assert img.get_attribute("data-frame-step") == "0"
+            srv.state.push(make_event(8, "frame", _frame_data("A-01", 2, base_ms + 1000), case_id="A-01", ts=iso_at(20.08), run_id=RUN_ID))
+            srv.state.push(make_event(9, "frame", _frame_data("A-01", 3, base_ms + 1200), case_id="A-01", ts=iso_at(20.09), run_id=RUN_ID))
+            srv.state.push(make_event(10, "frame", _frame_data("A-01", 4, base_ms + 1400), case_id="A-01", ts=iso_at(20.10), run_id=RUN_ID))
+            srv.state.push(make_event(11, "observation", _obs_data(1, "A-01"), case_id="A-01", ts=iso_at(20.11), run_id=RUN_ID))
+            page.wait_for_timeout(80)
+            assert "f-000001.jpg" in (img.get_attribute("src") or "")
+            assert img.get_attribute("data-frame-step") == "0"
+            assert step_el.inner_text() == "第 0 步"
+            expect(ripple).to_have_count(0)
+
+            expect(ripple).to_have_count(1, timeout=3000)
+            expect(img).to_have_attribute("src", re.compile(rf"/runs/{RUN_ID}/live/frames/A-01/f-000004\.jpg"), timeout=3000)
+            expect(img).to_have_attribute("data-frame-step", "1")
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 1400))
+            expect(img).to_have_attribute("data-frame-interval-ms", str(1400 - 300))
+            expect(img).to_have_attribute("data-last-hit-ts", str(action1_ts))
+            assert int(img.get_attribute("data-frame-display-latency-ms") or "-1") >= 0
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 1400))
+            assert step_el.inner_text() == "第 1 步"
+            assert action_el.inner_text() == "点击「保存」"
+            # The observation for step 1 arrived but must not replace the frame.
+            page.wait_for_timeout(320)
+            assert "f-000004.jpg" in (img.get_attribute("src") or "")
+            assert img.get_attribute("data-frame-step") == "1"
+
+            # --- action 2: same real order, previous activity frame holds during the move
+            moves2 = [[400, 250, 0], [450, 270, 260], [480, 285, 520], [500, 300, 800]]
+            action2_ts = base_ms + 2700
+            push_action(12, 2, "click", name="下一步", hit={"x": 500, "y": 300}, moves=moves2, ts_ms=action2_ts)
+            expect(action_el).to_have_text("正在点击「下一步」")
+            assert "f-000004.jpg" in (img.get_attribute("src") or "")
+            assert img.get_attribute("data-frame-step") == "1"
+            srv.state.push(make_event(13, "frame", _frame_data("A-01", 5, base_ms + 2200), case_id="A-01", ts=iso_at(20.13), run_id=RUN_ID))
+            srv.state.push(make_event(14, "frame", _frame_data("A-01", 6, base_ms + 2500), case_id="A-01", ts=iso_at(20.14), run_id=RUN_ID))
+            srv.state.push(make_event(15, "observation", _obs_data(2, "A-01"), case_id="A-01", ts=iso_at(20.15), run_id=RUN_ID))
+            page.wait_for_timeout(80)
+            assert "f-000004.jpg" in (img.get_attribute("src") or "")
+            assert img.get_attribute("data-frame-step") == "1"
+            expect(img).to_have_attribute("src", re.compile(rf"/runs/{RUN_ID}/live/frames/A-01/f-000006\.jpg"), timeout=3000)
+            expect(img).to_have_attribute("data-frame-step", "2")
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 2500))
+            expect(img).to_have_attribute("data-frame-interval-ms", str(2500 - 1400))
+            expect(img).to_have_attribute("data-last-hit-ts", str(action2_ts))
+            page.wait_for_timeout(320)
+            assert "f-000006.jpg" in (img.get_attribute("src") or "")
+            assert img.get_attribute("data-frame-step") == "2"
+
+            # --- close_app placeholder still wins over the activity frame
+            push_action(16, 3, "close_app")
+            srv.state.push(make_event(17, "observation", _obs_data(3, "A-01", app_state="closed"), case_id="A-01", ts=iso_at(20.17), run_id=RUN_ID))
+            expect(page.locator('.window[data-case-id="A-01"] .stage-empty')).to_be_visible()
+            expect(empty_main).to_have_text("应用已关闭")
+            assert fit.is_hidden()
+            assert win.get_attribute("data-frame-ts") == str(base_ms + 2500)
+            page.wait_for_timeout(140)
+
+            # --- open_app (no moves): frame captured during the action shows, not the snapshot
+            push_action(18, 4, "open_app")
+            srv.state.push(make_event(19, "frame", _frame_data("A-01", 7, base_ms + 3400), case_id="A-01", ts=iso_at(20.19), run_id=RUN_ID))
+            srv.state.push(make_event(20, "observation", _obs_data(4, "A-01"), case_id="A-01", ts=iso_at(20.20), run_id=RUN_ID))
+            expect(img).to_have_attribute("src", re.compile(rf"/runs/{RUN_ID}/live/frames/A-01/f-000007\.jpg"), timeout=3000)
+            expect(img).to_have_attribute("data-frame-step", "4")
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 3400))
+            expect(img).to_have_attribute("data-frame-interval-ms", str(3400 - 2500))
+            expect(fit).to_be_visible()
+            page.wait_for_timeout(320)
+            assert "f-000007.jpg" in (img.get_attribute("src") or "")
+            assert img.get_attribute("data-frame-step") == "4"
+
+            # --- done (no moves): frame captured during the action shows and persists
+            push_action(21, 5, "done")
+            srv.state.push(make_event(22, "frame", _frame_data("A-01", 8, base_ms + 3900), case_id="A-01", ts=iso_at(20.22), run_id=RUN_ID))
+            srv.state.push(make_event(23, "observation", _obs_data(5, "A-01"), case_id="A-01", ts=iso_at(20.23), run_id=RUN_ID))
+            expect(img).to_have_attribute("src", re.compile(rf"/runs/{RUN_ID}/live/frames/A-01/f-000008\.jpg"), timeout=3000)
+            expect(img).to_have_attribute("data-frame-step", "5")
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 3900))
+            expect(img).to_have_attribute("data-frame-interval-ms", str(3900 - 3400))
+            expect(action_el).to_have_text("操作结束")
+            page.wait_for_timeout(320)
+            assert "f-000008.jpg" in (img.get_attribute("src") or "")
+            assert img.get_attribute("data-frame-step") == "5"
+
+            page.evaluate("() => { window.__t062Sampling = false; clearInterval(window.__t062Timer); }")
+            data = page.evaluate(
+                "() => { window.__frameSampling = false; return { samples: window.__t062Samples, events: window.__frameEvents, ripples: window.__rippleAdds }; }"
+            )
+            samples = data["samples"]
+            assert samples, "no 40ms DOM samples recorded"
+            visible_activity = [s for s in samples if "/live/frames/" in s["src"] and not s["fitHidden"]]
+            visible_snapshot = [s for s in samples if "/evidence/" in s["src"] and not s["fitHidden"]]
+            closed_samples = [s for s in samples if s["fitHidden"] and s["main"] == "应用已关闭"]
+            assert visible_snapshot and all(s["src"].endswith("step-0000.png") for s in visible_snapshot), visible_snapshot
+            assert visible_activity, "no visible activity-frame samples"
+            assert len(visible_activity) > len(visible_snapshot), (len(visible_activity), len(visible_snapshot))
+            non_closed = len(visible_activity) + len(visible_snapshot)
+            assert len(visible_activity) * 2 > non_closed, (len(visible_activity), non_closed)
+            assert closed_samples, "closed placeholder samples missing"
+
+            order: list[str] = []
+            for s in visible_activity:
+                name = s["src"].rsplit("/", 1)[-1]
+                if not order or order[-1] != name:
+                    order.append(name)
+            assert order == [
+                "f-000001.jpg", "f-000004.jpg", "f-000006.jpg", "f-000007.jpg", "f-000008.jpg",
+            ], order
+            idx_by_frame: dict[str, str] = {}
+            for s in visible_activity:
+                name = s["src"].rsplit("/", 1)[-1]
+                idx_by_frame.setdefault(name, s["index"])
+            assert [idx_by_frame[n] for n in order] == ["1", "2", "3", "4", "5"], idx_by_frame
+            durations: dict[str, float] = {}
+            for name in order:
+                times = [s["t"] for s in visible_activity if s["src"].endswith("/" + name)]
+                durations[name] = times[-1] - times[0]
+                assert durations[name] >= 200, (name, durations[name], len(times))
+
+            evs = data["events"]
+            assert all(e["src"] for e in evs), evs
+            for skipped in ("step-0001.png", "step-0002.png", "step-0004.png", "step-0005.png"):
+                assert not any(skipped in e["src"] for e in evs), (skipped, [e["src"] for e in evs])
+            frame_events = [e for e in evs if "/live/frames/" in e["src"]]
+            seen: list[str] = []
+            for e in frame_events:
+                name = e["src"].rsplit("/", 1)[-1]
+                if name not in seen:
+                    seen.append(name)
+            assert seen == [
+                "f-000001.jpg", "f-000004.jpg", "f-000006.jpg", "f-000007.jpg", "f-000008.jpg",
+            ], seen
+
+            ripples = data["ripples"]
+            assert [r["step"] for r in ripples] == ["1", "2"], ripples
+            ripple1_t = ripples[0]["t"]
+            ripple2_t = ripples[1]["t"]
+            f4_times = [e["t"] for e in evs if "f-000004.jpg" in e["src"]]
+            f6_times = [e["t"] for e in evs if "f-000006.jpg" in e["src"]]
+            assert f4_times and min(f4_times) >= ripple1_t - 5, (f4_times, ripple1_t)
+            assert f6_times and min(f6_times) >= ripple2_t - 5, (f6_times, ripple2_t)
+            f1_first = min(e["t"] for e in evs if "f-000001.jpg" in e["src"])
+            during1 = [e for e in evs if f1_first <= e["t"] < ripple1_t - 5 and not e["hidden"]]
+            assert during1 and all("f-000001.jpg" in e["src"] for e in during1), during1
+            assert all(e["step"] == "0" for e in during1), during1
+            f4_first = min(f4_times)
+            during2 = [e for e in evs if f4_first <= e["t"] < ripple2_t - 5 and not e["hidden"]]
+            assert during2 and all("f-000004.jpg" in e["src"] for e in during2), during2
+            assert all(e["step"] == "1" for e in during2), during2
+
+            # Trace still lists every real frame event (8 pushed, all displayed as records).
+            page.click("#btn-trace")
+            drawer = page.locator("#trace-drawer")
+            expect(drawer).to_be_visible()
+            trace_text = drawer.inner_text()
+            assert trace_text.count("活动帧 #") == 8, trace_text
+            assert "活动帧 #8" in trace_text
+            page.click("#btn-trace-close")
             assert errors == [], f"page errors: {errors}"

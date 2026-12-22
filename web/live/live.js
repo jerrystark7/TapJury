@@ -230,6 +230,8 @@
       frame: null,
       frameCount: 0,
       lastFrameSeq: null,
+      hasFrames: false,
+      framePending: null,
       activityToken: 0,
       lastHit: null,
       ripplesShown: new Set(),
@@ -477,6 +479,7 @@
     if (!c) return;
     c.pendingActivity = null;
     c.awaitingActivity = null;
+    c.framePending = null;
     c.activityToken = ++preloadSeq;
   }
 
@@ -492,11 +495,38 @@
     return c.pendingArrival;
   }
 
-  function pendingEntryIsNewer(a, b) {
-    const as = a && a.seq !== null && a.seq !== undefined && Number.isFinite(Number(a.seq)) ? Number(a.seq) : null;
-    const bs = b && b.seq !== null && b.seq !== undefined && Number.isFinite(Number(b.seq)) ? Number(b.seq) : null;
-    if (as !== null && bs !== null && as !== bs) return as > bs;
-    return (Number(a && a.arrival) || 0) > (Number(b && b.arrival) || 0);
+  // T-062 (F-01): once a case has shown real activity frames they are the
+  // primary picture. A later open observation still updates step/hit/focus
+  // metadata and pending logic, but must not replace the activity frame with
+  // a step snapshot (only a closed placeholder or a newer real frame does).
+  function hasDisplayedActivity(c) {
+    if (!c) return false;
+    return !!(c.hasFrames || c.frame || (c.frameCount || 0) > 0 ||
+      (c.view && c.view.kind === 'frame' && c.view.src));
+  }
+
+  function observationKeepsActivityFrame(c, obs, opts = {}) {
+    if (!c || !obs) return false;
+    if (opts.overrideActivity === true) return false;
+    if (obs.app_state === 'closed') return false;
+    const v = c.view;
+    if (!v || v.kind !== 'frame' || v.app_state !== 'open' || !v.src) return false;
+    const stepChanged = c.obs ? stepNum(obs.step) >= stepNum(c.obs.step) : true;
+    if (!stepChanged) return false;
+    return hasDisplayedActivity(c);
+  }
+
+  // Fold an observation's metadata without touching the visible picture
+  // (used when it arrives together with the action's activity frame).
+  function applyObservationMetadata(caseId, evTs, obs) {
+    const c = S.cases.get(caseId);
+    if (!c || !obs) return;
+    const stepChanged = c.obs ? stepNum(obs.step) >= stepNum(c.obs.step) : true;
+    if (!stepChanged) return;
+    c.obs = obs;
+    c.step = Math.max(c.step, obs.step);
+    c.lastUpdateTs = evTs || c.lastUpdateTs;
+    if (c.visual.focus && obs.step > c.visual.focus.step) c.visual.focus = null;
   }
 
   // Commit a new observation to window state. The visible <img> is only
@@ -508,21 +538,30 @@
     const prevKey = c.visual.pageKey;
     const stepChanged = c.obs ? stepNum(obs.step) >= stepNum(c.obs.step) : true;
     if (!stepChanged) return;
+    const isClosed = obs.app_state === 'closed';
+    const pendingFrame = !isClosed && opts.overrideActivity !== true ? c.framePending : null;
+    const awaitingFrame = !!(pendingFrame && c.activityToken === pendingFrame.token &&
+      !(pendingFrame.info.step !== null && pendingFrame.info.step < stepNum(obs.step)));
+    const keepActivity = awaitingFrame || observationKeepsActivityFrame(c, obs, opts);
     c.obs = obs;
     c.step = Math.max(c.step, obs.step);
     c.lastUpdateTs = evTs || c.lastUpdateTs;
     if (prevKey !== key) {
       // Switching page / closed<->open / viewport keeps the old rule: clear
-      // the pointer and overlays; cancel any animation and queued frame.
-      c.visual.moveToken = (c.visual.moveToken || 0) + 1;
-      c.inFlight = null;
-      c.pendingObs = null;
-      clearPendingActivity(c);
-      c.visual.cursor = null;
-      c.visual.focus = null;
-      c.visual.scroll = null;
+      // the pointer and overlays; cancel any animation. Closing the app also
+      // cancels a queued activity frame; opening it must not drop the new
+      // open_app frame preload that may still be on its way.
+      if (!keepActivity) {
+        c.visual.moveToken = (c.visual.moveToken || 0) + 1;
+        c.inFlight = null;
+        c.pendingObs = null;
+        if (isClosed) clearPendingActivity(c);
+        c.visual.cursor = null;
+        c.visual.focus = null;
+        c.visual.scroll = null;
+        clearOverlayDom(caseId);
+      }
       c.visual.pageKey = key;
-      clearOverlayDom(caseId);
     } else if (!c.visual.pageKey) {
       c.visual.pageKey = key;
     }
@@ -537,10 +576,12 @@
     } else if (c.imgState && c.imgState.src !== newSrc) {
       c.imgState = null;
     }
+    if (keepActivity) return;
     // Newest event wins: a newer activity frame already on screen must not be
-    // rolled back by an older observation snapshot.
+    // rolled back by an older observation snapshot. A closed observation is a
+    // placeholder and always replaces the picture.
     const displaySeq = c.view ? c.view.seq : null;
-    if (displaySeq === null || obs.seq === null || obs.seq >= displaySeq) {
+    if (isClosed || displaySeq === null || obs.seq === null || obs.seq >= displaySeq) {
       c.view = {
         kind: 'obs',
         src: newSrc,
@@ -572,13 +613,14 @@
     const c = S.cases.get(caseId);
     if (!c) return;
     if (c.frameToken !== token || !c.pendingFrame || c.pendingFrame.token !== token) return;
+    const overrideActivity = !!c.pendingFrame.overrideActivity;
     if (c.inFlight) {
       if (Number.isFinite(Number(obs.step)) && Number(obs.step) > c.inFlight.step) {
         const oldFinal = c.inFlight.finalPoint;
         cancelInFlightAnimation(caseId, { clearPending: true });
         c.pendingFrame = null;
         if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: evTs || '' };
-        commitObservationDisplay(caseId, evTs, obs, { preloaded: status });
+        commitObservationDisplay(caseId, evTs, obs, { preloaded: status, overrideActivity });
         renderAll();
       } else {
         c.pendingFrame = null;
@@ -587,7 +629,7 @@
       return;
     }
     c.pendingFrame = null;
-    commitObservationDisplay(caseId, evTs, obs, { preloaded: status });
+    commitObservationDisplay(caseId, evTs, obs, { preloaded: status, overrideActivity });
     renderAll();
   }
 
@@ -597,11 +639,18 @@
   function queueObservationDisplay(caseId, obs, evTs, opts = {}) {
     const c = S.cases.get(caseId);
     if (!c) return;
-    if (c.pendingActivity || c.awaitingActivity) clearPendingActivity(c);
     if (!c.obs) {
       c.pendingFrame = null;
       c.frameToken = ++preloadSeq;
-      commitObservationDisplay(caseId, evTs, obs, {});
+      commitObservationDisplay(caseId, evTs, obs, opts);
+      return;
+    }
+    // Activity frame is the primary picture: fold observation metadata in
+    // place, no snapshot preload/swap (T-062 F-01).
+    if (observationKeepsActivityFrame(c, obs, opts)) {
+      c.frameToken = ++preloadSeq;
+      c.pendingFrame = null;
+      commitObservationDisplay(caseId, evTs, obs, opts);
       return;
     }
     const newSrc = obsFrameSrc(obs);
@@ -610,12 +659,12 @@
     if (immediate) {
       c.frameToken = ++preloadSeq;
       c.pendingFrame = null;
-      commitObservationDisplay(caseId, evTs, obs, {});
+      commitObservationDisplay(caseId, evTs, obs, opts);
       return;
     }
     const token = ++preloadSeq;
     c.frameToken = token;
-    c.pendingFrame = { token, obs, evTs: evTs || '', src: newSrc };
+    c.pendingFrame = { token, obs, evTs: evTs || '', src: newSrc, overrideActivity: opts.overrideActivity === true };
     const pre = new Image();
     pre.onload = () => finishObservationPreload(caseId, token, obs, evTs || '', 'loaded');
     pre.onerror = () => finishObservationPreload(caseId, token, obs, evTs || '', 'error');
@@ -679,14 +728,34 @@
     if (!c || !info) return true;
     if (info.seq !== null) {
       if (c.lastFrameSeq !== null && info.seq <= c.lastFrameSeq) return true;
-      if (c.view && c.view.seq !== null && info.seq < c.view.seq) return true;
     }
     if (c.frame) {
       // Ignore out-of-order frames by capture timestamp: an older capture must
       // never roll the window picture back.
       if (info.capturedMs <= c.frame.capturedMs) return true;
     }
+    // T-062 (F-01): never compare a frame's seq with the observation view's
+    // seq. Under the T-058 order (action -> frames -> observation) the action's
+    // observation always has a higher seq than the real activity frames it
+    // follows (initial frame, open_app/done frames, mid-action frames); those
+    // frames are the primary picture, so only frame-vs-frame order and step
+    // order decide staleness.
+    if (info.step !== null) {
+      if (c.obs && info.step < stepNum(c.obs.step)) return true;
+      if (c.lastAction && info.step < stepNum(c.lastAction.step)) return true;
+    }
     return false;
+  }
+
+  function frameStepContext(c) {
+    if (!c) return null;
+    if (c.inFlight && Number.isFinite(Number(c.inFlight.step))) return Number(c.inFlight.step);
+    if (c.lastAction && Number.isFinite(Number(c.lastAction.step))) {
+      const actionStep = Number(c.lastAction.step);
+      const obsStep = c.obs ? stepNum(c.obs.step) : 0;
+      if (actionStep >= obsStep) return actionStep;
+    }
+    return null;
   }
 
   function commitFrameDisplay(caseId, info, loc, ev, opts = {}) {
@@ -712,6 +781,7 @@
     };
     c.frameCount = index;
     c.frame = frame;
+    c.hasFrames = true;
     if (info.seq !== null) c.lastFrameSeq = info.seq;
     if (info.step !== null) c.step = Math.max(c.step, info.step);
     const vp = viewViewport(c) || DEFAULT_FRAME_VIEWPORT;
@@ -733,12 +803,8 @@
     } else if (c.imgState && c.imgState.src !== loc.src) {
       c.imgState = null;
     }
-    // An observation preload that finishes later must not roll back a newer frame.
-    if (c.pendingFrame && c.pendingFrame.obs && info.seq !== null && c.pendingFrame.obs.seq !== null &&
-        c.pendingFrame.obs.seq < info.seq) {
-      c.frameToken = ++preloadSeq;
-      c.pendingFrame = null;
-    }
+    // A pending observation preload may still fold its metadata in later;
+    // keepActivity prevents it from rolling back this newer activity frame.
     renderAll();
   }
 
@@ -777,7 +843,7 @@
           } else if (entry.fallbackObs) {
             const fb = entry.fallbackObs;
             entry.fallbackObs = null;
-            queueObservationDisplay(caseId, fb.obs, fb.evTs, { animate: true });
+            queueObservationDisplay(caseId, fb.obs, fb.evTs, { animate: true, overrideActivity: true });
           }
         }
       };
@@ -787,7 +853,7 @@
           c.awaitingActivity = null;
           const fb = entry.fallbackObs;
           entry.fallbackObs = null;
-          if (fb) queueObservationDisplay(caseId, fb.obs, fb.evTs, { animate: true });
+          if (fb) queueObservationDisplay(caseId, fb.obs, fb.evTs, { animate: true, overrideActivity: true });
         }
       };
       pre.src = loc.src;
@@ -803,7 +869,7 @@
     const fallback = fallbackObs || null;
     const fallbackToObs = () => {
       if (!fallback) return;
-      queueObservationDisplay(caseId, fallback.obs, fallback.evTs, { animate: true });
+      queueObservationDisplay(caseId, fallback.obs, fallback.evTs, { animate: true, overrideActivity: true });
     };
     if (entry.state === 'loaded') {
       // Defer one frame so the arrival ripple/focus is already painted and
@@ -830,7 +896,9 @@
 
   function finishFramePreload(caseId, token, info, loc, ev) {
     const c = S.cases.get(caseId);
-    if (!c || c.activityToken !== token) return;
+    if (!c) return;
+    if (c.framePending && c.framePending.token === token) c.framePending = null;
+    if (c.activityToken !== token) return;
     if (c.inFlight) {
       const inflightStep = Number.isFinite(Number(c.inFlight.step)) ? Number(c.inFlight.step) : null;
       if (info.step !== null && inflightStep !== null && info.step < inflightStep) return;
@@ -857,12 +925,18 @@
     const loc = activityFrameLoc(d);
     if (!loc) return false;
     S.hasFrames = true;
-    const info = normalizeFrameEvent(d, ev);
+    let info = normalizeFrameEvent(d, ev);
+    if (info.step === null) {
+      const ctxStep = frameStepContext(c);
+      if (ctxStep !== null) info = { ...info, step: ctxStep };
+    }
     if (frameIsStale(c, info)) return false;
     if (info.step !== null && c.lastAction && info.step < stepNum(c.lastAction.step)) return false;
+    c.hasFrames = true;
     if (!animate) {
       c.pendingActivity = null;
       c.awaitingActivity = null;
+      c.framePending = null;
       c.activityToken = ++preloadSeq;
       commitFrameDisplay(caseId, info, loc, ev, {});
       return true;
@@ -882,10 +956,19 @@
     if (c.pendingActivity || c.awaitingActivity) clearPendingActivity(c);
     const token = ++preloadSeq;
     c.activityToken = token;
+    const pending = { token, info, loc, ev };
+    c.framePending = pending;
     const pre = new Image();
     pre.onload = () => finishFramePreload(caseId, token, info, loc, ev);
     pre.onerror = () => {
-      // Keep the previous picture on a failed frame; never white-flash.
+      // Keep the previous picture on a failed frame; never white-flash. If an
+      // open observation was folded in while waiting for this frame, fall
+      // back to its snapshot now that no activity frame will arrive.
+      if (c.framePending === pending) c.framePending = null;
+      if (c.activityToken === token && c.obs && c.obs.app_state === 'open' &&
+          !(c.view && c.view.kind === 'frame' && c.view.app_state === 'open' && c.view.src)) {
+        queueObservationDisplay(caseId, c.obs, c.obs.ts || '', { animate: true, overrideActivity: true });
+      }
     };
     pre.src = loc.src;
     return true;
@@ -1130,11 +1213,13 @@
     const pendingAct = c.pendingActivity;
     c.pendingObs = null;
     c.pendingActivity = null;
-    // T-030R2 R9: after the arrival feedback fired once, present the newest
-    // pending result (compare by event seq, then arrival order). Activity
-    // frames and observation snapshots both switch only after preloading.
-    const actWins = !!(pendingAct && (!pendingObs || pendingEntryIsNewer(pendingAct, pendingObs)));
-    if (actWins) {
+    // T-030R2 R9 + T-062 (F-01): after the arrival feedback fired once, the
+    // newest real activity frame captured during this action is the result
+    // picture (its observation's seq is always higher under the T-058 order,
+    // but it must not displace the frame). Fold the observation's metadata in
+    // and only fall back to the snapshot path when no frame was captured.
+    if (pendingAct) {
+      if (pendingObs) applyObservationMetadata(caseId, pendingObs.evTs, pendingObs.obs);
       releasePendingActivity(caseId, pendingAct, pendingObs);
     } else if (pendingObs) {
       queueObservationDisplay(caseId, pendingObs.obs, pendingObs.evTs, { animate: true });
@@ -1251,6 +1336,7 @@
       c.pendingObs = null;
       c.pendingActivity = null;
       c.awaitingActivity = null;
+      c.framePending = null;
       c.activityToken = ++preloadSeq;
       c.visual.cursor = { x: moves[0].x, y: moves[0].y, ts: '' };
       renderWindow(caseId);
@@ -1649,7 +1735,7 @@
     const imgFailed = !!(c.imgState && c.imgState.src === src && c.imgState.status === 'error');
     const showFrame = !!(view && view.app_state === 'open' && view.src && !imgFailed);
     const displayStep = view && view.kind === 'frame'
-      ? (view.frame && view.frame.step !== null && view.frame.step !== undefined ? view.frame.step : c.step)
+      ? Math.max(stepNum(c.step), view.frame && view.frame.step !== null && view.frame.step !== undefined ? stepNum(view.frame.step) : 0)
       : (view && view.step !== undefined && view.step !== null ? view.step : c.step);
     if (showFrame) {
       fit.hidden = false;
