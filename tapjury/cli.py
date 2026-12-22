@@ -760,7 +760,9 @@ def _load_command_model_config(args: argparse.Namespace) -> dict[str, Any] | Non
     _collect_secret_literals(normalized, literals)
     _register_secret_literals(literals)
     if normalized.get("deepseek") is None:
-        raise _CliError("模型配置缺少 deepseek 配置")
+        raise _CliError(
+            "模型配置缺少 deepseek 配置（仅配置 jev 无法运行：Jev 动作选择仍需 DeepSeek 文本模型）"
+        )
     return normalized
 
 
@@ -856,6 +858,31 @@ def _build_provider_model_config(provider: str, entry: Mapping[str, Any]) -> Any
     if "timeout" in entry:
         kwargs["timeout"] = entry["timeout"]
     return ModelConfig(**kwargs)
+
+
+def _build_run_plan_model_config(model_config: Mapping[str, Any] | None) -> Any:
+    """Build the non-live ``run_plan(model_config=...)`` value from normalized config.
+
+    When the normalized wrapper carries a non-empty ``jev`` entry, return a
+    ``{"deepseek": ModelConfig, "jev": ModelConfig}`` mapping so core enables
+    ``JevActionSelector`` (``model_mode=deepseek+jev``). Without ``jev`` the
+    legacy single DeepSeek ``ModelConfig`` is returned unchanged.
+    """
+    if model_config is None:
+        return None
+    deepseek_entry = model_config.get("deepseek")
+    if not isinstance(deepseek_entry, Mapping):
+        raise _CliError(
+            "模型配置缺少 deepseek 配置（仅配置 jev 无法运行：Jev 动作选择仍需 DeepSeek 文本模型）"
+        )
+    deepseek_config = _build_provider_model_config("deepseek", deepseek_entry)
+    jev_entry = model_config.get("jev")
+    if isinstance(jev_entry, Mapping) and jev_entry:
+        return {
+            "deepseek": deepseek_config,
+            "jev": _build_provider_model_config("jev", jev_entry),
+        }
+    return deepseek_config
 
 
 def _extract_models_test_config(kind: str, raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -1685,12 +1712,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             payload=payload,
             as_json=bool(args.json),
         )
-    run_model_config = None
-    if model_config is not None:
-        assert model_config["deepseek"] is not None
-        run_model_config = _build_provider_model_config(
-            "deepseek", model_config["deepseek"]
-        )
+    run_model_config = _build_run_plan_model_config(model_config)
     return _execute_plan_command(
         Path(args.plan),
         Path(args.runs_dir),
@@ -1870,12 +1892,7 @@ def _cmd_retest(args: argparse.Namespace) -> int:
         "target_version_from": original_version,
     }
 
-    run_model_config = None
-    if model_config is not None:
-        assert model_config["deepseek"] is not None
-        run_model_config = _build_provider_model_config(
-            "deepseek", model_config["deepseek"]
-        )
+    run_model_config = _build_run_plan_model_config(model_config)
 
     with tempfile.TemporaryDirectory(prefix="tapjury-retest-") as tmp_dir:
         derived_plan_path = Path(tmp_dir) / "plan.json"
