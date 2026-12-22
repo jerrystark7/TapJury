@@ -63,6 +63,9 @@ class Observation:
     `text` is the visible page text (already redacted and length-capped).
     `screenshot` is the run-dir-relative PNG path, or None when the app is
     closed / unavailable.
+    `viewport` is the real page viewport in CSS pixels ({"width", "height"})
+    when the executor can capture it; live views use it to calibrate cursor
+    coordinates. Old runs / executors may leave it None.
     """
 
     step: int
@@ -73,9 +76,10 @@ class Observation:
     elements: list[Element] = field(default_factory=list)
     screenshot: str | None = None
     ts: str = ""
+    viewport: dict[str, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "step": self.step,
             "url": self.url,
             "title": self.title,
@@ -85,9 +89,21 @@ class Observation:
             "screenshot": self.screenshot,
             "ts": self.ts,
         }
+        if self.viewport is not None:
+            data["viewport"] = self.viewport
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Observation:
+        viewport = data.get("viewport")
+        if not (
+            isinstance(viewport, dict)
+            and isinstance(viewport.get("width"), int)
+            and isinstance(viewport.get("height"), int)
+            and not isinstance(viewport.get("width"), bool)
+            and not isinstance(viewport.get("height"), bool)
+        ):
+            viewport = None
         return cls(
             step=int(data.get("step", 0)),
             url=str(data.get("url", "")),
@@ -97,6 +113,7 @@ class Observation:
             elements=[Element.from_dict(item) for item in data.get("elements") or []],
             screenshot=data.get("screenshot"),
             ts=str(data.get("ts", "")),
+            viewport=viewport,
         )
 
 
@@ -155,11 +172,22 @@ class ActionResult:
     `observation` is the fresh view captured at the same `step`, whether the
     action succeeded or failed. It is None only when the executor could not
     produce any view (then TJCore treats the session as errored).
+
+    `meta` carries real execution geometry collected at the hit position for
+    live views and the interactive report (all optional, CSS pixels relative
+    to the page viewport):
+      - click:  {"hit": {"x", "y"}, "element_box": {"x", "y", "width", "height"}}
+      - fill:   {"focus": {"x", "y"}, "element_box": {...}}
+      - select: {"hit": {"x", "y"}, "element_box": {...}}
+      - scroll: {"scroll": {"x", "y"}}
+      - wait / open_app / close_app / done / blocked: {} or omitted
+    Old runners ignore it; old executors omit it (never fabricate positions).
     """
 
     ok: bool
     observation: Observation | None = None
     error: str | None = None
+    meta: dict[str, Any] | None = None
 
 
 class Session(Protocol):

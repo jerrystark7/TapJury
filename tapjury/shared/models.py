@@ -238,6 +238,9 @@ class Safety:
     # Extra patterns that extend (never replace) the built-in irreversible
     # action patterns in tapjury.shared.safety.
     extra_irreversible_patterns: list[str] = field(default_factory=list)
+    # Extra origins (scheme://host[:port]) the browser executor may load in
+    # addition to the entry origin; anything else is blocked (contracts-live §5).
+    allowed_origins: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -250,6 +253,8 @@ class Safety:
             data["extra_irreversible_patterns"] = list(
                 self.extra_irreversible_patterns
             )
+        if self.allowed_origins:
+            data["allowed_origins"] = list(self.allowed_origins)
         return data
 
     @classmethod
@@ -262,6 +267,7 @@ class Safety:
             extra_irreversible_patterns=_str_list(
                 data.get("extra_irreversible_patterns")
             ),
+            allowed_origins=_str_list(data.get("allowed_origins")),
         )
 
 
@@ -361,6 +367,26 @@ class Plan:
         for index, pattern in enumerate(s.extra_irreversible_patterns):
             if not _is_text(pattern):
                 errors.append(f"safety.extra_irreversible_patterns[{index}] must be a non-empty string")
+        for index, origin in enumerate(s.allowed_origins):
+            parsed_origin = urlparse(origin) if isinstance(origin, str) else None
+            if (
+                parsed_origin is None
+                or parsed_origin.scheme not in ("http", "https")
+                or not parsed_origin.hostname
+                or parsed_origin.path not in ("", "/")
+                or parsed_origin.query
+                or parsed_origin.fragment
+                or parsed_origin.username
+                or parsed_origin.password
+            ):
+                errors.append(
+                    f"safety.allowed_origins[{index}] must be an origin like http://127.0.0.1:9000"
+                )
+            elif parsed_origin.hostname not in LOCAL_HOSTS and not s.allow_remote:
+                errors.append(
+                    f"safety.allowed_origins[{index}] host {parsed_origin.hostname!r} is not local; "
+                    "set safety.allow_remote=true to authorize remote origins"
+                )
 
         if not self.users:
             errors.append("at least one user is required")

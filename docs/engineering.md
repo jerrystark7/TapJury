@@ -95,3 +95,13 @@ tapjury retest → 新运行目录（retest_of 指向原运行）→ 原运行�
 | T-008 桌面 Freefall；移动 | TJDevice | Web MVP 验收后 | 第四、五阶段 |
 
 每批最多 3 个执行者；不重复派单、不重复唤醒；完成者回报产物、提交、验证命令与结果。
+
+## 7. 升级版（Live Web）增量
+
+需求源 `~/Documents/TapJury-Orca/03-live-web.txt`（2026-12-22）：官网、网址/App 自动开始、多用户实时实况、交互式 Web 报告、Skill 可视化。增量契约与目录边界见 [contracts-live.md](contracts-live.md)：
+
+- 新增本地 Web 服务 `tapjury serve`（`tapjury/server/**`，TJLead）、live 事件日志（`tapjury/shared/live.py`，`<run_dir>/live/events.jsonl`）、自动规划（`tapjury/core/planner.py`，TJCore）。
+- 前端静态目录 `web/`：`web/site/**`、`web/report/**`、`web/assets/**`（TJReport）；`web/live/**`（TJWeb）。
+- 执行器新增 `Observation.viewport`、`ActionResult.meta` 几何采集与 `Safety.allowed_origins` 授权 origin 拦截（TJWeb）。
+- CLI/Skill：`tapjury serve`、`tapjury run|retest --live`（立即输出实况地址与 run_id）、三宿主实测记录（TJBridge）；App 入口与设备状态（TJDevice）。
+- v1 的 CLI、JSON/Markdown 报告、handled、comparison、退出码与安全边界保持不变。
