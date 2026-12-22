@@ -1,0 +1,816 @@
+"""Real-Chrome executor for TapJury (TJWeb, T-004).
+
+Upstream review (2026-12-22)
+----------------------------
+* ``browser-use/jev-ultrafast`` was inspected at the commit that is ``main``
+  in that repository: ``86e0096bf086cc327dccfc365e6cf06af38ac7e6``
+  (2026-11-30, "build(deps): browser-harness 0.1.13.1 with Pillow 13.0.0").
+  Note: the task text wrote ``86e0096b086...`` (one character shorter); the
+  resolved commit is the one above. Its ``jev_ultrafast/snapshot.js``
+  (visibility / safe-input / accessible-name / role heuristics) is ported to
+  ``tapjury/web/snapshot.js``; its ``jev_ultrafast/browser.py`` drives a
+  single shared CDP session through browser-harness and is not used as-is.
+* ``browser-harness==0.1.13.1`` (wheel sha256
+  ``f4028ddf1f8e579a37113a6c1d09b1371fbf0258f0cd7d0f9777dfea45816587``)
+  attaches its daemon to one already-running local Chrome over CDP
+  (ports 9222/9223, per-connection "Allow remote debugging" approval) and
+  shares that browser's user profile and tabs. It cannot give every AI user
+  an isolated Chrome profile without touching the owner's daily browser, and
+  it also contains Browser Use cloud paths, so its daemon is not adopted.
+
+Implementation choice
+---------------------
+Playwright 1.66.1 (already the only runtime dependency in ``pyproject.toml``)
+drives real Google Chrome via ``launch_persistent_context`` with an explicit,
+per-case ``user_data_dir`` under ``<run_dir>/browser/<case_id>/``. No browser
+profile outside the run directory is ever attached or modified.
+
+Launch modes
+------------
+* Real Chrome binary: ``TAPJURY_CHROME_PATH`` overrides the binary; otherwise
+  ``/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`` on macOS,
+  else Playwright's ``channel="chrome"`` discovery on other platforms.
+* Headed by default. ``TAPJURY_HEADLESS=1`` (also true/yes/on) runs the same
+  real Chrome binary in headless mode. Headless is documented as a real-Chrome
+  mode, not a substitute browser; it is useful for automated test runs.
+* Fixed viewport 1280x800 at device scale factor 1, light colour scheme,
+  locale zh-CN. Screenshots are page-only PNGs of that viewport.
+
+Isolation and evidence
+----------------------
+* One Chrome process/profile per ``case_id`` (``RunPaths.browser_profile_dir``);
+  ``start_session`` is thread-safe and has no shared mutable state.
+* Every open observation writes ``evidence/<case_id>/step-<step:04d>.png``.
+* Element ids are observation-local ``e1..eN`` in DOM order; the live nodes
+  are kept in the page's latest observation table and re-checked for
+  attachment, visibility, enabled state, viewport bounds and hit-testing
+  before any click/fill/select. Stale or covered targets are not executed and
+  return ``ok=False`` with ``error`` starting with ``"stale target: "``.
+* ``close_app`` closes the app page; ``open_app`` opens ``target.entry`` in a
+  new page of the same persistent context, so localStorage survives.
+* ``seed_scheme="url-query-b64json"`` first opens ``entry`` with a
+  ``seed=<base64url(no padding, compact UTF-8 JSON)>`` query parameter, lets
+  the app store it, then opens the clean ``entry`` for step 0.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+from playwright.sync_api import (
+    BrowserContext,
+    ElementHandle,
+    Error as PlaywrightError,
+    Page,
+    sync_playwright,
+)
+
+from tapjury.shared.executor import Action, ActionResult, Element, Observation
+from tapjury.shared.models import Case, Target, UserProfile
+from tapjury.shared.paths import RunPaths, utc_now
+
+DEFAULT_MACOS_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+VIEWPORT_WIDTH = 1280
+VIEWPORT_HEIGHT = 800
+TEXT_LIMIT = 8000
+ALLOWED_ROLES = frozenset(
+    {"button", "link", "textbox", "combobox", "checkbox", "radio", "option", "menuitem", "tab", "other"}
+)
+NAV_TIMEOUT_MS = 15_000
+DEFAULT_TIMEOUT_MS = 5_000
+WAIT_ACTION_MS = 250
+POST_ACTION_MS = 80
+CAPTURE_DEADLINE_S = 5.0
+
+_SNAPSHOT_JS = (Path(__file__).with_name("snapshot.js")).read_text(encoding="utf-8")
+
+# Resolve an observation-local element id against the latest snapshot table
+# inside the page. Read-only: only reports geometry/validity; never mutates.
+_RESOLVE_JS = r"""
+({id}) => {
+  const table = window.__tapjuryObs;
+  if (!table || !Array.isArray(table.nodes)) return {error: 'no live observation on the page'};
+  const match = /^e(\d+)$/.exec(String(id || ''));
+  if (!match) return {error: 'unknown element id ' + JSON.stringify(String(id))};
+  const e = table.nodes[Number(match[1]) - 1];
+  if (!e) return {error: 'element ' + id + ' is not part of the latest observation'};
+  if (!e.isConnected) return {error: 'element is no longer attached to the page'};
+  if (e.closest('[aria-hidden="true"],[inert]')) return {error: 'element is hidden'};
+  if (typeof e.checkVisibility === 'function' &&
+      !e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
+    return {error: 'element is not visible'};
+  }
+  if (e.matches(':disabled') || e.closest('[aria-disabled="true"]')) {
+    return {error: 'element is disabled'};
+  }
+  const r = e.getBoundingClientRect();
+  const x = r.x + r.width / 2, y = r.y + r.height / 2;
+  if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
+    return {error: 'element is outside the viewport'};
+  }
+  const hit = document.elementFromPoint(x, y);
+  if (!hit || !(e === hit || e.contains(hit))) {
+    return {error: 'element is covered by another element'};
+  }
+  const type = (e.type || '').toLowerCase();
+  const editable = e.isContentEditable || e.tagName === 'TEXTAREA' ||
+    (e.tagName === 'INPUT' &&
+      !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'hidden', 'image',
+        'range', 'color'].includes(type));
+  const readonly = !!e.readOnly || e.getAttribute('aria-readonly') === 'true';
+  let options = null;
+  if (e.tagName === 'SELECT') {
+    options = [...e.options].map(o => ({
+      value: o.value,
+      label: (o.label || o.textContent || '').trim(),
+      disabled: !!o.disabled || !!o.closest('optgroup[disabled]'),
+    }));
+  }
+  return {x: x, y: y, tag: e.tagName, editable: editable, readonly: readonly, options: options};
+}
+"""
+
+_NODE_JS = r"""
+(id) => {
+  const t = window.__tapjuryObs;
+  if (!t || !Array.isArray(t.nodes)) return null;
+  const m = /^e(\d+)$/.exec(String(id || ''));
+  if (!m) return null;
+  return t.nodes[Number(m[1]) - 1] || null;
+}
+"""
+
+_TWO_FRAMES_JS = "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))"
+
+_SNAPSHOT_RETRY_HINTS = (
+    "execution context was destroyed",
+    "cannot find context with specified id",
+    "execution context is not available",
+    "frame was detached",
+    "cannot find context",
+)
+
+
+class WebExecutorError(RuntimeError):
+    """Executor-level failure (Chrome missing, page unreachable, capture failed)."""
+
+
+def _short(value: BaseException | str, limit: int = 300) -> str:
+    text = " ".join(str(value).split())
+    if not text:
+        text = type(value).__name__ if isinstance(value, BaseException) else "error"
+    return text[:limit]
+
+
+def _is_headless() -> bool:
+    return os.environ.get("TAPJURY_HEADLESS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def chrome_available() -> bool:
+    """Whether a real Chrome binary can be located without launching it."""
+    override = os.environ.get("TAPJURY_CHROME_PATH", "").strip()
+    if override:
+        return Path(override).expanduser().is_file()
+    if sys.platform == "darwin":
+        return Path(DEFAULT_MACOS_CHROME).is_file()
+    return any(
+        shutil.which(name)
+        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+    )
+
+
+def _chrome_launch_kwargs() -> dict[str, str]:
+    override = os.environ.get("TAPJURY_CHROME_PATH", "").strip()
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_file():
+            raise WebExecutorError(f"TAPJURY_CHROME_PATH is not a file: {path}")
+        return {"executable_path": str(path)}
+    if sys.platform == "darwin" and Path(DEFAULT_MACOS_CHROME).is_file():
+        return {"executable_path": DEFAULT_MACOS_CHROME}
+    return {"channel": "chrome"}
+
+
+def _launch_args() -> list[str]:
+    args = [
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        "--disable-extensions",
+        "--disable-component-update",
+        "--disable-background-networking",
+    ]
+    if sys.platform == "darwin":
+        # Avoid the macOS keychain prompt on the isolated test profile.
+        args.append("--use-mock-keychain")
+    return args
+
+
+def encode_seed(seed: dict[str, Any]) -> str:
+    """base64url (no padding) of compact UTF-8 JSON, per contracts.md section 2."""
+    payload = json.dumps(seed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def entry_with_seed(entry: str, seed: dict[str, Any]) -> str:
+    """Return ``entry`` with a ``seed`` query parameter (before any #fragment)."""
+    parts = urlsplit(entry)
+    token = "seed=" + encode_seed(seed)
+    if parts.query:
+        prefix = parts.query if parts.query.endswith("&") else parts.query + "&"
+        query = prefix + token
+    else:
+        query = token
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
+def _is_retryable_snapshot_error(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return any(hint in message for hint in _SNAPSHOT_RETRY_HINTS)
+
+
+class WebSession:
+    """One AI user's isolated real-Chrome session (implements shared Session)."""
+
+    def __init__(self, *, run_dir: Path, target: Target, case_id: str) -> None:
+        self.case_id = str(case_id)
+        self._run_dir = Path(run_dir)
+        self._paths = RunPaths(self._run_dir)
+        self._target = target
+        self._profile_dir = self._paths.browser_profile_dir(self.case_id)
+        self._stop_event = threading.Event()
+        self._closed = False  # close() was called
+        self._app_closed = True  # no open app page yet
+        self._page: Page | None = None
+        self._context: BrowserContext | None = None
+        self._playwright: Any = None
+        self._observed_ids: set[str] = set()
+        self._nav_count = 0
+
+    # ------------------------------------------------------------------ setup
+    def _launch(self) -> Page:
+        chrome_kwargs = _chrome_launch_kwargs()  # validate before starting Playwright
+        self._profile_dir.mkdir(parents=True, exist_ok=True)
+        pw = sync_playwright().start()
+        self._playwright = pw
+        kwargs: dict[str, Any] = {
+            "user_data_dir": str(self._profile_dir),
+            "headless": _is_headless(),
+            "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+            "device_scale_factor": 1,
+            "locale": "zh-CN",
+            "color_scheme": "light",
+            "accept_downloads": False,
+            "args": _launch_args(),
+            "timeout": NAV_TIMEOUT_MS,
+        }
+        kwargs.update(chrome_kwargs)
+        try:
+            context = pw.chromium.launch_persistent_context(**kwargs)
+        except Exception:
+            self._playwright = None
+            try:
+                pw.stop()
+            except Exception:
+                pass
+            raise
+        self._context = context
+        context.set_default_timeout(DEFAULT_TIMEOUT_MS)
+        context.set_default_navigation_timeout(NAV_TIMEOUT_MS)
+        page = context.pages[0] if context.pages else context.new_page()
+        return page
+
+    def _start(self, seed: dict[str, Any] | None) -> None:
+        try:
+            page = self._launch()
+        except WebExecutorError:
+            raise
+        except Exception as exc:
+            raise WebExecutorError(f"cannot launch real Chrome: {_short(exc)}") from None
+        self._attach_page(page)
+        try:
+            if seed is not None:
+                page.goto(entry_with_seed(self._target.entry, seed), wait_until="load", timeout=NAV_TIMEOUT_MS)
+                self._wait_frames(page)
+                page.goto(self._target.entry, wait_until="load", timeout=NAV_TIMEOUT_MS)
+            else:
+                page.goto(self._target.entry, wait_until="load", timeout=NAV_TIMEOUT_MS)
+            self._wait_frames(page)
+        except PlaywrightError as exc:
+            raise WebExecutorError(
+                f"cannot open target entry {self._target.entry}: {_short(exc)}"
+            ) from None
+
+    def _attach_page(self, page: Page) -> None:
+        self._page = page
+        self._app_closed = False
+        self._observed_ids = set()
+        self._nav_count = 0
+        page.on("framenavigated", self._on_frame_navigated)
+
+    def _on_frame_navigated(self, frame: Any) -> None:
+        try:
+            if self._page is not None and frame == self._page.main_frame:
+                self._nav_count += 1
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------- observation
+    def _closed_observation(self, step: int) -> Observation:
+        return Observation(
+            step=step,
+            url="",
+            title="",
+            app_state="closed",
+            text="",
+            elements=[],
+            screenshot=None,
+            ts=utc_now(),
+        )
+
+    def _wait_frames(self, page: Page) -> None:
+        try:
+            page.evaluate(_TWO_FRAMES_JS)
+        except PlaywrightError:
+            try:
+                page.wait_for_timeout(50)
+            except PlaywrightError:
+                pass
+
+    def _capture(self, page: Page, step: int) -> tuple[dict[str, Any], str]:
+        """Read the real page and save the viewport PNG; retries across navigation."""
+        deadline = time.monotonic() + CAPTURE_DEADLINE_S
+        last_error: Exception | None = None
+        while True:
+            if page.is_closed():
+                raise PlaywrightError("page closed during observation")
+            try:
+                data = page.evaluate(_SNAPSHOT_JS)
+                if isinstance(data, dict):
+                    shot_rel = self._paths.screenshot_rel(self.case_id, step)
+                    shot_path = self._paths.screenshot_path(self.case_id, step)
+                    png = page.screenshot(full_page=False, type="png", timeout=DEFAULT_TIMEOUT_MS)
+                    if not png or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                        raise WebExecutorError("screenshot capture returned no PNG data")
+                    shot_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = shot_path.with_name(shot_path.name + ".tmp")
+                    tmp.write_bytes(png)
+                    os.replace(tmp, shot_path)
+                    return data, shot_rel
+                last_error = None
+            except WebExecutorError:
+                raise
+            except PlaywrightError as exc:
+                if page.is_closed():
+                    raise
+                if not _is_retryable_snapshot_error(exc):
+                    raise
+                last_error = exc
+            if time.monotonic() >= deadline:
+                detail = _short(last_error) if last_error else "document body never became ready"
+                raise WebExecutorError(f"page did not settle for observation: {detail}")
+            try:
+                page.wait_for_timeout(50)
+            except PlaywrightError:
+                if page.is_closed():
+                    raise
+                time.sleep(0.05)
+
+    def _mark_page_gone(self) -> None:
+        self._page = None
+        self._app_closed = True
+        self._observed_ids = set()
+        self._nav_count = 0
+
+    def observe(self, step: int) -> Observation:
+        step = int(step)
+        if self._closed or self._app_closed or self._page is None:
+            return self._closed_observation(step)
+        page = self._page
+        if page.is_closed():
+            self._mark_page_gone()
+            return self._closed_observation(step)
+        try:
+            data, shot_rel = self._capture(page, step)
+        except PlaywrightError as exc:
+            if page.is_closed():
+                self._mark_page_gone()
+                return self._closed_observation(step)
+            raise WebExecutorError(f"cannot observe page: {_short(exc)}") from None
+        elements: list[Element] = []
+        for index, item in enumerate(data.get("elements") or []):
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "other")
+            if role not in ALLOWED_ROLES:
+                role = "other"
+            elements.append(
+                Element(
+                    id=str(item.get("id") or f"e{index + 1}"),
+                    role=role,
+                    name=str(item.get("name") or ""),
+                    value=str(item.get("value") or ""),
+                )
+            )
+        self._observed_ids = {element.id for element in elements}
+        url = str(data.get("url") or "")
+        if not url:
+            try:
+                url = page.url
+            except PlaywrightError:
+                url = ""
+        return Observation(
+            step=step,
+            url=url,
+            title=str(data.get("title") or ""),
+            app_state="open",
+            text=str(data.get("text") or "")[:TEXT_LIMIT],
+            elements=elements,
+            screenshot=shot_rel,
+            ts=utc_now(),
+        )
+
+    def _safe_observe(self, step: int) -> Observation | None:
+        try:
+            return self.observe(step)
+        except Exception:
+            return None
+
+    # ----------------------------------------------------------------- actions
+    def _settle(self, page: Page, nav_before: int, initial_wait_ms: int = POST_ACTION_MS) -> None:
+        if initial_wait_ms:
+            try:
+                page.wait_for_timeout(initial_wait_ms)
+            except PlaywrightError:
+                return
+        if self._nav_count != nav_before:
+            try:
+                page.wait_for_load_state("load", timeout=NAV_TIMEOUT_MS)
+                page.wait_for_timeout(40)
+            except PlaywrightError:
+                pass
+        self._wait_frames(page)
+
+    def _node_handle(self, page: Page, target: str) -> ElementHandle | None:
+        handle = page.evaluate_handle(_NODE_JS, target)
+        element = handle.as_element()
+        if element is None:
+            try:
+                handle.dispose()
+            except Exception:
+                pass
+            return None
+        return element
+
+    def _resolve_target(self, page: Page, target: str) -> dict[str, Any] | None:
+        info = page.evaluate(_RESOLVE_JS, {"id": target})
+        return info if isinstance(info, dict) else None
+
+    def _act_targeted(self, action: Action, step: int) -> ActionResult:
+        page = self._page
+        if page is None:
+            return ActionResult(ok=False, observation=self._closed_observation(step), error="app is closed")
+        target = action.target or ""
+        if target not in self._observed_ids:
+            return ActionResult(
+                ok=False,
+                observation=self.observe(step),
+                error=f"stale target: {target} is not in the latest observation",
+            )
+        try:
+            info = self._resolve_target(page, target)
+        except PlaywrightError as exc:
+            return ActionResult(
+                ok=False,
+                observation=self._safe_observe(step),
+                error=f"stale target: {_short(exc)}",
+            )
+        if info is None or info.get("error"):
+            reason = info.get("error") if isinstance(info, dict) else "target could not be resolved"
+            return ActionResult(
+                ok=False,
+                observation=self.observe(step),
+                error=f"stale target: {reason}",
+            )
+
+        if action.type == "click":
+            x, y = float(info["x"]), float(info["y"])
+            try:
+                nav_before = self._nav_count
+                page.mouse.click(x, y)
+                self._settle(page, nav_before)
+            except PlaywrightError as exc:
+                return ActionResult(
+                    ok=False,
+                    observation=self._safe_observe(step),
+                    error=f"click failed: {_short(exc)}",
+                )
+            return ActionResult(ok=True, observation=self.observe(step))
+
+        if action.type == "fill":
+            if info.get("readonly"):
+                return ActionResult(
+                    ok=False,
+                    observation=self.observe(step),
+                    error=f"target is read-only: {target}",
+                )
+            if not info.get("editable"):
+                return ActionResult(
+                    ok=False,
+                    observation=self.observe(step),
+                    error=f"target is not editable: {target} ({info.get('tag')})",
+                )
+            element: ElementHandle | None = None
+            try:
+                element = self._node_handle(page, target)
+                if element is None:
+                    return ActionResult(
+                        ok=False,
+                        observation=self.observe(step),
+                        error=f"stale target: {target} is no longer attached",
+                    )
+                nav_before = self._nav_count
+                element.fill(action.text if action.text is not None else "", timeout=DEFAULT_TIMEOUT_MS)
+                self._settle(page, nav_before)
+            except PlaywrightError as exc:
+                return ActionResult(
+                    ok=False,
+                    observation=self._safe_observe(step),
+                    error=f"fill failed: {_short(exc)}",
+                )
+            finally:
+                if element is not None:
+                    try:
+                        element.dispose()
+                    except Exception:
+                        pass
+            return ActionResult(ok=True, observation=self.observe(step))
+
+        if action.type == "select":
+            options = info.get("options")
+            if not isinstance(options, list):
+                return ActionResult(
+                    ok=False,
+                    observation=self.observe(step),
+                    error=f"target is not a select element: {target} ({info.get('tag')})",
+                )
+            requested = action.value or ""
+            enabled = [o for o in options if isinstance(o, dict) and not o.get("disabled")]
+            chosen = next((o for o in enabled if str(o.get("value")) == requested), None)
+            if chosen is None:
+                chosen = next(
+                    (o for o in enabled if str(o.get("label") or "").strip() == requested.strip()),
+                    None,
+                )
+            if chosen is None:
+                available = [str(o.get("value")) for o in enabled]
+                return ActionResult(
+                    ok=False,
+                    observation=self.observe(step),
+                    error=f"invalid option value for {target}: {requested!r}; available: {available}",
+                )
+            element = None
+            try:
+                element = self._node_handle(page, target)
+                if element is None:
+                    return ActionResult(
+                        ok=False,
+                        observation=self.observe(step),
+                        error=f"stale target: {target} is no longer attached",
+                    )
+                nav_before = self._nav_count
+                element.select_option(value=str(chosen.get("value")), timeout=DEFAULT_TIMEOUT_MS)
+                self._settle(page, nav_before)
+            except PlaywrightError as exc:
+                return ActionResult(
+                    ok=False,
+                    observation=self._safe_observe(step),
+                    error=f"select failed: {_short(exc)}",
+                )
+            finally:
+                if element is not None:
+                    try:
+                        element.dispose()
+                    except Exception:
+                        pass
+            return ActionResult(ok=True, observation=self.observe(step))
+
+        return ActionResult(
+            ok=False,
+            observation=self.observe(step),
+            error=f"unsupported targeted action: {action.type}",
+        )
+
+    def _act_press_key(self, action: Action, step: int) -> ActionResult:
+        page = self._page
+        if page is None:
+            return ActionResult(ok=False, observation=self._closed_observation(step), error="app is closed")
+        key = action.key or ""
+        try:
+            nav_before = self._nav_count
+            page.keyboard.press(key)
+            self._settle(page, nav_before)
+        except PlaywrightError as exc:
+            return ActionResult(
+                ok=False,
+                observation=self._safe_observe(step),
+                error=f"press_key failed: {_short(exc)}",
+            )
+        return ActionResult(ok=True, observation=self.observe(step))
+
+    def _act_wait(self, step: int) -> ActionResult:
+        if self._closed or self._app_closed or self._page is None or self._page.is_closed():
+            if self._page is not None and self._page.is_closed():
+                self._mark_page_gone()
+            return ActionResult(ok=True, observation=self._closed_observation(step))
+        page = self._page
+        try:
+            nav_before = self._nav_count
+            page.wait_for_timeout(WAIT_ACTION_MS)
+            self._settle(page, nav_before, initial_wait_ms=0)
+        except PlaywrightError as exc:
+            return ActionResult(
+                ok=False,
+                observation=self._safe_observe(step),
+                error=f"wait failed: {_short(exc)}",
+            )
+        return ActionResult(ok=True, observation=self.observe(step))
+
+    def _act_close_app(self, step: int) -> ActionResult:
+        if self._closed:
+            return ActionResult(ok=False, observation=self._closed_observation(step), error="session is closed")
+        page = self._page
+        if page is None or self._app_closed:
+            self._mark_page_gone()
+            return ActionResult(ok=True, observation=self._closed_observation(step))
+        try:
+            page.close()
+        except PlaywrightError as exc:
+            if not page.is_closed():
+                return ActionResult(
+                    ok=False,
+                    observation=self._safe_observe(step),
+                    error=f"close_app failed: {_short(exc)}",
+                )
+        self._mark_page_gone()
+        return ActionResult(ok=True, observation=self._closed_observation(step))
+
+    def _act_open_app(self, step: int) -> ActionResult:
+        if self._closed:
+            return ActionResult(ok=False, observation=self._closed_observation(step), error="session is closed")
+        # An open_app while the app is already open starts a fresh page/tab for
+        # target.entry; the old page is closed first so only one app page lives.
+        if self._page is not None:
+            try:
+                if not self._page.is_closed():
+                    self._page.close()
+            except PlaywrightError:
+                pass
+            self._page = None
+        self._app_closed = True
+        self._observed_ids = set()
+        context = self._context
+        if context is None:
+            return ActionResult(
+                ok=False,
+                observation=self._closed_observation(step),
+                error="open_app failed: no browser context",
+            )
+        page: Page | None = None
+        try:
+            page = context.new_page()
+            self._attach_page(page)
+            page.goto(self._target.entry, wait_until="load", timeout=NAV_TIMEOUT_MS)
+            self._wait_frames(page)
+        except PlaywrightError as exc:
+            if page is not None:
+                try:
+                    page.close()
+                except PlaywrightError:
+                    pass
+            self._mark_page_gone()
+            return ActionResult(
+                ok=False,
+                observation=self._closed_observation(step),
+                error=f"open_app failed: {_short(exc)}",
+            )
+        return ActionResult(ok=True, observation=self.observe(step))
+
+    def act(self, action: Action, step: int) -> ActionResult:
+        step = int(step)
+        if self._closed:
+            return ActionResult(ok=False, observation=self._closed_observation(step), error="session is closed")
+        if self._stop_event.is_set():
+            return ActionResult(ok=False, observation=self._safe_observe(step), error="session stopped")
+        validation = action.validate()
+        if validation:
+            return ActionResult(
+                ok=False,
+                observation=self._safe_observe(step),
+                error=f"invalid action: {validation}",
+            )
+        kind = action.type
+        try:
+            if kind in ("done", "blocked"):
+                return ActionResult(ok=True, observation=self.observe(step))
+            if kind == "close_app":
+                return self._act_close_app(step)
+            if kind == "open_app":
+                return self._act_open_app(step)
+            if kind == "wait":
+                return self._act_wait(step)
+            if self._app_closed or self._page is None:
+                return ActionResult(
+                    ok=False,
+                    observation=self._closed_observation(step),
+                    error="app is closed: use open_app first",
+                )
+            if self._page.is_closed():
+                self._mark_page_gone()
+                return ActionResult(
+                    ok=False,
+                    observation=self._closed_observation(step),
+                    error="app is closed: use open_app first",
+                )
+            if kind in ("click", "fill", "select"):
+                return self._act_targeted(action, step)
+            if kind == "press_key":
+                return self._act_press_key(action, step)
+            return ActionResult(
+                ok=False,
+                observation=self._safe_observe(step),
+                error=f"unsupported action: {kind}",
+            )
+        except WebExecutorError as exc:
+            return ActionResult(ok=False, observation=self._safe_observe(step), error=_short(exc))
+        except PlaywrightError as exc:
+            return ActionResult(ok=False, observation=self._safe_observe(step), error=_short(exc))
+
+    # --------------------------------------------------------------- lifecycle
+    def stop(self) -> None:
+        """Stop issuing UI actions immediately (thread-safe; read-only observes stay allowed)."""
+        self._stop_event.set()
+
+    def close(self) -> None:
+        """Shut down this session's Chrome process and profile resources."""
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_event.set()
+        context, pw = self._context, self._playwright
+        self._context = None
+        self._page = None
+        self._playwright = None
+        self._app_closed = True
+        self._observed_ids = set()
+        if context is not None:
+            try:
+                context.close()
+            except Exception:
+                pass
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
+
+
+class WebExecutor:
+    """Creates isolated real-Chrome sessions for web cases of one run."""
+
+    def __init__(self, run_dir: Path | str, target: Target) -> None:
+        if target.platform != "web":
+            raise WebExecutorError(
+                f"WebExecutor supports platform='web' only (got {target.platform!r}); "
+                "desktop/mobile platforms are not verified"
+            )
+        parsed = urlsplit(target.entry)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise WebExecutorError(f"target.entry must be an http(s) URL (got {target.entry!r})")
+        self.run_dir = Path(run_dir)
+        self.target = target
+
+    def start_session(self, case: Case, user: UserProfile) -> WebSession:
+        """Launch an isolated real Chrome for (case, user).
+
+        Each case gets its own persistent profile under
+        ``<run_dir>/browser/<case_id>/``. When the target uses
+        ``seed_scheme="url-query-b64json"`` and the user carries a seed, the
+        seed URL is opened first and the clean entry becomes step 0.
+        """
+        session = WebSession(run_dir=self.run_dir, target=self.target, case_id=case.case_id)
+        seed = user.seed if self.target.seed_scheme == "url-query-b64json" else None
+        try:
+            session._start(seed)
+        except Exception:
+            session.close()
+            raise
+        return session

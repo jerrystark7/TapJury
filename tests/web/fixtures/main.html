@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>测试首页</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; line-height: 1.8; }
+  #ce { border: 1px solid #888; padding: 6px; min-height: 24px; width: 320px; }
+  #body-input { width: 320px; height: 48px; }
+  .offscreen { position: absolute; top: 4000px; left: 0; }
+</style>
+</head>
+<body>
+  <h1>本地测试首页</h1>
+  <p>欢迎使用本地测试页面，第一行说明。</p>
+
+  <div>
+    <label for="title-input">标题</label>
+    <input id="title-input" value="初始标题">
+  </div>
+  <div>
+    <textarea id="body-input" aria-label="正文">初始正文</textarea>
+  </div>
+  <div id="ce" contenteditable="true" aria-label="可编辑区域">旧内容</div>
+  <div>
+    <select id="color-select" aria-label="颜色">
+      <option value="red">红色</option>
+      <option value="blue">蓝色</option>
+      <option value="green" disabled>绿色</option>
+    </select>
+  </div>
+  <div>
+    <button id="increment" type="button">增加计数</button>
+    <div id="count">点击次数：0</div>
+  </div>
+  <div>
+    <input id="key-input" aria-label="回车输入" placeholder="输入后回车">
+    <div id="key-echo">回车结果：无</div>
+  </div>
+  <div id="echo">标题=初始标题|正文=初始正文|区域=旧内容|颜色=red|输入事件=0|变更事件=0</div>
+  <div>
+    <button id="remove-self" type="button">移除自己</button>
+    <a id="to-page2" href="/page2">前往第二页</a>
+  </div>
+
+  <!-- Elements below must never appear in observations. -->
+  <button id="hidden-btn" type="button" style="display:none">隐藏按钮</button>
+  <button id="visibility-btn" type="button" style="visibility:hidden">不可见按钮</button>
+  <div aria-hidden="true"><button id="aria-hidden-btn" type="button">读屏隐藏按钮</button></div>
+  <button id="opacity-btn" type="button" style="opacity:0">透明按钮</button>
+  <button id="disabled-btn" type="button" disabled>禁用按钮</button>
+  <input id="password-input" type="password" aria-label="密码">
+  <input id="file-input" type="file" aria-label="文件">
+  <input id="hidden-input" type="hidden" value="x">
+  <button id="offscreen-btn" type="button" class="offscreen">屏幕外按钮</button>
+
+  <script>
+    const title = document.getElementById('title-input');
+    const body = document.getElementById('body-input');
+    const ce = document.getElementById('ce');
+    const color = document.getElementById('color-select');
+    const key = document.getElementById('key-input');
+    let inputEvents = 0;
+    let changeEvents = 0;
+
+    function echo() {
+      document.getElementById('echo').textContent =
+        '标题=' + title.value + '|正文=' + body.value + '|区域=' + ce.innerText.trim() +
+        '|颜色=' + color.value + '|输入事件=' + inputEvents + '|变更事件=' + changeEvents;
+    }
+    for (const el of [title, body, ce]) {
+      el.addEventListener('input', () => { inputEvents++; echo(); });
+    }
+    color.addEventListener('change', () => { changeEvents++; echo(); });
+
+    document.getElementById('increment').addEventListener('click', () => {
+      const count = document.getElementById('count');
+      const n = Number(count.textContent.replace('点击次数：', '')) + 1;
+      count.textContent = '点击次数：' + n;
+    });
+
+    key.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        document.getElementById('key-echo').textContent = '回车结果：' + key.value;
+      }
+    });
+
+    document.getElementById('remove-self').addEventListener('click', function () {
+      this.remove();
+    });
+
+    echo();
+  </script>
+</body>
+</html>

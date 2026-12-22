@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>初始资料样例</title>
+</head>
+<body>
+  <h1>笔记样例</h1>
+  <div id="seed-view">无初始资料</div>
+  <div id="seed-count">初始化条数：0</div>
+  <script>
+    function decodeSeed(raw) {
+      const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const bytes = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
+      return JSON.parse(new TextDecoder('utf-8').decode(bytes));
+    }
+    const params = new URLSearchParams(location.search);
+    if (params.has('seed')) {
+      try {
+        const seed = decodeSeed(params.get('seed'));
+        localStorage.setItem('fixture.seed', JSON.stringify(seed));
+      } catch (err) {
+        // Invalid seed is ignored by this fixture.
+      }
+      history.replaceState({}, '', location.pathname + location.hash);
+    }
+    const raw = localStorage.getItem('fixture.seed');
+    if (raw !== null) {
+      const seed = JSON.parse(raw);
+      const notes = Array.isArray(seed.notes) ? seed.notes : [];
+      document.getElementById('seed-view').textContent =
+        notes.map(n => n.title + '：' + n.body).join(' / ') || '空列表';
+      document.getElementById('seed-count').textContent = '初始化条数：' + notes.length;
+      document.title = '笔记样例（' + notes.length + '）';
+    }
+  </script>
+</body>
+</html>
