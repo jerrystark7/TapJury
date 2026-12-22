@@ -143,6 +143,14 @@
   回放模式按事件时间推进 `frame`；拖动进度条（seek）显示该时刻最近帧或
   步骤快照，不补帧。移动/点击流程保持 B1：移动期间显示真实当前画面、
   单次涟漪、预加载换帧无白屏。
+  **异常活动帧过滤（T-069，修复 T-030R3 R11）**：活动帧预加载 `onload` 后
+  校验 `naturalWidth/naturalHeight` 与期望视口（当前 open observation 视口，
+  缺省 1280×800）误差 ≤2%（至少 1px）；明显不符（如 640×400/半幅缩放）的帧
+  按加载失败处理（`rejectFramePreload()`）：保留当前画面、不推进帧序号/计数/
+  时序属性、不把 `#snapshot-badge` 切为“活动画面”（`S.hasFrames` 在实际
+  `commitFrameDisplay()` 显示帧时才置位），已有折叠 observation 时回退显示其
+  快照。同尺寸但内容缩放的 R11 帧由执行器 metadata/SOF 过滤拦截（见
+  `tapjury/web/README.md` 与 `docs/web/live-b1-b4.md` 的 T-069 增补）。
 - **单次涟漪（T-030R R1）**：`(case_id, step)` 去重之外，窗口列表只在新增或
   顺序变化时 `insertBefore`，不再每次渲染 `appendChild` 已有 `.window`；
   避免 DOM 重挂导致仍在场的 `.ripple` CSS 动画重新启动。换帧、其他窗口
@@ -180,7 +188,7 @@ uv run pytest tests/web -q                                        # 默认有界
 ```
 
 `tests/web/live_stub_server.py` 是测试用本地 stub（不进入生产），按契约形状
-发送脚本化真实事件、SSE 断线/重连、`closed`、停止端点与真实 PNG 截图；
+发送脚本化真实事件、SSE 断线/重连、`closed`、停止端点与真实 PNG 截图/1280×800 JPEG 活动帧；
 `tests/web/test_live_page.py` 覆盖静态无外链检查、3/5 窗布局与聚焦/总览、
 手机布局、坐标映射、涟漪、切页清指针、轨迹/计划、停止请求与失败重试、
 `since` 重连去重、回放、减弱动效、旧运行提示；T-023 真实毫秒 `moves` 播放
@@ -229,3 +237,7 @@ observation 快照（真实 1280×800 文件、像素签名与旧帧可区分、
 `test_live_t066_page_key_change_reveals_authority_snapshot_early` 验证
 open→open 页面键变化提前接替（N-04）。既有 R2/R9 用例已按 T-066
 “先活动帧、dwell 后权威快照接替”语义更新。
+T-069：`test_live_t069_mismatched_frame_dimensions_rejected_keep_previous_picture`
+验证 640×400 活动帧被拒（当前快照/已显示有效帧保留、帧计数/时序/徽标不变），
+随后有效 1280×800 帧正常显示；stub 占位 JPEG 改为真实 1280×800 并提供
+`small-*` 640×400 变体。

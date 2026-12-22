@@ -3400,3 +3400,93 @@ def test_live_t066_page_key_change_reveals_authority_snapshot_early(browser):
             assert delta < dwell_ms, f"page-key change should reveal early, took {delta:.1f}ms"
             expect(img).to_have_attribute("data-frame-step", "1")
             assert errors == [], f"page errors: {errors}"
+
+
+# ---------------- T-069 (T-030R3 R11): live mismatched-frame dimension guard
+
+@requires_chrome
+def test_live_t069_mismatched_frame_dimensions_rejected_keep_previous_picture(browser):
+    """T-069: an activity frame whose intrinsic image dimensions clearly
+    disagree with the expected viewport is rejected by the live page (previous
+    picture and frame counters stay unchanged, badge stays 步骤快照 until a
+    valid frame is displayed); valid 1280x800 frames still display before and
+    after the rejected ones."""
+    base_ms = _epoch_ms(iso_at(0))
+    events: list[dict[str, Any]] = []
+    seq = 0
+
+    def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+    add("run_started", {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": [{"user_id": "U1", "name": "小禾·新手", "color_index": 0}],
+        "cases": [{"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建笔记", "priority": "P1", "scope": "must", "goal": "创建一条笔记"}],
+        "must_total": 1, "explore_total": 0,
+    })
+    add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建一条笔记", "priority": "P1", "title": "创建笔记"}, "A-01")
+    add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01")
+    add("observation", _obs_data(0, "A-01"), "A-01")
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(1)
+            img = page.locator('.window[data-case-id="A-01"] .frame-img')
+            win = page.locator('.window[data-case-id="A-01"]')
+            page.wait_for_function("""() => {
+                const i = document.querySelector('.window[data-case-id="A-01"] .frame-img');
+                return !!(i && i.complete && i.naturalWidth === 1280);
+            }""")
+            expect(page.locator("#snapshot-badge")).to_have_text("步骤快照")
+            snapshot_src = img.get_attribute("src")
+            assert snapshot_src.endswith("evidence/A-01/step-0000.png")
+
+            # 640x400 frame before any accepted frame: rejected, snapshot stays.
+            srv.state.push(make_event(
+                120, "frame", _frame_data("A-01", "small-000001.jpg", base_ms + 500, step=0),
+                case_id="A-01", ts=iso_at(10), run_id=RUN_ID,
+            ))
+            page.wait_for_timeout(350)
+            assert img.get_attribute("src") == snapshot_src
+            assert (win.get_attribute("data-frame-count") or "") in ("", "0")
+            expect(page.locator("#snapshot-badge")).to_have_text("步骤快照")
+
+            # A valid 1280x800 frame still displays normally.
+            srv.state.push(make_event(
+                121, "frame", _frame_data("A-01", 1, base_ms + 1000, step=0),
+                case_id="A-01", ts=iso_at(10.2), run_id=RUN_ID,
+            ))
+            expect(img).to_have_attribute("src", re.compile(rf"/runs/{RUN_ID}/live/frames/A-01/f-000001\.jpg"))
+            expect(win).to_have_attribute("data-frame-count", "1")
+            expect(page.locator("#snapshot-badge")).to_have_text("活动画面")
+            page.wait_for_function("""() => {
+                const i = document.querySelector('.window[data-case-id="A-01"] .frame-img');
+                return !!(i && i.complete && i.naturalWidth === 1280 && i.naturalHeight === 800);
+            }""")
+
+            # Bad 640x400 frame after a displayed frame: rejected, current
+            # valid picture and frame stats stay untouched (no blank flash).
+            srv.state.push(make_event(
+                122, "frame", _frame_data("A-01", "small-000002.jpg", base_ms + 1500, step=0),
+                case_id="A-01", ts=iso_at(10.5), run_id=RUN_ID,
+            ))
+            page.wait_for_timeout(350)
+            assert img.get_attribute("src") == f"/runs/{RUN_ID}/live/frames/A-01/f-000001.jpg"
+            expect(win).to_have_attribute("data-frame-count", "1")
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 1000))
+            expect(page.locator("#snapshot-badge")).to_have_text("活动画面")
+
+            # A later valid frame still displays (rejected frame did not
+            # advance the frame seq/capture watermark to block it).
+            srv.state.push(make_event(
+                123, "frame", _frame_data("A-01", 2, base_ms + 2000, step=0),
+                case_id="A-01", ts=iso_at(10.8), run_id=RUN_ID,
+            ))
+            expect(img).to_have_attribute("src", re.compile(rf"/runs/{RUN_ID}/live/frames/A-01/f-000002\.jpg"))
+            expect(win).to_have_attribute("data-frame-count", "2")
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 2000))
+            assert errors == [], f"page errors: {errors}"

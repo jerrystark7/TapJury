@@ -552,6 +552,85 @@ def _box_dict(raw: Any) -> dict[str, float] | None:
         return None
 
 
+def _jpeg_sof_dimensions(raw: bytes) -> tuple[int, int] | None:
+    """Return ``(width, height)`` from a JPEG SOF marker; ``None`` if unknown."""
+    if len(raw) < 4 or raw[:2] != b"\xff\xd8":
+        return None
+    i = 2
+    n = len(raw)
+    while i + 3 < n:
+        if raw[i] != 0xFF:
+            i += 1
+            continue
+        marker = raw[i + 1]
+        if marker == 0xFF:  # fill byte before a marker
+            i += 1
+            continue
+        if marker in (0x00, 0x01, 0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        seg_len = int.from_bytes(raw[i + 2 : i + 4], "big")
+        if seg_len < 2:
+            return None
+        # SOF0..SOF15 carry frame dimensions, except DHT/JPG/DAC.
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if i + 9 > n:
+                return None
+            height = int.from_bytes(raw[i + 5 : i + 7], "big")
+            width = int.from_bytes(raw[i + 7 : i + 9], "big")
+            if width <= 0 or height <= 0:
+                return None
+            return width, height
+        if marker == 0xDA:  # scan data began before any SOF marker
+            return None
+        i += 2 + seg_len
+    return None
+
+
+def _screencast_metadata_reject_reason(
+    metadata: Any, viewport_w: int, viewport_h: int
+) -> str | None:
+    """Return why CDP screencast metadata is inconsistent, or ``None``.
+
+    Normal Chrome screencast metadata reports ``pageScaleFactor=1`` and a
+    device size equal to the session viewport. A transient zoom/scale change
+    (T-030R3 R11) can render the page shrunk into a corner of an otherwise
+    same-size JPEG while the pointer/click overlay stays in viewport
+    coordinates; such frames must be dropped. Missing metadata or missing
+    fields stay accepted for compatibility, but any present field is
+    validated strictly. Scroll-related fields (``offsetTop`` /
+    ``scrollOffsetX`` / ``scrollOffsetY``) are intentionally ignored so
+    scrolling frames are not rejected.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    if "pageScaleFactor" in metadata and metadata["pageScaleFactor"] is not None:
+        raw_scale = metadata["pageScaleFactor"]
+        scale: float | None = None
+        if not isinstance(raw_scale, bool):
+            try:
+                scale = float(raw_scale)
+            except (TypeError, ValueError):
+                scale = None
+        if scale is None or not math.isfinite(scale) or abs(scale - 1.0) > 0.01:
+            return "page_scale_factor"
+    for key, expected in (("deviceWidth", viewport_w), ("deviceHeight", viewport_h)):
+        if key not in metadata or metadata[key] is None:
+            continue
+        raw_value = metadata[key]
+        value: float | None = None
+        if not isinstance(raw_value, bool):
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError):
+                value = None
+        if value is None or not math.isfinite(value) or value <= 0:
+            return f"invalid_{key}"
+        if abs(value - float(expected)) > 0.5:
+            return key
+    return None
+
+
 def _validate_case_id(case_id: Any) -> str:
     if not is_safe_identifier(case_id):
         raise WebExecutorError(
@@ -572,6 +651,8 @@ class WebSession:
         self._frame_saved = 0
         self._frame_last_bytes: bytes | None = None
         self._frame_last_saved_mono = 0.0
+        self._frames_skipped = 0
+        self._frames_skipped_reasons: dict[str, int] = {}
         self._screencast_active = False
         self._run_dir = Path(run_dir)
         self._paths = RunPaths(self._run_dir)
@@ -1038,12 +1119,34 @@ class WebSession:
             # Frame capture must never disturb observe/act or the live journal.
             pass
 
+    def _skip_screencast_frame(self, reason: str) -> None:
+        self._frames_skipped += 1
+        self._frames_skipped_reasons[reason] = self._frames_skipped_reasons.get(reason, 0) + 1
+
     def _save_screencast_frame(self, params: dict[str, Any], captured_ms: int) -> None:
+        # T-069 (T-030R3 R11): drop frames whose CDP metadata or actual JPEG
+        # dimensions disagree with the session viewport (transient page zoom /
+        # scale changes shrink the page into a corner while the pointer and
+        # ripple overlays stay in viewport coordinates). The frame has already
+        # been Acked by _on_screencast_frame; skip without touching save/
+        # dedupe/throttle/callback state so the next normal frame saves promptly.
+        expected_w = int(self._viewport_w or VIEWPORT_WIDTH)
+        expected_h = int(self._viewport_h or VIEWPORT_HEIGHT)
+        metadata_reason = _screencast_metadata_reject_reason(
+            params.get("metadata"), expected_w, expected_h
+        )
+        if metadata_reason is not None:
+            self._skip_screencast_frame(metadata_reason)
+            return
         encoded = params.get("data")
         if not isinstance(encoded, str) or not encoded:
             return
         raw = base64.b64decode(encoded)
         if not raw or not raw.startswith(b"\xff\xd8"):
+            return
+        dims = _jpeg_sof_dimensions(raw)
+        if dims is not None and dims != (expected_w, expected_h):
+            self._skip_screencast_frame("jpeg_dimensions")
             return
         # Same-content dedupe against the last saved frame: a static page or a
         # wait must not produce a stream of fake/repeated activity frames.

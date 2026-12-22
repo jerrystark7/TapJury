@@ -442,6 +442,27 @@
     return null;
   }
 
+  function frameExpectedViewport(c) {
+    const obsVp = c && c.obs ? c.obs.viewport : null;
+    if (obsVp && obsVp.width > 0 && obsVp.height > 0) return obsVp;
+    const vp = viewViewport(c);
+    if (vp && vp.width > 0 && vp.height > 0) return vp;
+    return DEFAULT_FRAME_VIEWPORT;
+  }
+
+  // T-069 (T-030R3 R11): reject an activity frame whose intrinsic pixel
+  // dimensions clearly disagree with the expected viewport (wrong scale /
+  // size); the previous picture stays until a valid frame or snapshot arrives.
+  function frameImageMatchesViewport(img, c) {
+    const vp = frameExpectedViewport(c);
+    const w = Number(img && img.naturalWidth) || 0;
+    const h = Number(img && img.naturalHeight) || 0;
+    if (!(w > 0 && h > 0)) return false;
+    const tolW = Math.max(1, vp.width * 0.02);
+    const tolH = Math.max(1, vp.height * 0.02);
+    return Math.abs(w - vp.width) <= tolW && Math.abs(h - vp.height) <= tolH;
+  }
+
   function hasReadyFrame(c) {
     if (!c) return false;
     const v = c.view;
@@ -955,6 +976,7 @@
     c.frameCount = index;
     c.frame = frame;
     c.hasFrames = true;
+    S.hasFrames = true;
     if (info.seq !== null) c.lastFrameSeq = info.seq;
     if (info.step !== null) c.step = Math.max(c.step, info.step);
     const vp = viewViewport(c) || DEFAULT_FRAME_VIEWPORT;
@@ -1011,7 +1033,20 @@
     if (!opts.preloaded) {
       const pre = new Image();
       entry.pre = pre;
+      const failEntry = () => {
+        entry.state = 'error';
+        if (c.awaitingActivity === entry) {
+          c.awaitingActivity = null;
+          const fb = entry.fallbackObs;
+          entry.fallbackObs = null;
+          if (fb) queueObservationDisplay(caseId, fb.obs, fb.evTs, { animate: true, overrideActivity: true });
+        }
+      };
       pre.onload = () => {
+        if (!frameImageMatchesViewport(pre, c)) {
+          failEntry();
+          return;
+        }
         entry.state = 'loaded';
         if (c.awaitingActivity === entry) {
           c.awaitingActivity = null;
@@ -1024,15 +1059,7 @@
           }
         }
       };
-      pre.onerror = () => {
-        entry.state = 'error';
-        if (c.awaitingActivity === entry) {
-          c.awaitingActivity = null;
-          const fb = entry.fallbackObs;
-          entry.fallbackObs = null;
-          if (fb) queueObservationDisplay(caseId, fb.obs, fb.evTs, { animate: true, overrideActivity: true });
-        }
-      };
+      pre.onerror = failEntry;
       pre.src = loc.src;
     }
     c.pendingActivity = entry;
@@ -1093,6 +1120,22 @@
     commitFrameDisplay(caseId, info, loc, ev, { preloaded: 'loaded' });
   }
 
+  // Keep the previous picture when an activity frame fails to load or fails
+  // the T-069 viewport-dimension check; fall back to a folded observation or
+  // schedule the authoritative reveal exactly like an image load error.
+  function rejectFramePreload(caseId, token, pending) {
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    if (c.framePending === pending) c.framePending = null;
+    if (c.activityToken !== token) return;
+    if (c.obs && c.obs.app_state === 'open' &&
+        !(c.view && c.view.kind === 'frame' && c.view.app_state === 'open' && c.view.src)) {
+      queueObservationDisplay(caseId, c.obs, c.obs.ts || '', { animate: true, overrideActivity: true });
+    } else {
+      scheduleAuthorityReveal(caseId);
+    }
+  }
+
   // Real browser activity frames (contracts-v3 section 7): preload then swap,
   // never clear the current picture, newest event/ts wins, no fabricated frames.
   function applyFrame(ev, d, caseId, animate = true) {
@@ -1101,7 +1144,6 @@
     if (!c) return false;
     const loc = activityFrameLoc(d);
     if (!loc) return false;
-    S.hasFrames = true;
     let info = normalizeFrameEvent(d, ev);
     if (info.step === null) {
       const ctxStep = frameStepContext(c);
@@ -1144,21 +1186,14 @@
     const pending = { token, info, loc, ev };
     c.framePending = pending;
     const pre = new Image();
-    pre.onload = () => finishFramePreload(caseId, token, info, loc, ev);
-    pre.onerror = () => {
-      // Keep the previous picture on a failed frame; never white-flash. If an
-      // open observation was folded in while waiting for this frame, fall
-      // back to its snapshot now that no activity frame will arrive.
-      if (c.framePending === pending) c.framePending = null;
-      if (c.activityToken === token) {
-        if (c.obs && c.obs.app_state === 'open' &&
-            !(c.view && c.view.kind === 'frame' && c.view.app_state === 'open' && c.view.src)) {
-          queueObservationDisplay(caseId, c.obs, c.obs.ts || '', { animate: true, overrideActivity: true });
-        } else {
-          scheduleAuthorityReveal(caseId);
-        }
+    pre.onload = () => {
+      if (!frameImageMatchesViewport(pre, c)) {
+        rejectFramePreload(caseId, token, pending);
+        return;
       }
+      finishFramePreload(caseId, token, info, loc, ev);
     };
+    pre.onerror = () => rejectFramePreload(caseId, token, pending);
     pre.src = loc.src;
     return true;
   }
