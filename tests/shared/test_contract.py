@@ -225,7 +225,12 @@ def test_irreversible_patterns() -> None:
     assert match_irreversible("Publish site") == "publish"
     assert match_irreversible("Send Email") == "send email"
     assert match_irreversible("确认订单") == "确认订单"
+    assert match_irreversible("发送给好友") == "发送"
+    assert match_irreversible("续费会员") == "续费"
+    assert match_irreversible("Clear all") == "clear"
+    assert match_irreversible("确认删除") == "删除"
     assert match_irreversible("保存", "新建笔记", "搜索笔记", "标题", "正文", "周末去杭州") is None
+    assert match_irreversible("确认保存") is None
     assert match_irreversible("清退余额") is None
     assert match_irreversible("清退余额", extra_patterns=["清退余额"]) == "清退余额"
     assert "支付" in DEFAULT_IRREVERSIBLE_PATTERNS

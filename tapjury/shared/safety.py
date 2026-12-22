@@ -39,6 +39,12 @@ DEFAULT_IRREVERSIBLE_PATTERNS: tuple[str, ...] = (
     "purchase",
     "transfer money",
     "withdraw",
+    "pay",
+    "payment",
+    "订阅",
+    "续费",
+    "subscribe",
+    "renew",
     # deletion / account destruction
     "删除",
     "永久删除",
@@ -49,16 +55,24 @@ DEFAULT_IRREVERSIBLE_PATTERNS: tuple[str, ...] = (
     "注销",
     "delete",
     "remove account",
+    "remove",
+    "clear",
     "erase",
-    # external sending
+    "确认删除",
+    "confirm delete",
+    # external sending (specific phrases before the bare verb)
     "发送邮件",
     "发送短信",
+    "发送消息",
     "群发",
     "外发",
-    "发送消息",
+    "确认发送",
     "send email",
     "send mail",
     "send message",
+    "confirm send",
+    "发送",
+    "send",
     # publishing / public sharing
     "发布",
     "公开分享",
@@ -66,6 +80,10 @@ DEFAULT_IRREVERSIBLE_PATTERNS: tuple[str, ...] = (
     "publish",
     "share publicly",
     "post publicly",
+    "确认发布",
+    "确认支付",
+    "确认付款",
+    "confirm payment",
 )
 
 

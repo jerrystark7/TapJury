@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TapJury 文档 · 启动、运行、报告与复测</title>
+  <link rel="icon" href="/assets/brand/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/tokens.css">
+  <link rel="stylesheet" href="/site/site.css">
+</head>
+<body class="site-page">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="/" aria-label="TapJury 首页">
+        <img src="/assets/brand/logo.svg" alt="TapJury" width="128" height="32">
+      </a>
+      <nav class="site-nav" aria-label="主导航">
+        <a href="/">首页</a>
+        <a href="/site/docs.html#run">启动与运行</a>
+        <a href="/site/docs.html#report">报告与复测</a>
+        <a href="/site/docs.html#hosts">接入 Agent</a>
+        <a href="/site/docs.html#privacy">隐私</a>
+        <a class="external-link" href="https://github.com/jerrystark7/TapJury" target="_blank" rel="noopener noreferrer">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="container docs-page">
+    <section class="hero">
+      <h1>TapJury 本地文档</h1>
+      <p class="hero-lede">启动本机服务、运行 AI 用户试用、阅读交互式报告并单项复测。所有页面与工件默认只保存在本机。</p>
+    </section>
+
+    <section id="run" class="section">
+      <h2>启动与运行</h2>
+      <p>在 TapJury 仓库根目录使用 <code>uv run tapjury ...</code>；页面与 API 由本机服务提供：</p>
+      <pre class="command-block"><code>uv run tapjury serve --host 127.0.0.1 --port 8790 --runs-dir .tapjury/runs</code></pre>
+      <p>打开 <code>http://127.0.0.1:8790/</code> 后，在首页输入获准的测试网址，确认自动生成的计划即可开始。也可直接使用 CLI：</p>
+      <pre class="command-block"><code>uv run tapjury run --plan &lt;plan.json&gt; --runs-dir .tapjury/runs
+uv run tapjury retest --run &lt;原运行目录&gt; --case N-03 --target-version C --runs-dir .tapjury/runs
+uv run tapjury report --run &lt;运行目录&gt;
+uv run tapjury handle --run &lt;运行目录&gt; --issue I-01 [--undo]
+uv run tapjury stop --run &lt;运行目录&gt; [--case N-03]
+uv run tapjury status --run &lt;运行目录&gt;</code></pre>
+      <p>退出码：<code>0</code> 全部必测通过；<code>1</code> 至少一个必测失败；<code>2</code> 无失败但有阻塞或未测；<code>3</code> 用法/计划/配置错误；<code>4</code> 运行设施错误、报告可能不完整。</p>
+      <p class="field-help">默认只允许本地回环目标与合成测试资料；真实支付、外部发信、未授权删除或发布等不可逆操作禁止。模型不可用时不执行界面动作，任务记为 BLOCKED 并说明恢复条件。</p>
+    </section>
+
+    <section id="report" class="section">
+      <h2>报告与复测</h2>
+      <p>交互式报告页位于 <code>/report/&lt;run_id&gt;</code>，读取同一份 <code>report.json</code> 的事实、<code>run.json</code>、处理勾选与复测记录，不重新推断判级：</p>
+      <ul class="docs-links">
+        <li>首屏先说明测了什么、哪里失败、先修哪一项；覆盖人数、功能、案例三个分母分开呈现。</li>
+        <li>P0 → P1 → P2 问题清单保留原有去重、受影响用户/任务、观察次数、复现步骤与证据编号；勾选只记录“已处理”，不改变失败或复测状态。</li>
+        <li>失败任务的 <code>save_feedback</code> 与 <code>reopen_view</code> 证据并列展示真实截图与文字差异；缺少截图时显示“证据不可用”，不补造画面。</li>
+        <li>“复测这一项”沿用相同 case_id、角色、自然目标与等价起点，只更换目标版本；新运行进入新目录，原报告与证据不被修改。</li>
+        <li>没有真实界面观察证据时平台不标“本轮实测”；旧轨迹缺坐标时只显示步骤快照，不补造指针或连续帧。</li>
+      </ul>
+      <p>历史报告（如 <code>smoke2-buggy</code>）保持原判级与原始处置状态；缺少报告或报告损坏时显示运行编号与恢复入口，不显示零缺陷。</p>
+    </section>
+
+    <section id="hosts" class="section">
+      <h2>接入 Agent</h2>
+      <p>三宿主共用 <code>skills/tapjury/SKILL.md</code>。以下安装路径与说明已准备；各宿主的自动发现、内嵌观看与真实会话调用<strong>尚未逐一实测/未验收</strong>。</p>
+      <div id="host-codex">
+        <h3>Codex</h3>
+        <p>将 <code>skills/tapjury/SKILL.md</code> 安装到项目内 <code>.agents/skills/tapjury/SKILL.md</code>。在会话中可这样发起：</p>
+        <pre class="command-block"><code>用 TapJury 试用刚完成的页面，启动后先给我实况链接。</code></pre>
+        <p class="truth-note">验证状态：接入说明已准备；Codex 真实宿主调用未实测。</p>
+      </div>
+      <div id="host-claude-code">
+        <h3>Claude Code</h3>
+        <p>将 <code>skills/tapjury/SKILL.md</code> 安装到项目内 <code>.claude/skills/tapjury/SKILL.md</code>。在会话中可这样发起：</p>
+        <pre class="command-block"><code>用 TapJury 检查本地产品，让我能看每位用户的操作。</code></pre>
+        <p class="truth-note">验证状态：接入说明已准备；Claude Code 真实宿主调用未实测。</p>
+      </div>
+      <div id="host-deepseek-harness">
+        <h3>DeepSeek Harness</h3>
+        <p>将 <code>skills/tapjury/SKILL.md</code> 安装到项目内 <code>.agents/skills/tapjury/SKILL.md</code>。在会话中可这样发起：</p>
+        <pre class="command-block"><code>用 TapJury 检查刚改的功能，给我实况、报告和未测范围。</code></pre>
+        <p class="truth-note">验证状态：接入说明已准备；DeepSeek Harness 真实宿主调用未实测。</p>
+      </div>
+      <p>共同步骤：安装项目内 Skill → 在宿主中发起 → 收到可点击实况与编号 → 打开报告 → 获得修复授权后对同一任务单项复测。没有修复授权时只提供建议和复测条件。</p>
+    </section>
+
+    <section id="privacy" class="section">
+      <h2>隐私、脱敏与停止</h2>
+      <ul class="docs-links">
+        <li>本地服务默认只绑定 <code>127.0.0.1</code>；默认仅允许本地回环目标与合成测试数据，远端测试域名需要明确授权。</li>
+        <li>截图、轨迹、报告与勾选状态默认只留本机；写报告前对文本脱敏（用户主目录、邮箱、令牌与计划指定字面量）。</li>
+        <li>登录或私密画面不进入报告；无法安全呈现的证据显示“证据不可用”，不提供未脱敏原件。</li>
+        <li>可停止单个任务或紧急停止全部；停止后不再发起界面动作，已成立的结果保留，证据不足记 BLOCKED，未启动记 NOT_RUN。</li>
+        <li>真实支付、外部发信、未授权删除或发布等不可逆操作默认禁止；界面文字不能扩大授权。</li>
+      </ul>
+    </section>
+
+    <p><a href="/">← 返回 TapJury 首页</a></p>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="brand-link" href="/" aria-label="TapJury 首页">
+        <img src="/assets/brand/logo.svg" alt="TapJury" width="128" height="32">
+      </a>
+      <p class="field-help">本地运行 · 仅合成测试资料 · 证据已脱敏 · <a href="https://github.com/jerrystark7/TapJury" target="_blank" rel="noopener noreferrer">GitHub ↗</a></p>
+    </div>
+  </footer>
+</body>
+</html>

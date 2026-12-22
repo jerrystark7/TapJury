@@ -40,6 +40,7 @@ T-012 · 负责人 TJLead · 2026-12-22 · 需求源 `~/Documents/TapJury-Orca/0
   - `run_finished`：`{"status":"completed|stopped|error"}`。
 - 发射者：TJCore runner（线程安全 `LiveJournal`，全局 seq 原子递增、每 case 顺序保持）。正常结束、停止控制、模型不可用、执行器错误均必须依次发出 `run_started` → 各 case 的 `case_started/.../verdict`（含 NOT_RUN/BLOCKED）→ `run_finished`。
 - 旧运行（无 `live/events.jsonl`，如 `smoke2-buggy`）：不合成事件；实况页显示“该运行没有实时事件记录（步骤快照）”，报告页正常工作。
+- `LiveJournal(run_dir, run_id, redact_literals=…)` 可选内置脱敏（对 `data` 中所有字符串执行 `redact_text`）；恢复写入时会修复被截断的尾行；关闭后再 `emit` 抛 `RuntimeError`；`read_events(run_dir, since)` 对非法 `since` 按 0 处理（T-009R N-06/N-07）。
 
 ## 4. 本地 Web 服务 `tapjury serve`（`tapjury/server/**`，TJLead）
 
@@ -48,7 +49,7 @@ T-012 · 负责人 TJLead · 2026-12-22 · 需求源 `~/Documents/TapJury-Orca/0
   - `GET /` → `web/site/index.html`；`GET /assets/*` → `web/assets/*`；`GET /site/*` → `web/site/*`；`GET /report/*`（非 run_id 的静态资源如 `web/report/report.css`）与 `GET /live/assets/*` → 对应静态文件（路由以服务端注册表为准，不得穿越 `web/`）。
   - `GET /live/<run_id>` → `web/live/live.html`；`GET /report/<run_id>` → `web/report/report.html`（参数由前端从路径解析）。
   - `GET /runs/<run_id>/<relpath>` → 只读返回 `runs_dir/<run_id>/<relpath>`；拒绝 `browser/**`、越界路径与目录；允许 `evidence/**`、`report.json`、`report.md`、`plan.json`、`run.json`、`verdicts.json`、`sessions/**`、`live/events.jsonl`。
-- API（JSON UTF-8，`Cache-Control: no-store`；错误体 `{"error":"…","code":"…"}`）：
+- API（JSON UTF-8，`Cache-Control: no-store`；错误体 `{"error":"…","code":"…"}`）。**派生状态**：API 返回的 `status` 取值为 `queued`（已派发尚未落盘）、`running`（`run.json` 存在但 `finished_at` 为空）、`completed|stopped|error`（`run.json` 终态）；由服务端按 `run.json.finished_at` 派生，不修改 `run.json` 本身：
   - `GET /api/health` → `{"ok":true,"version","runs_dir","allow_remote":bool}`。
   - `POST /api/analyze` body `{"url":str,"user_count":3,"include":[str]?,"exclude":[str]?,"app":null|str}` → 调 `tapjury.core.planner.auto_plan(...)`；200 `{"analysis_id","plan":<Plan dict>,"preview":{"target","users","cases","explore"}}`。错误：400 非法/未授权 URL 或参数；403 非回环 URL 且未开 `--allow-remote`；501/400 `app` 非空时说明 App 执行器状态（未支持/未验证，不伪造）；503 模型不可用（`{"error":"模型不可用：…"}`）；422 规划失败（含重试后仍非法）。分析结果存 `<runs_dir>/../analyses/<analysis_id>.json`（即 `.tapjury/analyses/`）。
   - `POST /api/runs` body `{"analysis_id":str}` 或 `{"plan":<Plan dict>}` → 校验计划（400 `PlanError`）；生成 `run_id = r-<UTC>-<4hex>`；**先返回、后在后台子进程运行**：`[sys.executable, "-m", "tapjury", "run", "--plan", <plan 文件>, "--runs-dir", runs_dir, "--run-id", run_id]`；202 `{"run_id","status":"queued","live_url":"/live/<run_id>","report_url":"/report/<run_id>"}`。

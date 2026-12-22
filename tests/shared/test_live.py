@@ -154,11 +154,26 @@ def test_allowed_origins_validation() -> None:
     assert plan.to_dict()["safety"]["allowed_origins"] == ["http://127.0.0.1:9000"]
     assert "allowed_origins" not in Plan.from_json(json.dumps(sample_plan_dict())).safety.to_dict()
 
-    for bad in ["example.com", "http://127.0.0.1:9000/path", "ftp://127.0.0.1", "http://u:p@127.0.0.1:9000"]:
+    for bad in [
+        "example.com",
+        "http://127.0.0.1:9000/path",
+        "ftp://127.0.0.1",
+        "http://u:p@127.0.0.1:9000",
+        "http://127.0.0.1:abc",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:99999",
+        5,
+        None,
+    ]:
         bad_data = sample_plan_dict()
         bad_data["safety"]["allowed_origins"] = [bad]
         with pytest.raises(PlanError):
             Plan.from_json(json.dumps(bad_data, ensure_ascii=False))
+
+    extra_bad = sample_plan_dict()
+    extra_bad["safety"]["extra_irreversible_patterns"] = [5]
+    with pytest.raises(PlanError):
+        Plan.from_json(json.dumps(extra_bad, ensure_ascii=False))
 
     remote = sample_plan_dict()
     remote["safety"]["allowed_origins"] = ["https://app.example.com"]
@@ -167,3 +182,28 @@ def test_allowed_origins_validation() -> None:
     remote["safety"]["allow_remote"] = True
     plan = Plan.from_json(json.dumps(remote, ensure_ascii=False))
     assert plan.safety.allowed_origins == ["https://app.example.com"]
+
+
+def test_live_journal_tail_repair_since_coercion_close_and_redaction(tmp_path: Path) -> None:
+    journal = LiveJournal(tmp_path, "r-repair")
+    journal.emit("status", case_id="N-01", data={"state": "thinking", "label": "x"})
+    journal.close()
+    with live_events_path(tmp_path).open("a", encoding="utf-8") as fh:
+        fh.write('{"seq": 99, "truncated": ')
+    # Resuming repairs the truncated tail so the next event stays parseable.
+    resumed = LiveJournal(tmp_path, "r-repair", redact_literals=["秘密"])
+    event = resumed.emit(
+        "status",
+        case_id="N-01",
+        data={"state": "thinking", "label": "路径 /Users/alice/x 与 秘密"},
+    )
+    assert event["seq"] == 2
+    resumed.close()
+    events = read_events(tmp_path)
+    assert [item["seq"] for item in events] == [1, 2]
+    assert "秘密" not in json.dumps(events[1], ensure_ascii=False)
+    assert "/Users/alice" not in json.dumps(events[1], ensure_ascii=False)
+    assert read_events(tmp_path, since="1") == [events[1]]
+    assert read_events(tmp_path, since="bad") == events
+    with pytest.raises(RuntimeError):
+        resumed.emit("run_finished", data={"status": "completed"})

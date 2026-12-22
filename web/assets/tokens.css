@@ -1,0 +1,262 @@
+/* TapJury design tokens (T-011 brand spec) — shared by site, live and report pages.
+   Everything here is local: no external fonts, images or stylesheets. */
+:root {
+  /* Canvas, paper and ink */
+  --canvas: #F8F8F4;
+  --color-canvas: var(--canvas);
+  --paper: #FFFFFF;
+  --color-paper: var(--paper);
+  --text: #191B1E;
+  --ink: var(--text);
+  --color-text: var(--text);
+  --text-secondary: #565C63;
+  --color-text-secondary: var(--text-secondary);
+  --divider: #D8DAD5;
+  --color-divider: var(--divider);
+  --input-border: #747A78;
+  --color-input-border: var(--input-border);
+
+  /* Identity colors: --user-c1..c5 always pair with white text */
+  --user-c1: #2455C3;
+  --user-c2: #A33E08;
+  --user-c3: #7340AC;
+  --user-c4: #006B62;
+  --user-c5: #A42157;
+  --user-text: #FFFFFF;
+  --user-c1-text: #FFFFFF;
+  --user-c2-text: #FFFFFF;
+  --user-c3-text: #FFFFFF;
+  --user-c4-text: #FFFFFF;
+  --user-c5-text: #FFFFFF;
+
+  /* Result status accents (text and shape labels always accompany color) */
+  --status-pass: #166444;
+  --status-fail: #AC2929;
+  --status-blocked: #855300;
+  --status-not-run: #626871;
+  --pass: var(--status-pass);
+  --fail: var(--status-fail);
+  --blocked: var(--status-blocked);
+  --not-run: var(--status-not-run);
+
+  /* Typography — system Chinese sans with matching Latin, mono for machine ids */
+  --font-sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --font-size-hero: 52px;
+  --line-height-hero: 64px;
+  --font-weight-hero: 600;
+  --font-size-page-title: 30px;
+  --line-height-page-title: 40px;
+  --font-size-section: 20px;
+  --line-height-section: 30px;
+  --font-size-body: 16px;
+  --line-height-body: 26px;
+  --font-size-control: 14px;
+  --line-height-control: 20px;
+  --font-size-window-name: 13px;
+  --line-height-window-name: 18px;
+  --font-weight-regular: 400;
+  --font-weight-semibold: 600;
+
+  /* 4px spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* Shape and controls */
+  --radius: 8px;
+  --radius-md: 8px;
+  --border-width: 1px;
+  --control-height: 48px;
+  --touch-target: 44px;
+  --content-max: 1200px;
+
+  /* Focus: dark double ring with a paper halo */
+  --focus-ring: var(--text);
+  --focus-halo: var(--paper);
+  --focus-width: 2px;
+
+  /* Motion (all decorative motion is removable with prefers-reduced-motion) */
+  --duration-pointer: 450ms;
+  --duration-ripple: 220ms;
+  --duration-fast: 120ms;
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+@media (max-width: 767px) {
+  :root {
+    --font-size-hero: 32px;
+    --line-height-hero: 42px;
+    --font-size-page-title: 24px;
+    --line-height-page-title: 34px;
+    --font-size-section: 18px;
+    --line-height-section: 28px;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+a {
+  color: var(--text);
+  text-underline-offset: 3px;
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button,
+[role="button"],
+input[type="checkbox"],
+input[type="radio"],
+select {
+  min-height: var(--touch-target);
+}
+
+button,
+select,
+input[type="checkbox"],
+input[type="radio"] {
+  cursor: pointer;
+}
+
+button:disabled,
+input:disabled,
+select:disabled {
+  cursor: not-allowed;
+}
+
+:focus-visible {
+  outline: var(--focus-width) solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--focus-halo);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.user-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px 8px;
+  border-radius: var(--radius);
+  color: var(--user-text);
+  font-size: var(--font-size-window-name);
+  line-height: var(--line-height-window-name);
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
+}
+
+.user-chip[data-user-color="c1"] { background: var(--user-c1); color: var(--user-c1-text); }
+.user-chip[data-user-color="c2"] { background: var(--user-c2); color: var(--user-c2-text); }
+.user-chip[data-user-color="c3"] { background: var(--user-c3); color: var(--user-c3-text); }
+.user-chip[data-user-color="c4"] { background: var(--user-c4); color: var(--user-c4-text); }
+.user-chip[data-user-color="c5"] { background: var(--user-c5); color: var(--user-c5-text); }
+
+.motion-safe-pointer {
+  transition: transform var(--duration-pointer) var(--ease-out);
+}
+
+.motion-ripple {
+  animation: tj-ripple var(--duration-ripple) var(--ease-out) 1;
+}
+
+.motion-optional {
+  transition: opacity var(--duration-fast) linear, transform var(--duration-pointer) var(--ease-out);
+}
+
+@keyframes tj-ripple {
+  from { opacity: 0.7; transform: scale(0.5); }
+  to { opacity: 0; transform: scale(1.6); }
+}
+
+/* Reduced-motion utilities: drop gathering, smoothing, scaling and ripples. */
+@media (prefers-reduced-motion: reduce) {
+  html:focus-within {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .motion-safe-pointer,
+  .motion-ripple,
+  .motion-optional {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+  .motion-reduce-hide {
+    display: none !important;
+  }
+}
+
+.motion-reduce-only {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .motion-reduce-only {
+    display: inline;
+  }
+}

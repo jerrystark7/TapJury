@@ -14,9 +14,10 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from tapjury.shared.paths import utc_now
+from tapjury.shared.redact import redact_obj
 
 LIVE_SCHEMA_VERSION = 1
 DEFAULT_SERVER_HOST = "127.0.0.1"
@@ -44,8 +45,12 @@ def live_events_path(run_dir: Path | str) -> Path:
     return live_dir(run_dir) / "events.jsonl"
 
 
-def read_events(run_dir: Path | str, since: int = 0) -> list[dict[str, Any]]:
+def read_events(run_dir: Path | str, since: int | str = 0) -> list[dict[str, Any]]:
     """Read live events with seq > since; tolerate a partially written tail."""
+    try:
+        since_int = int(since)
+    except (TypeError, ValueError):
+        since_int = 0
     path = live_events_path(run_dir)
     events: list[dict[str, Any]] = []
     try:
@@ -62,7 +67,7 @@ def read_events(run_dir: Path | str, since: int = 0) -> list[dict[str, Any]]:
                     isinstance(event, dict)
                     and isinstance(event.get("seq"), int)
                     and not isinstance(event.get("seq"), bool)
-                    and event["seq"] > since
+                    and event["seq"] > since_int
                 ):
                     events.append(event)
     except OSError:
@@ -71,17 +76,43 @@ def read_events(run_dir: Path | str, since: int = 0) -> list[dict[str, Any]]:
 
 
 class LiveJournal:
-    """Append-only, flushed JSONL journal at ``<run_dir>/live/events.jsonl``."""
+    """Append-only, flushed JSONL journal at ``<run_dir>/live/events.jsonl``.
 
-    def __init__(self, run_dir: Path | str, run_id: str) -> None:
+    ``redact_literals`` (optional) makes ``emit`` redact every string in the
+    event data with ``tapjury.shared.redact`` before writing.
+    """
+
+    def __init__(
+        self,
+        run_dir: Path | str,
+        run_id: str,
+        *,
+        redact_literals: Iterable[str] = (),
+    ) -> None:
         self.run_dir = Path(run_dir)
         self.run_id = run_id
         self.path = live_events_path(self.run_dir)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self.literals = tuple(str(item) for item in (redact_literals or ()) if str(item))
         existing = read_events(self.run_dir, 0)
         self._seq = int(existing[-1]["seq"]) if existing else 0
-        self._fh = self.path.open("a", encoding="utf-8")
+        self._repair_tail()
+        self._fh: Any = self.path.open("a", encoding="utf-8")
+
+    def _repair_tail(self) -> None:
+        """Terminate a truncated last line so the next append starts cleanly."""
+        try:
+            size = self.path.stat().st_size
+            if size <= 0:
+                return
+            with self.path.open("rb") as fh:
+                fh.seek(-1, 2)
+                if fh.read(1) != b"\n":
+                    with self.path.open("ab") as append_fh:
+                        append_fh.write(b"\n")
+        except OSError:
+            return
 
     @property
     def last_seq(self) -> int:
@@ -98,7 +129,12 @@ class LiveJournal:
         if event_type not in LIVE_EVENT_TYPES:
             raise ValueError(f"unknown live event type: {event_type!r}")
         with self._lock:
+            if self._fh is None:
+                raise RuntimeError("LiveJournal is closed")
             self._seq += 1
+            payload = dict(data or {})
+            if self.literals:
+                payload = redact_obj(payload, self.literals)
             event: dict[str, Any] = {
                 "schema_version": LIVE_SCHEMA_VERSION,
                 "seq": self._seq,
@@ -106,11 +142,10 @@ class LiveJournal:
                 "run_id": self.run_id,
                 "case_id": case_id,
                 "type": event_type,
-                "data": dict(data or {}),
+                "data": payload,
             }
-            if self._fh is not None:
-                self._fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
-                self._fh.flush()
+            self._fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+            self._fh.flush()
             return event
 
     def close(self) -> None:

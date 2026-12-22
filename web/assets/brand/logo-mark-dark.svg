@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" color="#F8F8F4" role="img" aria-labelledby="tj-mark-dark-title">
+  <title id="tj-mark-dark-title">TapJury 标识（深底反白）</title>
+  <path id="pointer-top-left" fill="currentColor" d="M12 18 L12 9.2 L9.8 11.4 L8.15 7 L6.5 7.55 L8.425 11.95 L4.85 11.95 Z"/>
+  <path id="pointer-bottom-right" fill="currentColor" d="M16 20.5 L16 29.3 L18.2 27.1 L19.85 31.5 L21.5 30.95 L19.575 26.55 L23.15 26.55 Z"/>
+</svg>

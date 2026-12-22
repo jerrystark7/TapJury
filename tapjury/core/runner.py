@@ -38,6 +38,7 @@ from tapjury.shared.models import (
     Scope,
     UserProfile,
 )
+from tapjury.shared.live import LiveJournal
 from tapjury.shared.paths import RunPaths, is_safe_run_id, new_run_id, utc_now
 from tapjury.shared.redact import redact_text
 from tapjury.shared.safety import SAFETY_BLOCKED_PREFIX
@@ -83,7 +84,7 @@ class _StopState:
 
 
 _RESERVED_EVENT_KEYS = frozenset(
-    {"ts", "case_id", "kind", "step", "attempt", "event", "ok", "screenshot"}
+    {"ts", "case_id", "kind", "step", "attempt", "event", "ok", "screenshot", "viewport"}
 )
 
 
@@ -126,18 +127,19 @@ class _TraceWriter:
             self._fh.flush()
 
     def observation(self, obs: Observation, step: int | None = None) -> None:
-        self._write(
-            {
-                "kind": "observation",
-                "step": int(obs.step if step is None else step),
-                "url": obs.url,
-                "title": obs.title,
-                "app_state": obs.app_state,
-                "text": obs.text,
-                "elements": [element.to_dict() for element in obs.elements],
-                "screenshot": obs.screenshot,
-            }
-        )
+        fields: dict[str, Any] = {
+            "kind": "observation",
+            "step": int(obs.step if step is None else step),
+            "url": obs.url,
+            "title": obs.title,
+            "app_state": obs.app_state,
+            "text": obs.text,
+            "elements": [element.to_dict() for element in obs.elements],
+            "screenshot": obs.screenshot,
+        }
+        if obs.viewport is not None:
+            fields["viewport"] = obs.viewport
+        self._write(fields)
 
     def decision(self, step: int, attempt: int, thought: str, action: dict[str, Any]) -> None:
         self._write(
@@ -335,6 +337,18 @@ def _normalize_obs(raw: Any, step: int) -> Observation:
             )
         elif isinstance(item, dict):
             elements.append(Element.from_dict(item))
+    viewport_raw = getattr(raw, "viewport", None)
+    viewport: dict[str, int] | None = None
+    if isinstance(viewport_raw, dict):
+        width = viewport_raw.get("width")
+        height = viewport_raw.get("height")
+        if (
+            isinstance(width, int)
+            and not isinstance(width, bool)
+            and isinstance(height, int)
+            and not isinstance(height, bool)
+        ):
+            viewport = {"width": width, "height": height}
     return Observation(
         step=int(step),
         url=str(getattr(raw, "url", "") or ""),
@@ -344,6 +358,7 @@ def _normalize_obs(raw: Any, step: int) -> Observation:
         elements=elements,
         screenshot=getattr(raw, "screenshot", None),
         ts=str(getattr(raw, "ts", "") or ""),
+        viewport=viewport,
     )
 
 
@@ -354,6 +369,294 @@ def _observation_brief(obs: Observation, literals: tuple[str, ...]) -> str:
     if len(text) > 200:
         text = text[:200] + "…"
     return text
+
+
+def _truncate_text(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _redact_live_data(value: Any, literals: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return redact_text(value, literals)
+    if isinstance(value, list):
+        return [_redact_live_data(item, literals) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _redact_live_data(item, literals) for key, item in value.items()
+        }
+    return value
+
+
+def _emit_live(
+    journal: LiveJournal,
+    event_type: str,
+    literals: tuple[str, ...],
+    *,
+    case_id: str | None = None,
+    data: dict[str, Any] | None = None,
+) -> None:
+    journal.emit(
+        event_type,
+        case_id=case_id,
+        data=_redact_live_data(data or {}, literals),
+    )
+
+
+def _live_status(
+    journal: LiveJournal,
+    literals: tuple[str, ...],
+    case_id: str,
+    state: str,
+    label: str,
+) -> None:
+    _emit_live(
+        journal,
+        "status",
+        literals,
+        case_id=case_id,
+        data={"state": state, "label": label},
+    )
+
+
+def _live_case_started(
+    journal: LiveJournal,
+    literals: tuple[str, ...],
+    case: Case,
+    user: UserProfile,
+) -> None:
+    _emit_live(
+        journal,
+        "case_started",
+        literals,
+        case_id=case.case_id,
+        data={
+            "case_id": case.case_id,
+            "user_id": case.user_id,
+            "user_name": user.name,
+            "goal": case.goal,
+            "priority": case.priority,
+            "title": case.title,
+        },
+    )
+
+
+def _live_observation(
+    journal: LiveJournal,
+    literals: tuple[str, ...],
+    case_id: str,
+    obs: Observation,
+    step: int | None = None,
+) -> None:
+    text = _truncate_text(redact_text(obs.text or "", literals), 400)
+    _emit_live(
+        journal,
+        "observation",
+        literals,
+        case_id=case_id,
+        data={
+            "step": int(obs.step if step is None else step),
+            "app_state": obs.app_state,
+            "url": obs.url,
+            "title": obs.title,
+            "screenshot": obs.screenshot,
+            "viewport": obs.viewport,
+            "text": text,
+        },
+    )
+
+
+def _describe_action(
+    action: Action,
+    element: Element | None,
+    literals: tuple[str, ...],
+) -> str:
+    def target_name() -> str:
+        if element is not None and element.name:
+            return redact_text(element.name, literals)
+        if action.target:
+            return redact_text(str(action.target), literals)
+        return "元素"
+
+    kind = action.type
+    if kind == "click":
+        return f"点击「{target_name()}」"
+    if kind == "fill":
+        text = redact_text(str(action.text or ""), literals)
+        text = text.replace("\r", " ").replace("\n", " ")
+        text = _truncate_text(text, 60)
+        return f"在「{target_name()}」输入：{text}"
+    if kind == "select":
+        return f"选择「{target_name()}」"
+    if kind == "press_key":
+        return f"按键 {redact_text(str(action.key or ''), literals)}"
+    if kind == "wait":
+        return "等待"
+    if kind == "open_app":
+        return "重新打开应用"
+    if kind == "close_app":
+        return "关闭应用"
+    if kind == "done":
+        return "完成"
+    if kind == "blocked":
+        reason = redact_text(str(action.reason or ""), literals).strip()
+        return f"受阻：{reason}" if reason else "受阻"
+    return redact_text(str(kind), literals)
+
+
+def _live_action(
+    journal: LiveJournal,
+    literals: tuple[str, ...],
+    case_id: str,
+    step: int,
+    action: Action,
+    ok: bool,
+    error_text: str | None,
+    observation: Observation | None,
+    meta: Any,
+) -> None:
+    element: Element | None = None
+    if observation is not None and action.target:
+        for item in observation.elements:
+            if item.id == action.target:
+                element = item
+                break
+    target_data = (
+        {"id": element.id, "role": element.role, "name": element.name}
+        if element is not None
+        else None
+    )
+    meta_dict = meta if isinstance(meta, dict) else {}
+
+    def geometry(key: str) -> dict[str, Any] | None:
+        value = meta_dict.get(key)
+        return value if isinstance(value, dict) else None
+
+    _emit_live(
+        journal,
+        "action",
+        literals,
+        case_id=case_id,
+        data={
+            "step": int(step),
+            "type": action.type,
+            "ok": bool(ok),
+            "error": error_text if error_text else None,
+            "description": _describe_action(action, element, literals),
+            "target": target_data,
+            "hit": geometry("hit"),
+            "focus": geometry("focus"),
+            "scroll": geometry("scroll"),
+            "element_box": geometry("element_box"),
+        },
+    )
+
+
+def _live_verdict(
+    journal: LiveJournal,
+    literals: tuple[str, ...],
+    verdict: dict[str, Any],
+) -> None:
+    issue = verdict.get("issue")
+    issue_data = None
+    if isinstance(issue, dict):
+        issue_data = {
+            "category": issue.get("category"),
+            "priority": issue.get("priority"),
+            "title": issue.get("title"),
+        }
+    _emit_live(
+        journal,
+        "verdict",
+        literals,
+        case_id=verdict.get("case_id"),
+        data={
+            "case_id": verdict.get("case_id"),
+            "result": verdict.get("result"),
+            "reason": verdict.get("reason") or "",
+            "issue": issue_data,
+            "missing": list(verdict.get("missing") or []),
+        },
+    )
+
+
+def _live_terminal_status(finish_reason: str) -> tuple[str, str]:
+    mapping = {
+        "done": ("done", "已完成"),
+        "blocked": ("blocked", "受阻"),
+        "max_steps": ("done", "达到步数上限"),
+        "stopped": ("stopped", "已停止"),
+        "llm_error": ("error", "模型连接中断"),
+        "executor_error": ("error", "执行器错误"),
+    }
+    return mapping.get(finish_reason, ("error", "出错"))
+
+
+def _emit_run_started(
+    journal: LiveJournal,
+    plan: Plan,
+    literals: tuple[str, ...],
+) -> None:
+    users_by_id = {user.user_id: user for user in plan.users}
+    users_data = [
+        {
+            "user_id": user.user_id,
+            "name": user.name,
+            "color_index": index % 5,
+        }
+        for index, user in enumerate(plan.users)
+    ]
+    cases_data = []
+    for case in plan.cases:
+        user = users_by_id.get(case.user_id)
+        cases_data.append(
+            {
+                "case_id": case.case_id,
+                "user_id": case.user_id,
+                "user_name": user.name if user is not None else "",
+                "title": case.title,
+                "priority": case.priority,
+                "scope": case.scope,
+                "goal": case.goal,
+            }
+        )
+    target = plan.target
+    _emit_live(
+        journal,
+        "run_started",
+        literals,
+        data={
+            "target": {
+                "name": target.name,
+                "entry": target.entry,
+                "version": target.version,
+                "platform": target.platform,
+            },
+            "users": users_data,
+            "cases": cases_data,
+            "must_total": len(plan.must_cases()),
+            "explore_total": len(plan.explore_cases()),
+        },
+    )
+
+
+def _emit_run_finished(
+    journal: LiveJournal,
+    literals: tuple[str, ...],
+    status: str,
+) -> None:
+    try:
+        _emit_live(
+            journal,
+            "run_finished",
+            literals,
+            data={"status": status},
+        )
+    except Exception:
+        pass
 
 
 def _parse_json_object(text: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -512,17 +815,22 @@ def _run_case_worker(
     stop_event: threading.Event | None,
     stop_state: _StopState,
     literals: tuple[str, ...],
+    journal: LiveJournal,
 ) -> dict[str, Any]:
+    _live_case_started(journal, literals, case, user)
     # Stop control is checked before a session is ever started.
     pre_stop = _active_stop(case.case_id, paths, stop_event)
     if pre_stop:
         stop_state.record(pre_stop)
-        return not_run_verdict(
+        verdict = not_run_verdict(
             case,
             reason="停止时尚未开始",
             operator_finished_by="stopped",
             redact_literals=literals,
         )
+        _live_status(journal, literals, case.case_id, "stopped", "停止时尚未开始")
+        _live_verdict(journal, literals, verdict)
+        return verdict
 
     started_at = utc_now()
     paths.session_dir(case.case_id).mkdir(parents=True, exist_ok=True)
@@ -549,7 +857,7 @@ def _run_case_worker(
                     case, "error", "executor_error", 0, started_at, utc_now(), "", literals
                 ),
             )
-            return blocked_verdict(
+            verdict = blocked_verdict(
                 case,
                 reason=f"执行器无法启动会话：{detail}",
                 missing=["执行器未能启动会话"],
@@ -557,6 +865,9 @@ def _run_case_worker(
                 operator_summary="",
                 redact_literals=literals,
             )
+            _live_status(journal, literals, case.case_id, "error", "执行器错误")
+            _live_verdict(journal, literals, verdict)
+            return verdict
 
         trace.event(0, "session_start", "")
         try:
@@ -573,7 +884,7 @@ def _run_case_worker(
                     case, "error", "executor_error", 0, started_at, utc_now(), "", literals
                 ),
             )
-            return blocked_verdict(
+            verdict = blocked_verdict(
                 case,
                 reason=f"执行器未产生任何观察：{detail}",
                 missing=["未获得初始界面观察"],
@@ -581,7 +892,11 @@ def _run_case_worker(
                 operator_summary="",
                 redact_literals=literals,
             )
+            _live_status(journal, literals, case.case_id, "error", "执行器错误")
+            _live_verdict(journal, literals, verdict)
+            return verdict
         trace.observation(current_obs)
+        _live_observation(journal, literals, case.case_id, current_obs)
 
         history: list[dict[str, Any]] = []
         retry_attempt = 1
@@ -603,6 +918,9 @@ def _run_case_worker(
                 current_obs,
                 history,
                 redact_literals=literals,
+            )
+            _live_status(
+                journal, literals, case.case_id, "thinking", "正在判断下一步"
             )
             try:
                 raw = llm.complete(
@@ -706,7 +1024,19 @@ def _run_case_worker(
                 result = session.act(action, round_no)
             except Exception as exc:
                 detail = _error_detail(exc, literals)
-                trace.action(round_no, action_dict, False, f"executor error: {detail}")
+                error_text = f"executor error: {detail}"
+                trace.action(round_no, action_dict, False, error_text)
+                _live_action(
+                    journal,
+                    literals,
+                    case.case_id,
+                    round_no,
+                    action,
+                    False,
+                    error_text,
+                    current_obs,
+                    None,
+                )
                 trace.event(round_no, "executor_error", detail)
                 current_step = round_no
                 finish_reason = "executor_error"
@@ -716,7 +1046,19 @@ def _run_case_worker(
 
             if result is None:
                 detail = "执行器未返回结果"
-                trace.action(round_no, action_dict, False, f"executor error: {detail}")
+                error_text = f"executor error: {detail}"
+                trace.action(round_no, action_dict, False, error_text)
+                _live_action(
+                    journal,
+                    literals,
+                    case.case_id,
+                    round_no,
+                    action,
+                    False,
+                    error_text,
+                    current_obs,
+                    None,
+                )
                 trace.event(round_no, "executor_error", detail)
                 current_step = round_no
                 finish_reason = "executor_error"
@@ -737,6 +1079,17 @@ def _run_case_worker(
             trace.action(round_no, action_dict, ok, error_text)
             if safety_blocked:
                 trace.event(round_no, "safety_blocked", error_text or "")
+            _live_action(
+                journal,
+                literals,
+                case.case_id,
+                round_no,
+                action,
+                ok,
+                error_text,
+                current_obs,
+                getattr(result, "meta", None),
+            )
             current_step = round_no
             new_obs_raw = getattr(result, "observation", None)
             if new_obs_raw is None:
@@ -757,6 +1110,7 @@ def _run_case_worker(
                 break
 
             trace.observation(new_obs)
+            _live_observation(journal, literals, case.case_id, new_obs)
             current_obs = new_obs
             history.append(
                 {
@@ -827,9 +1181,11 @@ def _run_case_worker(
         )
 
         observed_steps = _observed_steps(trace_events)
+        live_state, live_label = _live_terminal_status(finish_reason)
+        _live_status(journal, literals, case.case_id, live_state, live_label)
         if finish_reason == "llm_error":
             reason = f"操作者模型不可用或出错：{finish_detail}"
-            return blocked_verdict(
+            verdict = blocked_verdict(
                 case,
                 reason=reason,
                 missing=[reason],
@@ -837,13 +1193,13 @@ def _run_case_worker(
                 operator_summary=operator_summary,
                 redact_literals=literals,
             )
-        if not observed_steps:
+        elif not observed_steps:
             reason = (
                 f"执行器未产生任何观察：{finish_detail}"
                 if finish_detail
                 else "执行器未产生任何观察"
             )
-            return blocked_verdict(
+            verdict = blocked_verdict(
                 case,
                 reason=reason,
                 missing=["未获得任何界面观察"],
@@ -851,14 +1207,17 @@ def _run_case_worker(
                 operator_summary=operator_summary,
                 redact_literals=literals,
             )
-        return _judge_case(
-            case,
-            trace_events,
-            finish_reason=finish_reason,
-            operator_summary=operator_summary,
-            llm=llm,
-            literals=literals,
-        )
+        else:
+            verdict = _judge_case(
+                case,
+                trace_events,
+                finish_reason=finish_reason,
+                operator_summary=operator_summary,
+                llm=llm,
+                literals=literals,
+            )
+        _live_verdict(journal, literals, verdict)
+        return verdict
     finally:
         if session is not None:
             _safe_close(session)
@@ -870,9 +1229,14 @@ def _write_unavailable_cases(
     paths: RunPaths,
     reason: str,
     literals: tuple[str, ...],
+    journal: LiveJournal,
+    plan: Plan,
 ) -> list[dict[str, Any]]:
     verdicts: list[dict[str, Any]] = []
     for case in cases:
+        user = plan.user(case.user_id)
+        _live_case_started(journal, literals, case, user)
+        _live_status(journal, literals, case.case_id, "blocked", "模型不可用")
         case_started = utc_now()
         paths.session_dir(case.case_id).mkdir(parents=True, exist_ok=True)
         trace = _TraceWriter(paths.trace_path(case.case_id), case.case_id, literals)
@@ -892,16 +1256,16 @@ def _write_unavailable_cases(
                 literals,
             ),
         )
-        verdicts.append(
-            blocked_verdict(
-                case,
-                reason=reason,
-                missing=[reason],
-                operator_finished_by="llm_error",
-                operator_summary="",
-                redact_literals=literals,
-            )
+        verdict = blocked_verdict(
+            case,
+            reason=reason,
+            missing=[reason],
+            operator_finished_by="llm_error",
+            operator_summary="",
+            redact_literals=literals,
         )
+        verdicts.append(verdict)
+        _live_verdict(journal, literals, verdict)
     return verdicts
 
 
@@ -967,7 +1331,6 @@ def run_plan(
         snapshot = Plan.from_dict(plan_data)
         snapshot.validate()
 
-    executor_cls: Any = None
     if executor is None and snapshot.target.platform != Platform.WEB.value:
         raise PlanError(
             f"平台 {snapshot.target.platform!r} 尚未支持/未验证；当前仅支持 web"
@@ -1047,12 +1410,19 @@ def run_plan(
 
     llm_client = llm if llm is not None else LLMClient.from_env()
     literals = _collect_literals(snapshot, llm_client)
+    journal = LiveJournal(run_dir, chosen_run_id, redact_literals=literals)
+    _emit_run_started(journal, snapshot, literals)
 
     try:
         unavailable_reason = _llm_unavailable_reason(llm_client, literals)
         if unavailable_reason:
             verdicts = _write_unavailable_cases(
-                must_cases, paths, unavailable_reason, literals
+                must_cases,
+                paths,
+                unavailable_reason,
+                literals,
+                journal,
+                snapshot,
             )
             _write_json(
                 paths.verdicts,
@@ -1073,6 +1443,7 @@ def run_plan(
                     cases_run=_cases_run(verdicts),
                 ),
             )
+            _emit_run_finished(journal, literals, status)
             return RunOutcome(
                 run_dir=run_dir,
                 run_id=chosen_run_id,
@@ -1105,6 +1476,7 @@ def run_plan(
                 stop_event,
                 stop_state,
                 literals,
+                journal,
             )
             return index, verdict
 
@@ -1140,6 +1512,7 @@ def run_plan(
                 cases_run=_cases_run(verdicts),
             ),
         )
+        _emit_run_finished(journal, literals, status)
         return RunOutcome(
             run_dir=run_dir,
             run_id=chosen_run_id,
@@ -1148,6 +1521,7 @@ def run_plan(
             exit_code=exit_code,
         )
     except PlanError:
+        _emit_run_finished(journal, literals, "error")
         raise
     except Exception:
         try:
@@ -1162,6 +1536,7 @@ def run_plan(
             )
         except Exception:
             pass
+        _emit_run_finished(journal, literals, "error")
         return RunOutcome(
             run_dir=run_dir,
             run_id=chosen_run_id,
@@ -1169,3 +1544,8 @@ def run_plan(
             verdicts=[],
             exit_code=4,
         )
+    finally:
+        try:
+            journal.close()
+        except Exception:
+            pass

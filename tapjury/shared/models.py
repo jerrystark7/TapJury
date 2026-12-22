@@ -82,6 +82,11 @@ def _str_list(value: Any) -> list[str]:
     return [str(item) for item in value]
 
 
+def _raw_list(value: Any) -> list[Any]:
+    """Keep raw item types so validation can reject non-strings (not coerce)."""
+    return list(value) if isinstance(value, list) else []
+
+
 @dataclass
 class Target:
     """The product under test. `version` is an opaque label (A/B/C): it must
@@ -264,10 +269,10 @@ class Safety:
             allow_irreversible=bool(data.get("allow_irreversible", False)),
             allow_remote=bool(data.get("allow_remote", False)),
             redact=_str_list(data.get("redact")),
-            extra_irreversible_patterns=_str_list(
+            extra_irreversible_patterns=_raw_list(
                 data.get("extra_irreversible_patterns")
             ),
-            allowed_origins=_str_list(data.get("allowed_origins")),
+            allowed_origins=_raw_list(data.get("allowed_origins")),
         )
 
 
@@ -365,24 +370,38 @@ class Plan:
         if s.allow_irreversible:
             errors.append("safety.allow_irreversible is not supported; irreversible actions are forbidden")
         for index, pattern in enumerate(s.extra_irreversible_patterns):
-            if not _is_text(pattern):
+            if not isinstance(pattern, str) or not _is_text(pattern):
                 errors.append(f"safety.extra_irreversible_patterns[{index}] must be a non-empty string")
         for index, origin in enumerate(s.allowed_origins):
-            parsed_origin = urlparse(origin) if isinstance(origin, str) else None
-            if (
-                parsed_origin is None
-                or parsed_origin.scheme not in ("http", "https")
-                or not parsed_origin.hostname
-                or parsed_origin.path not in ("", "/")
-                or parsed_origin.query
-                or parsed_origin.fragment
-                or parsed_origin.username
-                or parsed_origin.password
+            problem: str | None = None
+            parsed_origin = None
+            if not isinstance(origin, str) or not origin.strip():
+                problem = "must be an origin like http://127.0.0.1:9000"
+            else:
+                parsed_origin = urlparse(origin)
+                try:
+                    port = parsed_origin.port
+                except ValueError:
+                    port = None
+                    problem = "has an invalid port"
+                if problem is None and (
+                    parsed_origin.scheme not in ("http", "https")
+                    or not parsed_origin.hostname
+                    or parsed_origin.path not in ("", "/")
+                    or parsed_origin.query
+                    or parsed_origin.fragment
+                    or parsed_origin.username
+                    or parsed_origin.password
+                    or (port is not None and not 1 <= port <= 65535)
+                ):
+                    problem = "must be an origin like http://127.0.0.1:9000"
+            if problem is not None:
+                errors.append(f"safety.allowed_origins[{index}] {problem}")
+            elif (
+                parsed_origin is not None
+                and parsed_origin.hostname not in LOCAL_HOSTS
+                and not s.allow_remote
             ):
-                errors.append(
-                    f"safety.allowed_origins[{index}] must be an origin like http://127.0.0.1:9000"
-                )
-            elif parsed_origin.hostname not in LOCAL_HOSTS and not s.allow_remote:
                 errors.append(
                     f"safety.allowed_origins[{index}] host {parsed_origin.hostname!r} is not local; "
                     "set safety.allow_remote=true to authorize remote origins"
