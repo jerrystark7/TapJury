@@ -77,3 +77,27 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
   （“未验证：…”）或判定原因，停止待核验显示真实停止原因，不编造。
 - N-17：品牌短名查表用自有属性判断，`constructor`/`toString`/`__proto__`
   等未知 id 不读取原型属性。
+
+
+## T-030R2 R9/R10 增补
+
+- R9 结果晚于命中：T-058 事件顺序 `action(moves)` → 动作期间 `frame` →
+  `observation`。`applyFrame()` 在 `c.inFlight` 动画期间只把最新帧暂存为
+  `c.pendingActivity`（按 `seq`/采集 `ts_ms` 覆盖，可后台预加载但不替换可见
+  `<img>`）；`finishInFlightAnimation()` 在 `hit`/`focus` 涟漪/焦点触发一次后，
+  按事件 `seq`（缺失时按到达先后）比较 `pendingObs` 与 `pendingActivity`，
+  取更新者预加载后切换（无白屏）并 `renderAll`。新 step 的
+  `action`/`observation`/`frame` 到达、`finishObservationPreload` 的新 step
+  分支与 `cancelInFlightAnimation` 同步清空 `pendingActivity`，丢弃过期旧帧但
+  让最新可信帧/快照继续显示；时序属性在帧实际显示时计算。真实 Chrome 用例
+  `test_live_r9_moves_hold_result_frames_until_hit_then_latest_frame_no_blank`、
+  `test_live_r9_observation_during_action_wins_over_held_frames_by_seq`、
+  `test_live_r9_frame_newer_than_observation_during_action_wins`、
+  `test_live_r9_newer_step_discards_stale_held_frames_and_shows_latest`。
+- R10 回放底栏去重：根因是 `resetDerived()` 只清空 `switchEls`/`stripEls`
+  映射与窗口网格，未清空 `#user-switch`/`#mobile-strip` 容器子节点；seek/重播
+  重建后新按钮追加到旧按钮之后。修复为重建时同步清空两容器，并在
+  `renderUserSwitch()`/`renderMobileStrip()` 按 `case_id` 对账、移除未跟踪
+  子节点；每名用户/窗口唯一按钮、至多一个高亮。真实 Chrome 用例
+  `test_live_r10_replay_seek_keeps_single_user_button_per_window` 覆盖多次
+  seek（7→79→116→7→结束）与重播。
