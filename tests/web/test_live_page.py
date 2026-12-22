@@ -1460,6 +1460,60 @@ def test_live_b4_short_names_roles_terminal_status_and_verdict_states(browser):
             assert errors == [], f"page errors: {errors}"
 
 
+@requires_chrome
+def test_live_unknown_user_identity_has_no_duplicate_role_and_brand_mapping(browser):
+    """N-05: unknown ids without a brand short name use the raw name as the
+    short name with an empty role (matching report/identity.py), while
+    U1..U5 keep brand short + raw role and explicit "·" splits stay intact."""
+    events: list[dict[str, Any]] = []
+    seq = 0
+
+    def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+    add("run_started", {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": [
+            {"user_id": "U1", "name": "新手", "color_index": 0},
+            {"user_id": "X9", "name": "外部访客", "color_index": 1},
+            {"user_id": "U3", "name": "小岚·回访者", "color_index": 2},
+        ],
+        "cases": [
+            {"case_id": "N-01", "user_id": "U1", "user_name": "新手", "title": "新建", "priority": "P1", "scope": "must", "goal": "新建一条笔记"},
+            {"case_id": "N-02", "user_id": "X9", "user_name": "外部访客", "title": "查看", "priority": "P1", "scope": "must", "goal": "查看一条笔记"},
+            {"case_id": "N-03", "user_id": "U3", "user_name": "小岚·回访者", "title": "编辑", "priority": "P1", "scope": "must", "goal": "编辑一条笔记"},
+        ],
+        "must_total": 3, "explore_total": 0,
+    })
+    add("case_started", {"case_id": "N-01", "user_id": "U1", "user_name": "新手", "goal": "新建一条笔记", "priority": "P1", "title": "新建"}, "N-01")
+    add("case_started", {"case_id": "N-02", "user_id": "X9", "user_name": "外部访客", "goal": "查看一条笔记", "priority": "P1", "title": "查看"}, "N-02")
+    add("case_started", {"case_id": "N-03", "user_id": "U3", "user_name": "小岚·回访者", "goal": "编辑一条笔记", "priority": "P1", "title": "编辑"}, "N-03")
+    for case_id in ("N-01", "N-02", "N-03"):
+        add("status", {"state": "thinking", "label": "正在判断下一步"}, case_id)
+        add("observation", _obs_data(0, case_id), case_id)
+    add("action", {"step": 1, "type": "click", "ok": True, "error": None, "description": "点击「新建笔记」", "target": {"id": "e1", "role": "button", "name": "新建笔记"}, "hit": {"x": 640, "y": 400}, "focus": None, "scroll": None, "element_box": {"x": 560, "y": 376, "width": 160, "height": 48}}, "N-01")
+    add("action", {"step": 1, "type": "click", "ok": True, "error": None, "description": "点击「查看」", "target": {"id": "e1", "role": "button", "name": "查看"}, "hit": {"x": 600, "y": 380}, "focus": None, "scroll": None, "element_box": {"x": 520, "y": 356, "width": 160, "height": 48}}, "N-02")
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(3)
+            win_u1 = page.locator('.window[data-user-id="U1"]')
+            win_x9 = page.locator('.window[data-user-id="X9"]')
+            win_u3 = page.locator('.window[data-user-id="U3"]')
+            expect(win_u1.locator(".win-name")).to_have_text("小禾 · 新手")
+            expect(win_x9.locator(".win-name")).to_have_text("外部访客")
+            expect(win_u3.locator(".win-name")).to_have_text("小岚 · 回访者")
+            assert "外部访客 · 外部访客" not in page.inner_text("body")
+            assert "外部访客 · 外部访客" not in win_x9.inner_text()
+            expect(win_u1.locator(".cursor-tag")).to_have_text("小禾")
+            expect(win_x9.locator(".cursor-tag")).to_have_text("外部访客")
+            assert errors == [], f"page errors: {errors}"
+
+
 # ------------------------------------------- T-036 B1: replay once per step
 
 

@@ -100,7 +100,12 @@ class _StubHandler(BaseHTTPRequestHandler):
         for key, value in item.get("headers", {}).items():
             self.send_header(key, value)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        declared_length = item.get("content_length")
+        if declared_length is None:
+            declared_length = len(body)
+        elif declared_length != len(body):
+            self.close_connection = True
+        self.send_header("Content-Length", str(declared_length))
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -1149,6 +1154,104 @@ def test_probe_connection_missing_key_timeout_cap_and_generic_leak_guard(monkeyp
         result = probe_connection(SECRET, endpoint=endpoint)
         assert result["status"] == "error"
         assert SECRET not in result["message"] and SECRET not in str(result)
+
+
+# ---------------------------------------------------------------------------
+# N-07: bounded response body reads
+# ---------------------------------------------------------------------------
+
+
+def test_jev_response_body_limit_actual_oversize_is_incompatible_without_retry(monkeypatch):
+    with stub_server() as server:
+        endpoint = server.base_url + "/v1/systemone"
+        valid = {
+            "answers": {"operation": choice_answer("DONE", ["DONE", "BLOCKED"])},
+            "model": "jev-latest",
+        }
+        # Normal 200 stays connected with the default limit.
+        server.reset(script=[{"status": 200, "body": valid}])
+        result = probe_connection(SECRET, endpoint=endpoint, sleep=lambda _s: None)
+        assert result["status"] == "connected", result
+
+        monkeypatch.setattr(jev, "MAX_RESPONSE_BYTES", 1024)
+        oversized = json.dumps({**valid, "pad": "x" * 4096})
+        assert len(oversized.encode("utf-8")) > 1024
+
+        server.reset(script=[{"status": 200, "body": oversized}])
+        result = probe_connection(SECRET, endpoint=endpoint, sleep=lambda _s: None)
+        assert result["status"] == "incompatible", result
+        assert "too large" in result["message"]
+        assert result["http_status"] is None
+        assert SECRET not in result["message"] and SECRET not in str(result)
+        assert len(server.requests) == 1  # protocol error is not retried
+
+        selector, sleeps = selector_for(server, [{"status": 200, "body": oversized}])
+        with pytest.raises(JevProtocolError) as excinfo:
+            selector.select_action(make_observation(), GOAL, options=OPTIONS)
+        assert excinfo.value.status == "incompatible"
+        assert "too large" in str(excinfo.value)
+        assert SECRET not in str(excinfo.value)
+        assert excinfo.value.__cause__ is None
+        assert sleeps == []
+        assert len(server.requests) == 1
+
+        # Text helper shares _post_json and must fail closed too.
+        server.reset(script=[{"status": 200, "body": oversized}])
+        config = JevTextConfig(
+            api_key=TEXT_SECRET,
+            base_url=server.base_url + "/v1",
+            model="deepseek-chat",
+        )
+        with pytest.raises(JevProtocolError) as excinfo:
+            call_text_model(config, {"goal": GOAL}, sleep=lambda _s: None)
+        assert excinfo.value.status == "incompatible"
+        assert "too large" in str(excinfo.value)
+        assert TEXT_SECRET not in str(excinfo.value)
+        assert SECRET not in str(excinfo.value)
+        assert len(server.requests) == 1
+
+
+def test_jev_response_body_limit_declared_content_length_and_bounded_read(monkeypatch):
+    monkeypatch.setattr(jev, "MAX_RESPONSE_BYTES", 1024)
+    with stub_server() as server:
+        endpoint = server.base_url + "/v1/systemone"
+        valid = {
+            "answers": {"operation": choice_answer("DONE", ["DONE", "BLOCKED"])},
+            "model": "jev-latest",
+        }
+        # Tiny body but a huge Content-Length header: rejected before reading.
+        server.reset(
+            script=[{"status": 200, "body": valid, "content_length": 10 * 1024 * 1024}]
+        )
+        result = probe_connection(SECRET, endpoint=endpoint, sleep=lambda _s: None)
+        assert result["status"] == "incompatible", result
+        assert "too large" in result["message"]
+        assert SECRET not in result["message"] and SECRET not in str(result)
+        assert len(server.requests) == 1
+
+    # No Content-Length header: the stream read itself is capped at limit+1.
+    class FakeResponse:
+        def __init__(self, data: bytes, headers: dict[str, str] | None = None) -> None:
+            self._data = data
+            self.headers = headers or {}
+            self.read_sizes: list[int | None] = []
+
+        def read(self, amt: int | None = None) -> bytes:
+            self.read_sizes.append(amt)
+            if amt is None:
+                return self._data
+            return self._data[:amt]
+
+    fake = FakeResponse(b"x" * 5000)
+    with pytest.raises(JevProtocolError) as excinfo:
+        jev._read_response_limited(fake)
+    assert fake.read_sizes == [1025]
+    assert excinfo.value.status == "incompatible"
+    assert "too large" in str(excinfo.value)
+
+    ok = FakeResponse(b"x" * 1024)
+    assert jev._read_response_limited(ok) == b"x" * 1024
+    assert ok.read_sizes == [1025]
 
 
 # ---------------------------------------------------------------------------
