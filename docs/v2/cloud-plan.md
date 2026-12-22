@@ -1,6 +1,6 @@
 # TapJury v2 云端与发布勘察（T-025，只读盘点）
 
-日期：2026-12-22 · TJLead · 目标主机：腾讯云 `175.178.94.207`（Orca 已连接主机「腾讯云服务器」，`root@`，密钥 `~/Downloads/jerry.pem` 已收紧 0600，未读取/未输出/未上传密钥；主机密钥按 Orca `ssh-host-keys.json` 记录指纹校验：`SHA256:6L7Qd9tBYcTsCbtTpHlGZvxq3Y/8E1c0whFe82z+iQo`）。
+日期：2026-12-22 · TJLead · 目标主机：腾讯云测试服务器（经 Orca 已连接 SSH 主机，`root@`；登录密钥与主机指纹仅保存在本机，不入库；密钥已收紧 0600，未读取/未输出/未上传）。
 
 ## 1. 只读盘点结果
 

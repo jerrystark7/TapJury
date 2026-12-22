@@ -1,6 +1,6 @@
 # TapJury 增量契约 v2：Live Web（官网、网址自动启动、多用户实况、交互式报告、Skill 可视化）
 
-T-012 · 负责人 TJLead · 2026-12-22 · 需求源 `~/Documents/TapJury-Orca/03-live-web.txt`
+T-012 · 负责人 TJLead · 2026-12-22 · 需求源：本机产品升级需求文件（仅本地保留，不随仓库公开）
 
 本契约在 v1（`docs/contracts.md` 及其 §15）之上增量定义升级能力。与 v1 冲突处以本文档为准；v1 的 CLI、`plan.json`、`run.json`、`verdicts.json`、`trace.jsonl`、`report.json`、`report.md`、`handled.json`、`comparison`、退出码 0–4、安全边界与脱敏规则全部保留，不重写、不删除。
 

@@ -98,7 +98,7 @@ tapjury retest → 新运行目录（retest_of 指向原运行）→ 原运行�
 
 ## 7. 升级版（Live Web）增量
 
-需求源 `~/Documents/TapJury-Orca/03-live-web.txt`（2026-12-22）：官网、网址/App 自动开始、多用户实时实况、交互式 Web 报告、Skill 可视化。增量契约与目录边界见 [contracts-live.md](contracts-live.md)：
+需求源：本机产品升级需求文件（2026-12-22，仅本地保留，不随仓库公开）：官网、网址/App 自动开始、多用户实时实况、交互式 Web 报告、Skill 可视化。增量契约与目录边界见 [contracts-live.md](contracts-live.md)：
 
 - 新增本地 Web 服务 `tapjury serve`（`tapjury/server/**`，TJLead）、live 事件日志（`tapjury/shared/live.py`，`<run_dir>/live/events.jsonl`）、自动规划（`tapjury/core/planner.py`，TJCore）。
 - 前端静态目录 `web/`：`web/site/**`、`web/report/**`、`web/assets/**`（TJReport）；`web/live/**`（TJWeb）。
