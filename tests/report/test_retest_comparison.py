@@ -534,6 +534,127 @@ def test_retest_evidence_before_uses_original_report_ids(tmp_path: Path) -> None
     assert report["comparison"][0]["evidence_before"] == ["E98", "E99", "E91"]
 
 
+
+def test_retest_markdown_before_evidence_never_links_to_new_run_screenshots(
+    tmp_path: Path,
+) -> None:
+    """Regression for T-009 M-01: overlapping evidence ids must not cross-link."""
+    plan = three_case_plan(version="B")
+    plan["cases"] = [c for c in plan["cases"] if c["case_id"] == "N-03"]
+    orig_verdict = make_verdict(
+        "N-03",
+        user_id="U3",
+        result="FAIL",
+        evidence=[
+            ev("initial_state", 0, "原文东门"),
+            ev("save_feedback", 3, "北门已保存"),
+            ev("reopen_view", 6, "重开仍旧"),
+        ],
+        issue=make_issue(),
+    )
+    orig_sessions = {
+        "N-03": {
+            "user_id": "U3",
+            "steps": [
+                {"step": 0, "offset_s": 0.0, "text": "读书会 周六在东门集合"},
+                {
+                    "step": 3,
+                    "offset_s": 6.0,
+                    "action": {"type": "fill", "target": "e1", "text": "周六在北门集合"},
+                    "text": "读书会 周六在北门集合 已保存",
+                },
+                {"step": 6, "offset_s": 15.0, "text": "读书会 周六在东门集合"},
+            ],
+        }
+    }
+    orig = make_run(
+        tmp_path,
+        run_id="r-orig-overlap",
+        plan=plan,
+        verdicts=[orig_verdict],
+        sessions=orig_sessions,
+    )
+    orig_report = build_run_report(orig)
+    orig_evidence = {item["id"]: item for item in orig_report["evidence"]}
+    assert orig_evidence["E01"]["path"] == "evidence/N-03/step-0000.png"
+    assert orig_evidence["E02"]["path"] == "evidence/N-03/step-0003.png"
+    assert orig_evidence["E03"]["path"] == "evidence/N-03/step-0006.png"
+
+    new_verdict = make_verdict(
+        "N-03",
+        user_id="U3",
+        result="PASS",
+        evidence=[
+            ev("initial_state", 0, "原文东门"),
+            ev("save_feedback", 5, "北门与已保存"),
+            ev("reopen_view", 9, "重开读到北门"),
+        ],
+    )
+    new_sessions = {
+        "N-03": {
+            "user_id": "U3",
+            "steps": [
+                {"step": 0, "offset_s": 0.0, "text": "读书会 周六在东门集合"},
+                {
+                    "step": 5,
+                    "offset_s": 6.0,
+                    "action": {"type": "fill", "target": "e1", "text": "周六在北门集合"},
+                    "text": "读书会 周六在北门集合 已保存",
+                },
+                {"step": 9, "offset_s": 15.0, "text": "读书会 周六在北门集合"},
+            ],
+        }
+    }
+    new = make_run(
+        tmp_path,
+        run_id="r-new-overlap",
+        plan=retest_plan("C", ("N-03",)),
+        verdicts=[new_verdict],
+        sessions=new_sessions,
+        retest_of={
+            "run_id": "r-orig-overlap",
+            "case_ids": ["N-03"],
+            "target_version_from": "B",
+        },
+    )
+    report = build_retest_report(new, orig)
+
+    comparison = report["comparison"][0]
+    # JSON keeps the original report's evidence ids (not remapped to new paths).
+    assert comparison["evidence_before"] == ["E01", "E02", "E03"]
+    assert comparison["evidence_before"] == orig_report["cases"][0]["evidence"]
+    assert comparison["evidence_after"] == ["E01", "E02", "E03"]
+    new_evidence = {item["id"]: item for item in report["evidence"]}
+    assert new_evidence["E02"]["path"] == "evidence/N-03/step-0005.png"
+    assert new_evidence["E03"]["path"] == "evidence/N-03/step-0009.png"
+
+    md = (new / "report.md").read_text(encoding="utf-8")
+    section06 = md.split("## 06 复测历史", 1)[1]
+    lines = section06.splitlines()
+    before_lines = [line for line in lines if "原报告证据：" in line]
+    assert len(before_lines) == 1
+    before_line = before_lines[0]
+    assert "原报告 r-orig-overlap：E01、E02、E03" in before_line
+    for forbidden in (
+        "evidence/N-03/step-0005.png",
+        "evidence/N-03/step-0009.png",
+        "step-0005.png",
+        "step-0009.png",
+        "](evidence/",
+        "](",
+    ):
+        assert forbidden not in before_line
+    after_lines = [line for line in lines if "本轮证据：" in line]
+    assert len(after_lines) == 1
+    assert "[E02](evidence/N-03/step-0005.png)" in after_lines[0]
+    assert "[E03](evidence/N-03/step-0009.png)" in after_lines[0]
+    # The before-evidence table cell is plain too (no link/path).
+    before_row = next(line for line in lines if line.startswith("| N-03 |"))
+    before_cell = before_row.split("|")[5]
+    assert "r-orig-overlap：E01、E02、E03" in before_cell
+    assert "evidence/" not in before_cell and "](" not in before_cell
+
+
 def test_retest_ux_finding_same_case_and_title_is_retained(tmp_path: Path) -> None:
     plan = three_case_plan(version="B")
     plan["cases"] = [c for c in plan["cases"] if c["case_id"] == "N-03"]

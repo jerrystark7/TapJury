@@ -156,6 +156,75 @@ def test_missing_screenshot_and_unsafe_path_mark_unavailable(tmp_path: Path) -> 
     assert "E02" in md.split("证据缺口：", 1)[1]
 
 
+
+def test_missing_or_zero_byte_screenshot_file_is_unavailable_and_unlinked(
+    tmp_path: Path,
+) -> None:
+    plan = three_case_plan()
+    plan["cases"] = [plan["cases"][2]]  # N-03 only
+    verdict = make_verdict(
+        "N-03",
+        user_id="U3",
+        result="PASS",
+        evidence=[
+            ev("initial_state", 0, "第 0 步有截图路径但文件缺失"),
+            ev("save_feedback", 3, "第 3 步截图文件为 0 字节"),
+            ev("reopen_view", 6, "第 6 步截图存在且非空"),
+        ],
+    )
+    sessions = {
+        "N-03": {
+            "user_id": "U3",
+            "steps": [
+                {"step": 0, "offset_s": 0.0, "text": "读书会 周六在东门集合"},
+                {"step": 3, "offset_s": 6.0, "text": "读书会 周六在北门集合 已保存"},
+                {"step": 6, "offset_s": 15.0, "text": "读书会 周六在北门集合"},
+            ],
+        }
+    }
+    run_dir = make_run(
+        tmp_path,
+        run_id="r-shot-files",
+        plan=plan,
+        verdicts=[verdict],
+        sessions=sessions,
+    )
+    shot0 = run_dir / "evidence" / "N-03" / "step-0000.png"
+    shot3 = run_dir / "evidence" / "N-03" / "step-0003.png"
+    shot6 = run_dir / "evidence" / "N-03" / "step-0006.png"
+    assert all(path.is_file() and path.stat().st_size > 0 for path in (shot0, shot3, shot6))
+    shot0.unlink()  # trace keeps screenshot path, file missing on disk
+    shot3.write_bytes(b"")  # trace keeps screenshot path, file 0 bytes
+
+    report = build_run_report(run_dir)
+    evidence = report["evidence"]
+    assert [e["id"] for e in evidence] == ["E01", "E02", "E03"]
+    assert [e["path"] for e in evidence] == [
+        None,
+        None,
+        "evidence/N-03/step-0006.png",
+    ]
+    assert "证据不可用" in evidence[0]["summary"]
+    assert "证据不可用" in evidence[1]["summary"]
+    assert "证据不可用" not in evidence[2]["summary"]
+    assert all(e["redacted"] is True for e in evidence)
+    assert report["cases"][0]["evidence"] == ["E01", "E02", "E03"]
+    # Only the valid non-empty screenshot counts; invalid ones are not counted.
+    assert report["sessions"][0]["screenshot_count"] == 1
+    # At least one real non-empty screenshot observation exists -> web tested.
+    assert report["platform_support"]["web"] == "tested_in_this_run"
+
+    md = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "[E01](" not in md
+    assert "[E02](" not in md
+    assert "[E03](evidence/N-03/step-0006.png)" in md
+    assert "evidence/N-03/step-0000.png" not in md
+    assert "evidence/N-03/step-0003.png" not in md
+    gap_line = md.split("证据缺口：", 1)[1].splitlines()[0]
+    assert "E01" in gap_line and "E02" in gap_line
+    assert "E03" not in gap_line
+
+
 def test_issue_merge_ordering_priority_and_repro_steps(tmp_path: Path) -> None:
     def ccase(
         case_id: str,
