@@ -1,6 +1,6 @@
 # TJWeb T-023：真实毫秒级多光标运动、活动帧与 Jev Ultrafast 适配
 
-日期：2026-12-22；工作树：`/Users/jerrystark/orca/workspaces/TapJury/tjweb`（`role/tjweb`）；
+日期：2026-12-22；工作树：`~/orca/workspaces/TapJury/tjweb`（`role/tjweb`）；
 基线：`main` `6854594a07a694db9e349906dcc2e5aaa38eaf2b`。
 写入范围仅 `tapjury/web/**`、`web/live/**`、`tests/web/**`、`docs/web/**`；未修改
 shared/core/server/cli/report。
@@ -168,12 +168,35 @@ shared/core/server/cli/report。
   key；错误路径不链式暴露底层异常内容（`from None`）；测试用哨兵密钥断言
   key 不出现在请求体、配置/决策字符串、错误 repr/str 中。开发者真实 key 不入库。
 
+### 3.1.1 连接探测 `probe_connection`（T-033，供 TJCore T-034 调用）
+
+`from tapjury.web.jev import probe_connection`：
+
+```python
+probe_connection(
+    api_key: str,
+    model: str = "jev-latest",
+    endpoint: str = "https://api.typesafe.ai/v1/systemone",
+    timeout: float = 10.0,
+    *, sleep=time.sleep,
+) -> {"status": str, "message": str, "http_status": int | None, "latency_ms": int}
+```
+
+- 用与真实调用相同的 System One 协议发一个最小单请求（`state.page` 为空
+  `about:blank`、`elements=[]`、只含 `operation` 问题，criteria 为 `DONE` /
+  `BLOCKED`），不跟随重定向，超时上限 10s。
+- 200 响应须含 `answers.operation` 并通过上游 `validate_choice`（id 集合
+  `{DONE, BLOCKED}`；`model` 若存在须为非空字符串）才判 `connected`，否则
+  `incompatible`。`status` 取值仅 `connected | auth_failed | insufficient_balance |
+  rate_limited | timeout | incompatible | error`；函数不抛异常，`message` 不含
+  API Key；`latency_ms` 为整体探测耗时。缺 Key/端点无效返回 `error`。
+
 ### 3.2 真实调用状态（必须明确）
 
 **真实 Jev 调用未实测，缺凭据。** 本机环境没有配置 `JEV_API_KEY` /
 `TYPESAFE_API_KEY`（也未索取、未打印任何真实密钥），因此：
-- HTTP stub 单测 48 项覆盖上述请求/响应/校验/重试/超时/错误分类/映射/文字模型/
-  凭据防泄漏，以及“判定 → 真实 Chrome 执行器复验并执行”的集成测试（stub 只替代
+- HTTP stub 单测 52 项覆盖上述请求/响应/校验/重试/超时/错误分类/映射/文字模型/
+  凭据防泄漏、`probe_connection` 连接探测，以及“判定 → 真实 Chrome 执行器复验并执行”的集成测试（stub 只替代
   远端 HTTP，不替代本地 Chrome）。
 - `test_live_jev_call_when_credentials_configured` 被显式 skip，原因：
   `真实调用未实测，缺凭据：需 TAPJURY_LIVE_TESTS=1 且 JEV_API_KEY`。
@@ -228,11 +251,39 @@ shared/core/server/cli/report。
 4. **模型配置隔离**：开发者测试凭据只经运行时环境/受保护配置注入，不下发公网
    用户；用户自定义配置由服务端安全存储/代理，浏览器端与日志不回显明文 Key。
 
+## 4.1 T-033 审查加固：执行器运行时 DNS/IP 复验（V-03）
+
+- `WebSession` 读取 `<run_dir>/plan.json` 的 `safety.require_public_ips`（仅 JSON
+  `true` 生效；缺省/损坏/非布尔为 `False`）。默认模式（False）行为与 T-023 完全
+  一致，不做额外 DNS 查询。
+- 为 True 时，在 CDP Fetch 守卫（主页面、每一跳 3xx 重定向、子资源、OOPIF/worker
+  子 target）与 `route_web_socket` 守卫的**放行判定前**，对每个 http(s)/ws(s)
+  请求 URL 取 hostname，调用
+  `tapjury.shared.safety.resolve_public_host(host, getaddrinfo=socket.getaddrinfo)`
+  ——**每次请求重新解析，无正缓存**（避免 DNS 重绑定复用旧公网答案）；解析失败
+  或任一地址非公网单播（回环/私网/链路本地/元数据/保留/多播/未指定/IPv4-mapped
+  等）→ `Fetch.failRequest("BlockedByClient")`（WS 不连接并 `close(code=1008)`），
+  脱敏 URL 记入 `blocked_requests`（≤5），顶层导航记入 blocked navigation。
+  `about:`/`data:`/`blob:` 仍按原规则直接放行；非 http(s) 其他 scheme 仍阻断。
+- 初始 `start_session` 入口导航与 `open_app` 新页面入口都在 `Fetch.enable` 之后
+  `goto`，因此同样经过该守卫；被阻断时 `start_session` 抛
+  `WebExecutorError("blocked out-of-scope navigation: …")`，`open_app` 返回
+  `ok=False, error="blocked out-of-scope navigation: …"` + 新观察（closed）。
+- 测试 `tests/web/test_require_public_ips.py`：
+  - 单测：解析器首次公网、二次 127.0.0.1（模拟重绑定）→ 第二次请求被阻断且每次
+    重解析；私有/回环/元数据/IPv4-mapped/无 DNS 全部阻断；子 target 与 WS
+    路径阻断（1008）；默认模式不调用 DNS 守卫；
+  - 真实 Chrome：`http://localhost:<port>/motion` 在 `require_public_ips=True`
+    时入口被阻断（服务端 0 请求），False 时正常；重定向、子资源、OOPIF iframe、
+    WebSocket 在允许 origin 但主机名解析非公网时全部阻断且无网络请求；`open_app`
+    入口在 DNS 变为非公网后同样被阻断。
+
 ## 5. 验证命令与结果
 
 ```bash
-TAPJURY_HEADLESS=1 uv run pytest tests/web/test_jev.py -q        # 48 passed, 1 skipped（真实 Jev 缺凭据）
+TAPJURY_HEADLESS=1 uv run pytest tests/web/test_jev.py -q        # 52 passed, 1 skipped（真实 Jev 缺凭据）
 TAPJURY_HEADLESS=1 uv run pytest tests/web/test_three_user_motion.py -q -s   # 1 passed（三用户并发实测）
+TAPJURY_HEADLESS=1 uv run pytest tests/web/test_require_public_ips.py -q   # V-03 单测 + 真实 Chrome
 TAPJURY_HEADLESS=1 uv run pytest tests/web -q                    # 验收命令
 ```
 
