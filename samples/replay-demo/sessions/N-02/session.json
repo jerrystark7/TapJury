@@ -1,0 +1,10 @@
+{
+  "case_id": "N-02",
+  "user_id": "U2",
+  "status": "finished",
+  "finish_reason": "done",
+  "steps": 6,
+  "started_at": "2026-12-22T04:08:11Z",
+  "finished_at": "2026-12-22T04:08:19Z",
+  "operator_summary": "《行程》已改为“周六去灵隐”，《采购》清单为“茶叶”；当前行程页面显示标题“行程”、正文“周六去灵隐”，状态已保存。"
+}

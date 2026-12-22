@@ -5,7 +5,7 @@
 | 项 | 值 |
 | --- | --- |
 | 任务编号 | T-005（TJQA 第一批） |
-| 工作目录 | `/Users/jerrystark/orca/workspaces/TapJury/tjqa` |
+| 工作目录 | 仓库工作树根目录 `~/orca/workspaces/TapJury/tjqa` |
 | 分支 | `role/tjqa` |
 | 基线 SHA | `bebd911040c450bf4d0e9cc52fab9902f0215ad7`（T-002 冻结契约） |
 | 交付提交 | `role/tjqa` 上 T-005 本地提交（未 push 远程） |
@@ -45,7 +45,7 @@
 命令：
 
 ```sh
-cd /Users/jerrystark/orca/workspaces/TapJury/tjqa && uv run pytest tests/samples -q
+cd ~/orca/workspaces/TapJury/tjqa && uv run pytest tests/samples -q
 ```
 
 实际结果：`28 passed in 9.57s`（全绿、无跳过；真实 Google Chrome 实际运行，总耗时约 10 秒，满足约 90 秒预算）。覆盖：

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本地待办</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>本地待办</h1>
+    <p id="count-summary" class="count-summary" role="status" aria-live="polite">共 0 项 · 未完成 0 项</p>
+  </header>
+  <main class="layout">
+    <form id="add-form" class="add-form" autocomplete="off">
+      <label class="sr-only" for="new-todo-input">添加新的待办</label>
+      <input id="new-todo-input" type="text" placeholder="添加新的待办" autocomplete="off">
+      <button id="add-button" type="submit">添加</button>
+    </form>
+    <section class="toolbar" aria-label="筛选与搜索">
+      <div class="filters" role="group" aria-label="筛选待办">
+        <button type="button" class="filter-button" data-filter="all" aria-pressed="true">全部</button>
+        <button type="button" class="filter-button" data-filter="active" aria-pressed="false">未完成</button>
+        <button type="button" class="filter-button" data-filter="done" aria-pressed="false">已完成</button>
+      </div>
+      <div class="search-field">
+        <label for="search-input">搜索待办</label>
+        <input id="search-input" type="text" placeholder="搜索待办" autocomplete="off">
+      </div>
+    </section>
+    <ul id="todo-list" class="todo-list" aria-label="待办列表"></ul>
+    <p id="empty-state" class="empty-state" hidden></p>
+  </main>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "run_id": "t019-replay-source4",
+  "plan_id": "notes-local-B",
+  "tapjury_version": "0.1.0",
+  "product": {
+    "name": "本地笔记",
+    "version": "B",
+    "platform": "web",
+    "entry": "http://127.0.0.1:8765/",
+    "environment": "local"
+  },
+  "started_at": "2026-12-22T04:08:11Z",
+  "finished_at": "2026-12-22T04:08:37Z",
+  "status": "completed",
+  "stop_reason": null,
+  "retest_of": null,
+  "cases_planned": [
+    "N-01",
+    "N-02",
+    "N-03"
+  ],
+  "cases_run": [
+    "N-01",
+    "N-02",
+    "N-03"
+  ]
+}
