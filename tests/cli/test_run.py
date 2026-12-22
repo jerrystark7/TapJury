@@ -30,7 +30,16 @@ from cli_fakes import (
 from tapjury import cli
 from tapjury.shared.paths import RunPaths
 
-SUMMARY_KEYS = {"run_id", "run_dir", "report_json", "report_md", "counts", "exit_code"}
+SUMMARY_KEYS = {
+    "run_id",
+    "run_dir",
+    "report_json",
+    "report_md",
+    "counts",
+    "exit_code",
+    "live_url",
+    "report_url",
+}
 COUNT_KEYS = {
     "must_total",
     "attempted",
@@ -115,6 +124,8 @@ def test_run_json_fields_and_counts(
     assert summary["report_json"] == str(run_dir / "report.json")
     assert summary["report_md"] == str(run_dir / "report.md")
     assert summary["exit_code"] == 0
+    assert summary["live_url"] is None
+    assert summary["report_url"] is None
     assert summary["counts"] == {
         "must_total": 2,
         "attempted": 2,

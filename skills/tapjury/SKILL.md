@@ -1,18 +1,19 @@
 ---
 name: tapjury
-description: 当用户要求用 TapJury 对本地产品做 AI 用户试用、查看 TapJury 运行结果/报告、或对已修复问题进行同 case_id 复测时使用。通过统一 CLI 执行 run/retest/report/handle/stop/status，并以退出码和 report.json 中的 PASS/FAIL/BLOCKED/NOT_RUN、证据与 comparison 为唯一依据。
+description: 当用户要求用 TapJury 对本地产品做 AI 用户试用、观看实况/停止运行、查看 TapJury 运行结果/报告、或对已修复问题进行同 case_id 复测时使用。通过统一 CLI 执行 serve/run/retest/report/handle/stop/status（含 run/retest --live 实况流程），启动后立即给出可点击实况地址与 run_id，并以退出码、report.json 与 comparison 为唯一依据。
 ---
 
 # TapJury 使用指南（Coding Agent）
 
-TapJury 用多个独立的 AI 用户在**真实界面**上尝试完成自然语言任务，并由独立判定器按验收判据与轨迹证据给出结论。CLI 承载实际行为；本 Skill 只指导你如何安全地调用 CLI、读取结果、在获得授权后复测并汇报。
+TapJury 用多个独立的 AI 用户在**真实界面**上尝试完成自然语言任务，并由独立判定器按验收判据与轨迹证据给出结论。CLI 承载实际行为；本 Skill 只指导你如何安全地调用 CLI、在运行中给出可观看/可停止的实况入口、读取结果、在获得授权后复测并汇报。
 
 ## 何时使用
 
 - 用户要求对本地 Web 产品运行 TapJury 试用，或让你准备/执行计划（`plan.json`）。
+- 用户希望**实时观看**多名 AI 用户的试用过程、查看进度或中途停止。
 - 用户让你查看某个 TapJury 运行目录的报告，找出仍失败、受阻或未测的任务。
 - 用户已授权修复某个问题，需要按原 `case_id` 复测并对比修复前后证据。
-- 用户要求重新生成报告、勾选/取消问题已处理状态、停止运行中的试用或查看运行状态。
+- 用户要求重新生成报告、勾选/取消问题已处理状态、查看运行状态或启动本地 TapJury Web 服务。
 
 ## 前提与安全边界（必须先确认）
 
@@ -20,16 +21,28 @@ TapJury 用多个独立的 AI 用户在**真实界面**上尝试完成自然语�
 2. **TapJury 不修改被测产品。** 只有用户给出**明确修复授权**后，你才能改动被测产品代码；试用授权本身不包含修复权限。范围变化需重新确认。
 3. **信息隔离。** 不要把验收判据（`acceptance`）、证据检查点（`evidence_required`）、版本缺陷提示、源码、历史报告或答案传给操作用户；这些只由判定器使用。你只需按计划调用 CLI。
 4. **不伪造证据。** 没有真实运行与可追溯证据时，明确说明缺失，不得宣称试用成功或问题已解决。
+5. **实况地址仅在本机/获授权环境有效。** `tapjury serve` 默认只绑定 `127.0.0.1`，不部署公网、不推送、不发布。若宿主与浏览器不在同一台机器，说明如何回到运行所在的本机控制台打开链接，不得承诺公网可达或擅自开通公网。
 
 ## 统一 CLI
 
 在 TapJury 仓库根目录用 `uv run tapjury ...`；若目标环境已安装 TapJury 可执行文件，也可直接 `tapjury ...`。默认 `--runs-dir` 为当前工作目录下的 `.tapjury/runs`，跨项目调用时建议显式传入 `--runs-dir`。
 
 ```sh
-# 运行计划（默认 --runs-dir .tapjury/runs，默认 --max-steps 20）
+# 本地 Web 服务（实况页、报告页与 /api/*）；默认仅绑定回环地址 127.0.0.1:8790
+uv run tapjury serve [--host 127.0.0.1] [--port 8790] [--runs-dir DIR] [--allow-remote] \
+  [--replay-dir samples/replay-demo]
+
+# 运行计划（实时实况流程：自动检查/拉起本地服务，立即输出 run_id 与可点击地址）
+uv run tapjury run --plan <plan.json> [--runs-dir DIR] --live [--json]
+
+# 非 live 运行（不启动服务，继续直接写入运行目录，同时 runner 仍写 live/events.jsonl）
 uv run tapjury run --plan <plan.json> [--runs-dir DIR] [--run-id ID] [--max-steps N] [--json]
 
-# 复测原运行中的必测 case（可重复 --case；原运行目录不被修改）
+# 复测原运行中的必测 case（live：由 --run 目录 basename 取原 run_id，经服务创建新运行）
+uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <VER> \
+  [--entry URL] [--runs-dir DIR] --live [--json]
+
+# 非 live 复测（可重复 --case；原运行目录不被修改）
 uv run tapjury retest --run <原 run 目录> --case <case_id> [--case <case_id> ...] \
   --target-version <VER> [--entry URL] [--runs-dir DIR] [--run-id ID] [--max-steps N] [--json]
 
@@ -43,17 +56,27 @@ uv run tapjury --version
 uv run tapjury --help
 ```
 
-退出码（`run` 与 `retest`）：
+### `--live` 服务与输出行为
+
+- 服务基址取 `TAPJURY_SERVER_URL`，否则默认 `http://127.0.0.1:${TAPJURY_SERVER_PORT:-8790}`。
+- CLI 先 `GET /api/health`；不可用时在后台以同一 `--runs-dir` 启动 `tapjury serve` 并等待最多 5 秒。运行结束后会自动关闭这个由本次命令拉起的后台服务，避免遗留进程占用端口（原本已在运行或外部设置的服务不会被关闭）。
+- `run --live` 读取 `--plan` 内容并 `POST /api/runs {"plan": …}`；`retest --live` 由 `--run <目录>` 的 basename 取得原 `run_id` 后 `POST /api/runs/<原 run_id>/retest {"case_id","target_version","entry"}`（live 每次仅支持一个 `--case`；新运行 `run_id` 由服务生成，不能配合 `--run-id`）。
+- 启动请求被受理（HTTP 202）后，CLI **立即**输出 `run_id`、可点击的完整 `live_url`（`{base}/live/<run_id>`）与 `report_url`（`{base}/report/<run_id>`），绝不等待运行结束。
+- 随后 CLI 轮询 `GET /api/runs/<id>`（间隔 ≤1 秒）并从 `<runs_dir>/<id>/live/events.jsonl` 打印逐人进度的一行式摘要（仅 `case_started`/`status`/`verdict`；**不打印任何模型思考或原始输出**）。
+- 运行结束后按 `GET /api/runs/<id>/report` 的 `counts` 计算退出码并打印报告路径与 URL。`--json` 摘要字段为 `run_id, run_dir, report_json, report_md, counts, exit_code, live_url, report_url`（非 live 时 `live_url`/`report_url` 为 `null`）；`--live --json` 时 stdout 只输出最终 JSON，即时信息与逐人进度写到 stderr，保持机器可读。
+- 不带 `--live` 的行为保持不变（直接调用 runner 与报告构建器）。
+
+### 退出码（`run` 与 `retest`，含 `--live`）
 
 | 退出码 | 含义 | 你的处理 |
 | --- | --- | --- |
 | `0` | 全部必测 PASS | 逐项核对证据后汇报通过；不得外推到未测平台或未复测任务 |
 | `1` | 至少一个必测 FAIL | 读取 `report.json` 的 `issues`、受影响 case 与证据，列出待修项；未获授权不得修改产品 |
 | `2` | 没有 FAIL，但至少一个 BLOCKED 或 NOT_RUN（含模型不可用、停止导致未完成） | 读取 `needs_retest` 与缺失条件，说明恢复/启动条件；不得当作通过 |
-| `3` | 用法/计划/配置错误（含平台未支持、目录已存在、无效计划、原运行不完整） | 修正计划/参数/条件后重试，不修改原运行目录绕过校验 |
-| `4` | 运行期基础设施错误（崩溃、报告无法生成等；报告可能不完整） | 如实说明失败与缺口；修复环境（例如缺失 `tapjury.report.build`）后再试，不宣称成功 |
+| `3` | 用法/计划/配置/服务错误（含平台未支持、目录已存在、无效计划、原运行不完整、服务不可用、`--runs-dir` 位于原运行目录内） | 修正计划/参数/环境后重试，不修改原运行目录绕过校验 |
+| `4` | 运行期基础设施错误（崩溃、运行 error 且无终态、报告无法生成等；报告可能不完整） | 如实说明失败与缺口；修复环境后再试，不宣称成功 |
 
-`--json` 在 `run`/`retest` 成功执行后输出机器可读摘要：`run_id`、`run_dir`、`report_json`、`report_md`、`counts`、`exit_code`。无论是否使用 `--json`，都应以 `report.json` 的事实为准。
+`--json` 在 `run`/`retest` 成功执行后输出机器可读摘要：`run_id`、`run_dir`、`report_json`、`report_md`、`counts`、`exit_code`、`live_url`、`report_url`。无论是否使用 `--json`，都应以 `report.json` 的事实为准。
 
 ## 标准流程
 
@@ -61,15 +84,30 @@ uv run tapjury --help
 
 - 读取并核对计划：产品、版本标签、平台、入口、必测（`must`）与探索（`explore`，默认不运行、不计入必测分母）case、用户与合成起始资料。
 - 若用户尚未提供计划，先按 `docs/contracts.md` §2 准备 `plan.json` 并让用户确认必测范围。计划 `target.version` 只用不透明标签（如 A/B/C），不得写“缺陷版”等性质。
-- 当前 v0.1 仅支持 `platform=web`；桌面/Android/iOS 会被拒绝（退出码 3），不得用模拟或替换手段假装支持。
+- 当前实测支持 `platform=web`（真实 Chrome）；桌面/Android/iOS 为未验证/未支持（`GET /api/apps/capabilities` 如实报告），不得用模拟、网页预览或替换手段假装支持。
 
-### 2. 运行试用
+### 2. 启动试用（live 流程，立即给出实况入口）
 
 ```sh
-uv run tapjury run --plan <plan.json> --runs-dir <runs_dir> --json
+uv run tapjury run --plan <plan.json> --runs-dir <runs_dir> --live
+# 需要机器可读摘要时：
+uv run tapjury run --plan <plan.json> --runs-dir <runs_dir> --live --json
 ```
 
-记录退出码、`run_id`、`run_dir`、`report_json`、`report_md` 与 `counts`。若退出码为 3 或 4，先排查配置/环境/报告模块问题，不要继续基于不存在的报告下结论。
+**启动后立即（在任何等待之前）**，在你的回复中写入：
+
+- “测试已开始”与真实 `run_id`；
+- 可点击的实况地址 `live_url`（来自 CLI 第一时间输出的 `live_url:` 行；宿主支持内嵌浏览器/链接时直接展示，否则提供外部浏览器链接）；
+- 结束后的报告地址 `report_url`（同样可点击）；
+- 查看进度与停止的方式：终端逐人进度、宿主内嵌/外部浏览器实况，以及停止入口。
+
+不得等待运行结束才发链接。运行期间：
+
+- 可查看：宿主内嵌实况页（若宿主支持）或外部浏览器打开 `live_url`；终端输出逐人 `case_started` / `status` / `verdict` 一行式进度；无图形环境也可读 `--json`/`status`/报告文件。
+- 可停止：`POST /api/runs/<run_id>/stop`（body `{"case_id": null}` 停止全部，或 `{"case_id":"N-03"}` 停止单人），或执行 `uv run tapjury stop --run <runs_dir>/<run_id> [--case <case_id>]`。停止后不再发起新动作；已成立结果保留，进行中且证据不足记 BLOCKED，尚未开始记 NOT_RUN。停止/中断不是产品缺陷也不是通过。
+- 非 live 的 `uv run tapjury run ...` 仍可用，但没有即时实况入口，只在结束后输出结果。
+
+若退出码为 3 或 4，先排查配置/环境/服务/报告模块问题，不要基于不存在的报告下结论。
 
 ### 3. 按 `report.json` 读取结论与证据
 
@@ -80,12 +118,20 @@ uv run tapjury run --plan <plan.json> --runs-dir <runs_dir> --json
 - **NOT_RUN**：进入 `needs_retest.not_run`，说明未启动原因与启动条件。
 - **PASS**：可追到 `evidence[]` 中对应检查点的步骤记录；汇报时引用证据编号，不只说“通过”。
 - 核对计数：`pass + fail + blocked + not_run = must_total`；`attempted = pass + fail + blocked`；`conclusive = pass + fail`。不要把不同轮次结果拼成一轮全通过。
-- 查看 `platform_support`：只有被测平台标记 `tested_in_this_run`，其余一律 `not_verified`；Web 结论不扩展到桌面/移动。
+- 查看 `platform_support`：只有被测平台标记 `tested_in_this_run`，其余一律 `not_verified`；Web 结论不扩展到桌面或移动平台。
 - `handled` / 勾选只表示“已处理”，不改变 `result` 或 `status`；未经复测，任何勾选都不能把 FAIL 改成 PASS。
 
 ### 4. 汇报并等待修复授权
 
-向用户说明：哪些任务 FAIL、对应用户影响、证据编号与本地报告位置、哪些只是 BLOCKED/NOT_RUN。**没有明确修复授权时停在建议与复测方法，不修改被测产品。**
+运行结束或被中断后，回复至少包含：
+
+- 可点击的报告地址（`report_url` 或本机报告文件/路径），以及同一个 `run_id`；
+- 结构化结果：四态计数、逐项结论与证据编号、首要问题与影响用户；
+- 未测范围：BLOCKED/NOT_RUN、探索项、未复测 case 及各自恢复/启动条件；
+- 单项复测入口（等待修复授权后使用）：`uv run tapjury retest --run <run 目录> --case <case_id> --target-version <新版本标签> --runs-dir <runs_dir> --live`；
+- 若实况页因前端未就绪、无图形环境或跨机器而不可打开，明确说明并给出终端逐人进度/`report.json`/`report.md` 的结构化读取方式，不把“看不见页面”说成运行失败或通过。
+
+**没有明确修复授权时停在建议与复测方法，不修改被测产品。**
 
 ### 5. 获授权后修复并复测
 
@@ -94,8 +140,10 @@ uv run tapjury run --plan <plan.json> --runs-dir <runs_dir> --json
 
 ```sh
 uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <新版本标签> \
-  [--entry <URL>] --runs-dir <runs_dir> --json
+  [--entry <URL>] --runs-dir <runs_dir> --live
 ```
+
+`--live` 复测由 `--run` 目录的 basename 取原 `run_id`，经本地服务创建**新的**运行（新 `run_id` 由服务生成）；同样立即给出新 `live_url`/`report_url`，并按新运行报告计算退出码。原运行目录的任何文件都不被修改。若需要一次复测多个 case，请分别发起多次单项 live 复测，或使用非 live `retest`。
 
 复测会生成**新的运行目录**：派生计划只保留选中的 must case、`plan_id` 加 `-retest`、`target.version` 换为新标签（`--entry` 可选覆盖），并在新 `run.json.retest_of` 记录原 `run_id`、`case_ids` 与 `target_version_from`。
 
@@ -109,10 +157,11 @@ uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <
 - 对照 `evidence_before` 与 `evidence_after`、`original_result` 与 `current_result`；未复测的任务（原运行中其它 case）保留旧结论，不得声称它们在新版本通过。
 - 复测退出码只按**新运行**的必测结果计算（0/1/2）。
 
-汇报内容至少包含：新运行目录与报告路径、每个复测 case 的前后结果与证据编号、仍失败/未确认项、以及哪些关联任务尚未复测。
+汇报内容至少包含：新运行 `run_id`/目录与报告路径（及可点击报告地址）、新实况地址、每个复测 case 的前后结果与证据编号、仍失败/未确认项、以及哪些关联任务尚未复测。
 
 ## 其它子命令
 
+- `tapjury serve [--host 127.0.0.1] [--port 8790] [--runs-dir DIR] [--allow-remote] [--replay-dir DIR]`：启动本地 Web 服务。非回环 `--host` 或参数错误退出码 3，绑定失败退出码 4。`--allow-remote` 仅在用户明确授权非回环测试目标时使用。
 - `tapjury report --run <run 目录>`：仅重新生成 `report.json`/`report.md`，不改变运行结论或原始证据。
 - `tapjury handle --run <run 目录> --issue <I-01|U-01> [--undo]`：更新 `handled.json` 并重建报告；只表示使用者已处理，不改变 `result`/`status`。
 - `tapjury stop --run <run 目录> [--case <case_id>]`：原子写入 `control.json`，停止全部或单个 case；运行已结束时为无害空操作并返回 0。SIGINT 等价 `stop_all`（`run.json.stop_reason="signal:SIGINT"`），仍会生成报告。停止后不再发起新动作；已成立的结果保留，进行中且证据不足记 BLOCKED，尚未开始记 NOT_RUN；恢复须重新确认范围，不自动续跑。
@@ -121,15 +170,17 @@ uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <
 ## 严格禁止
 
 - **禁止把 AI 自述或模拟记录当作通过。** 操作者自己说“完成了”“已保存”，或点击完成、进度结束，都不能直接产生 PASS；只有独立判定器引用真实观察步骤的全部证据检查点才能 PASS。
-- **禁止把模拟、Mock、假执行器、dry-run、测试替身或单元测试当作实机成功证据。** 单元测试（如 `tests/cli/**` 的假执行器/假模型/假报告构建器）只验证 CLI 逻辑，不是实机覆盖，不能补足真机证据。
+- **禁止把模拟、Mock、假执行器、dry-run、测试替身、脚本回放、录制内容或单元测试当作实机成功证据。** 单元测试（如 `tests/cli/**` 的假执行器/假模型/假报告构建器/stub 服务）只验证 CLI 逻辑，不是实机覆盖，不能补足真机证据。
 - **禁止伪造或补写证据。** 不得编造截图、步骤、检查点、判定结果或修复前后对比；证据缺失时如实说明。
+- **禁止把模型思考或原始回复写进汇报/前端/报告。** 终端进度只转述 `case_started`/`status`/`verdict` 一行式摘要；不得粘贴原始模型输出、思考链、验收判据或密钥。
 - **禁止修改原运行目录。** 除 CLI 自身允许的 `handled.json` 与重生成的报告外，不改动、不删除、不覆盖原运行文件；复测必须写入新运行目录。
 - **禁止用勾选代替复测。** 不得通过 `handle` 把 FAIL 标成通过或宣称已修复。
-- **禁止越权或越界。** 不在未获授权时修改被测产品；不将验收判据、缺陷提示、源码或答案泄露给操作用户；不运行非本地/生产环境或不可逆操作。
+- **禁止越权或越界。** 不在未获授权时修改被测产品；不将验收判据、缺陷提示、源码或答案泄露给操作用户；不运行非本地/生产环境或不可逆操作；不把本地服务暴露到公网。
 
 ## 平台与宿主声明边界
 
-- v0.1 的实测范围仅限计划指定的本地 Web（真实 Chrome）本轮运行；桌面、Android、iOS 一律为未支持/未验证（`not_verified`），Web 结论不得扩展到桌面或移动，也不得用 Android 结果代替 iOS。
-- 模拟点击、Mock、dry-run、测试替身和模拟器演示必须明确标注并与实机记录分开，不能补足实机覆盖。
-- 各宿主（Codex、Claude Code、DeepSeek Harness）的 Skill 安装与接入说明见 `docs/hosts/`。自动触发依赖各宿主对 skill 的支持；**接入说明已准备，各宿主实际调用尚未逐一实测/未验收**。如果宿主未自动加载本 Skill，可显式要求 Agent 读取项目内安装的 `SKILL.md`。
-- 当前分支若尚未合入 `tapjury.web`（T-004）或 `tapjury.report.build`（T-006），CLI 会给出明确错误与退出码（报告模块缺失退出码 4；Web 执行器缺失按计划错误退出码 3）；真实 Chrome + 真实模型的端到端验收需在合并后补跑，不得把缺失依赖时的失败当作通过。
+- **Web**：结论仅限计划指定的本地 Web 目标在本轮真实 Chrome 运行中的范围；`platform_support.web` 仅为 `tested_in_this_run` 时有效。
+- **桌面 / Android / iOS**：当前均为未验证/未支持（`not_verified` 或能力接口如实报告的原因），不得用 Web 结论替代，也不得用 Android 结果代替 iOS；模拟、网页预览、模拟器演示必须明确标注且不能补足实机覆盖。
+- **宿主可视化方式**：支持内嵌的宿主可直接展示实况链接；其他宿主提供外部浏览器链接与终端逐人进度；无图形环境仍可读 `run_id`、状态、已验证数、停止控制与 `report.json`/`report.md` 结构化结果。
+- 各宿主（Codex、Claude Code、DeepSeek Harness）的 Skill 安装路径与接入说明见 `docs/hosts/`。自动触发依赖各宿主对 skill 的支持；**各宿主真实会话内的自动发现、调用与可视化接入状态以 `docs/hosts/` 的逐宿主实测记录为准，未实测的明确标注“未实测”**。如果宿主未自动加载本 Skill，可显式要求 Agent 读取项目内安装的 `SKILL.md`。
+- 本仓库的 Web 执行器、报告构建器与本地服务均已实现；CLI 的 `serve` / `--live` 行为由 `tests/cli/**` 验证（stub 测试与本地服务测试不等于真实模型实机证据）；真实 Chrome + 真实模型的端到端运行需显式开启 `TAPJURY_LIVE_TESTS=1`，结果以实际运行记录为准。
