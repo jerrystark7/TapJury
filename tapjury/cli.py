@@ -10,7 +10,10 @@ Implements docs/contracts.md sections 9-12 and docs/contracts-live.md section 8:
   ``tapjury serve`` in the background when needed), print ``run_id``,
   ``live_url`` and ``report_url`` immediately, stream one-line per-user
   progress from ``live/events.jsonl`` while polling the run API, and derive the
-  exit code from the final report counts (closing any server they started);
+  exit code from the final report counts; a self-started ``tapjury serve``
+  process is detached and left running after the run so the live page and
+  report stay reachable (it is stopped only when the request fails before a
+  run is created);
 - default ``--runs-dir .tapjury/runs``;
 - exit codes 0 / 1 / 2 / 3 / 4 for ``run`` and ``retest`` (0 for successful
   other subcommands, 3 for usage/target errors, 3/4 for serve parameter/bind errors);
@@ -67,6 +70,9 @@ REPORT_WAIT_TIMEOUT = 5.0
 HEALTH_TIMEOUT = 1.0
 HTTP_TIMEOUT = 10.0
 FINAL_RUN_STATUSES = ("completed", "stopped", "error")
+LIVE_SERVER_KEEP_RUNNING_NOTICE = (
+    "本地服务保持运行以便查看实况/报告；如需停止请结束该 tapjury serve 进程"
+)
 
 
 class _CliError(Exception):
@@ -135,7 +141,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "通过本地 tapjury serve 实况运行：立即输出 run_id、live_url 与 report_url，"
-            "随后打印逐人进度并按报告计数返回退出码（未指定服务时自动在后台启动）"
+            "随后打印逐人进度并按报告计数返回退出码（未指定服务时自动在后台启动，"
+            "结束后保持运行以便查看实况/报告）"
         ),
     )
     run_p.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
@@ -198,6 +205,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "通过本地 tapjury serve 发起实况复测：由 --run 目录 basename 取原 run_id，"
             "立即输出新 run_id、live_url 与 report_url，随后打印逐人进度并按报告计数返回退出码"
+            "（未指定服务时自动在后台启动，结束后保持运行以便查看实况/报告）"
         ),
     )
     retest_p.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
@@ -721,6 +729,13 @@ def _check_live_runs_dir(
 
 
 def _spawn_live_server(cmd: list[str]) -> subprocess.Popen[Any]:
+    """Start a detached ``tapjury serve`` process (T-021 F-05).
+
+    The child gets its own session/process group (``start_new_session``) so
+    terminal signals (Ctrl-C/SIGHUP) or the CLI exiting do not kill it, and no
+    inherited stdio so it neither keeps the caller's pipes open nor blocks the
+    waiting caller. It is intentionally left running after a successful run.
+    """
     env = dict(os.environ)
     env.setdefault("PYTHONUNBUFFERED", "1")
     return subprocess.Popen(
@@ -731,6 +746,7 @@ def _spawn_live_server(cmd: list[str]) -> subprocess.Popen[Any]:
         stderr=subprocess.DEVNULL,
         env=env,
         start_new_session=True,
+        close_fds=True,
     )
 
 
@@ -833,32 +849,43 @@ def _ensure_live_server(
         raise _CliError(
             f"无法启动本地 tapjury serve：{type(exc).__name__}: {exc}"
         ) from None
-    deadline = time.monotonic() + SERVER_START_TIMEOUT
-    while True:
-        poll = getattr(proc, "poll", None)
-        if callable(poll):
-            try:
-                code = poll()
-            except Exception:
-                code = None
-            if code is not None:
-                raise _CliError(f"本地 tapjury serve 启动失败（退出码 {code}）：{base_url}")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        health = _live_health(
-            base_url, timeout=min(HEALTH_TIMEOUT, max(0.05, remaining))
-        )
-        if health:
-            try:
+    try:
+        deadline = time.monotonic() + SERVER_START_TIMEOUT
+        while True:
+            poll = getattr(proc, "poll", None)
+            if callable(poll):
+                try:
+                    code = poll()
+                except Exception:
+                    code = None
+                if code is not None:
+                    raise _CliError(
+                        f"本地 tapjury serve 启动失败（退出码 {code}）：{base_url}"
+                    )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            health = _live_health(
+                base_url, timeout=min(HEALTH_TIMEOUT, max(0.05, remaining))
+            )
+            if health:
                 _check_live_runs_dir(base_url, health, runs_dir_abs)
-            except _CliError:
-                _stop_live_server(proc)
-                raise
-            return proc
-        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
-    _stop_live_server(proc)
-    raise _CliError(f"本地 tapjury serve 在 {SERVER_START_TIMEOUT:g} 秒内未就绪：{base_url}")
+                return proc
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        raise _CliError(
+            f"本地 tapjury serve 在 {SERVER_START_TIMEOUT:g} 秒内未就绪：{base_url}"
+        )
+    except BaseException:
+        # Any startup failure or interruption (including KeyboardInterrupt)
+        # must not leave the freshly spawned server behind.
+        _stop_live_server(proc)
+        raise
+
+
+def _emit_live_server_epilogue(base_url: str, stream: Any) -> None:
+    """Tell the user the self-started service is intentionally left running."""
+    print(f"服务地址: {base_url.rstrip('/')}/", file=stream, flush=True)
+    print(LIVE_SERVER_KEEP_RUNNING_NOTICE, file=stream, flush=True)
 
 
 def _full_live_url(base_url: str, value: Any, fallback_path: str) -> str:
@@ -1080,6 +1107,7 @@ def _execute_live_request(
     stop_event = threading.Event()
     restore = _install_sigint_handler(stop_event)
     stream = sys.stderr if as_json else sys.stdout
+    run_created = False
     try:
         try:
             status, data = _http_json(
@@ -1097,6 +1125,7 @@ def _execute_live_request(
         run_id = run_id.strip()
         if not is_safe_run_id(run_id):
             raise _CliError(f"TapJury 服务返回了无效的 run_id：{run_id!r}")
+        run_created = True
         live_url = _full_live_url(base_url, data.get("live_url"), f"/live/{run_id}")
         report_url = _full_live_url(base_url, data.get("report_url"), f"/report/{run_id}")
         print(f"run_id: {run_id}", file=stream, flush=True)
@@ -1142,7 +1171,16 @@ def _execute_live_request(
         return exit_code
     finally:
         restore()
-        _stop_live_server(proc)
+        if proc is not None:
+            if run_created:
+                # F-05: keep the self-started service alive after the CLI
+                # exits (success, failure exit code or SIGINT) so an already
+                # opened live page can see the end state and open the report.
+                _emit_live_server_epilogue(base_url, stream)
+            else:
+                # The request failed before any run was created: stop the
+                # self-started server so it does not linger unused.
+                _stop_live_server(proc)
 
 
 # ---------------------------------------------------------------------------

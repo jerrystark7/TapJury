@@ -59,12 +59,13 @@ uv run tapjury --help
 ### `--live` 服务与输出行为
 
 - 服务基址取 `TAPJURY_SERVER_URL`，否则默认 `http://127.0.0.1:${TAPJURY_SERVER_PORT:-8790}`。
-- CLI 先 `GET /api/health`；若已有健康服务，会核对 health 返回的 `runs_dir`（服务端解析后的绝对路径）与本次 `--runs-dir`（`~` 展开并 `resolve()` 后的路径）：一致才复用；不一致、缺少 `runs_dir` 或无法比较时**不复用也不另起第二个服务**，直接以退出码 3 报错，并提示统一 `--runs-dir` 或设置 `TAPJURY_SERVER_URL` 指向匹配的服务（`--json` 时错误只写 stderr，stdout 保持为空/纯 JSON）。服务不可用时在后台以同一 `--runs-dir` 启动 `tapjury serve` 并等待最多 5 秒。运行结束后会自动关闭这个由本次命令拉起的后台服务，避免遗留进程占用端口（原本已在运行或外部设置的服务不会被关闭）。
+- CLI 先 `GET /api/health`；若已有健康服务，会核对 health 返回的 `runs_dir`（服务端解析后的绝对路径）与本次 `--runs-dir`（`~` 展开并 `resolve()` 后的路径）：一致才复用；不一致、缺少 `runs_dir` 或无法比较时**不复用也不另起第二个服务**，直接以退出码 3 报错，并提示统一 `--runs-dir` 或设置 `TAPJURY_SERVER_URL` 指向匹配的服务（`--json` 时错误只写 stderr，stdout 保持为空/纯 JSON）。服务不可用时在后台以同一 `--runs-dir` 启动 `tapjury serve` 并等待最多 5 秒；自启进程以独立会话/进程组脱离 CLI 运行（stdin/stdout/stderr 不与 CLI 共享），CLI 退出或用户中断（SIGINT）不会将其一并结束。
+- **运行结束后本地服务保持运行（T-021 F-05）**：运行成功、失败退出码 1/2/4 或用户中断后，CLI **不关闭**本次自启的 `tapjury serve`，继续为已打开的实况页与报告页提供服务，实况页结束后显示的“查看报告”可直接打开对应 `/report/<run_id>`。CLI 在结束输出中打印服务地址（默认 `http://127.0.0.1:<port>/`）与提示：“本地服务保持运行以便查看实况/报告；如需停止请结束该 tapjury serve 进程”。需要停止时请找到并结束该 `tapjury serve` 进程（例如按端口找到对应 PID 后结束，或使用 `ps` 查看命令行含 `tapjury serve` 的进程）。下次 `--live` 会先检测并复用同一 `runs_dir` 的既有健康服务，不会重复启动。若自启服务后在**启动运行之前**就失败（如计划被拒绝返回 HTTP 400 / 退出码 3），CLI 会关闭该自启服务以避免残留。原本已在运行且 `runs_dir` 匹配的外部服务保持不动，不会被终止。
 - `run --live` 读取 `--plan` 内容并 `POST /api/runs {"plan": …, "max_steps": N}`；`retest --live` 由 `--run <目录>` 的 basename 取得原 `run_id` 后 `POST /api/runs/<原 run_id>/retest {"case_id","target_version","entry","max_steps": N}`（live 每次仅支持一个 `--case`；新运行 `run_id` 由服务生成，不能配合 `--run-id`）。
 - `--max-steps`（默认 20）在 `--live` 下同样生效：CLI 侧与既有非 live 一致校验为正整数（非正数退出码 3，不联系服务）；服务端接受 1–200 的整数并透传给运行子进程。若服务端返回 400 校验错误（如 `invalid_max_steps`），CLI 按既有错误处理映射为退出码 3，且不重试。
 - 启动请求被受理（HTTP 202）后，CLI **立即**输出 `run_id`、可点击的完整 `live_url`（`{base}/live/<run_id>`）与 `report_url`（`{base}/report/<run_id>`），绝不等待运行结束。
 - 随后 CLI 轮询 `GET /api/runs/<id>`（间隔 ≤1 秒）并从 `<runs_dir>/<id>/live/events.jsonl` 打印逐人进度的一行式摘要（仅 `case_started`/`status`/`verdict`；**不打印任何模型思考或原始输出**）。
-- 运行结束后按 `GET /api/runs/<id>/report` 的 `counts` 计算退出码并打印报告路径与 URL。`--json` 摘要字段为 `run_id, run_dir, report_json, report_md, counts, exit_code, live_url, report_url`（非 live 时 `live_url`/`report_url` 为 `null`）；`--live --json` 时 stdout 只输出最终 JSON，即时信息与逐人进度写到 stderr，保持机器可读。
+- 运行结束后按 `GET /api/runs/<id>/report` 的 `counts` 计算退出码并打印报告路径与 URL。`--json` 摘要字段为 `run_id, run_dir, report_json, report_md, counts, exit_code, live_url, report_url`（非 live 时 `live_url`/`report_url` 为 `null`）；`--live --json` 时 stdout 只输出最终 JSON，即时信息、逐人进度与结束时的服务保持运行提示（服务地址与停止方式）写到 stderr，保持机器可读。
 - 不带 `--live` 的行为保持不变（直接调用 runner 与报告构建器）。
 
 ### 退出码（`run` 与 `retest`，含 `--live`）
@@ -106,6 +107,7 @@ uv run tapjury run --plan <plan.json> --runs-dir <runs_dir> --live --json
 
 - 可查看：宿主内嵌实况页（若宿主支持）或外部浏览器打开 `live_url`；终端输出逐人 `case_started` / `status` / `verdict` 一行式进度；无图形环境也可读 `--json`/`status`/报告文件。
 - 可停止：`POST /api/runs/<run_id>/stop`（body `{"case_id": null}` 停止全部，或 `{"case_id":"N-03"}` 停止单人），或执行 `uv run tapjury stop --run <runs_dir>/<run_id> [--case <case_id>]`。停止后不再发起新动作；已成立结果保留，进行中且证据不足记 BLOCKED，尚未开始记 NOT_RUN。停止/中断不是产品缺陷也不是通过。
+- 结束或中断后：若服务是本次 `--live` 自启的，本地服务会保持运行（CLI 输出服务地址与停止提示）；已打开的实况页可见结束态并显示“查看报告”，可直接打开报告。下次 `--live` 会复用同一 `runs_dir` 的既有服务；截图/实机证据仍以真实运行产物为准。
 - 非 live 的 `uv run tapjury run ...` 仍可用，但没有即时实况入口，只在结束后输出结果。
 
 若退出码为 3 或 4，先排查配置/环境/服务/报告模块问题，不要基于不存在的报告下结论。
