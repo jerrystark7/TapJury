@@ -9,7 +9,10 @@ Implements docs/contracts.md sections 9-12 and docs/contracts-live.md section 8:
   echo); ``run``/``retest`` accept ``--model-config-file`` (0600 JSON) or the
   ``TAPJURY_MODEL_CONFIG_FILE`` environment variable and inject the config
   into the non-live runner or the ``--live`` API request body without ever
-  placing credentials in command-line arguments, logs or output;
+  placing credentials in command-line arguments, logs or output; a
+  server-issued ephemeral config file (env source plus
+  ``TAPJURY_MODEL_CONFIG_EPHEMERAL=1``) is best-effort deleted in ``finally``
+  (explicit user files and stdin are never deleted);
 - ``tapjury serve`` forwards to ``tapjury.server.app.run_server`` with the
   contract defaults/exit codes;
 - ``run --live`` / ``retest --live`` ensure a healthy local service (starting
@@ -81,6 +84,7 @@ LIVE_SERVER_KEEP_RUNNING_NOTICE = (
     "本地服务保持运行以便查看实况/报告；如需停止请结束该 tapjury serve 进程"
 )
 MODEL_CONFIG_ENV = "TAPJURY_MODEL_CONFIG_FILE"
+MODEL_CONFIG_EPHEMERAL_ENV = "TAPJURY_MODEL_CONFIG_EPHEMERAL"
 MODEL_CONFIG_MAX_BYTES = 64 * 1024
 MODEL_PROVIDERS = ("deepseek", "jev")
 MODELS_TEST_EXIT_CONNECTED = 0
@@ -749,6 +753,85 @@ def _load_command_model_config(args: argparse.Namespace) -> dict[str, Any] | Non
     if normalized.get("deepseek") is None:
         raise _CliError("模型配置缺少 deepseek 配置")
     return normalized
+
+
+def _ephemeral_env_model_config_path() -> Path | None:
+    """Return the env-provided credential path only when marked ephemeral.
+
+    The server sets ``TAPJURY_MODEL_CONFIG_EPHEMERAL=1`` when it created the
+    secrets file for this child process; anything else is caller-owned.
+    """
+    if os.environ.get(MODEL_CONFIG_EPHEMERAL_ENV) != "1":
+        return None
+    env_path = os.environ.get(MODEL_CONFIG_ENV, "").strip()
+    if not env_path:
+        return None
+    return Path(env_path).expanduser()
+
+
+def _ephemeral_model_config_path(args: argparse.Namespace) -> Path | None:
+    """Path of the server-issued ephemeral model config this CLI must delete.
+
+    Only when the config source is the environment variable (no explicit
+    ``--model-config-file``, including stdin ``-``) and the spawning server
+    marked the file ephemeral. Explicit user files always win and are kept;
+    the env file is then left untouched as well.
+    """
+    if getattr(args, "model_config_file", None) is not None:
+        return None
+    return _ephemeral_env_model_config_path()
+
+
+def _ephemeral_model_config_path_from_argv(argv: list[str]) -> Path | None:
+    """Conservative fallback when argparse fails before building Namespace.
+
+    Only ``run``/``retest`` and ``models test`` read model config, and any
+    explicit ``--model-config-file`` option (including abbreviations) disables
+    cleanup so a user file/env value is never deleted by mistake.
+    """
+    if not argv:
+        return None
+    command: str | None = None
+    if argv[0] in ("run", "retest"):
+        command = argv[0]
+    elif argv[0] == "models":
+        for token in argv[1:]:
+            if token == "--":
+                break
+            if token.startswith("-"):
+                continue
+            if token == "test":
+                command = "models test"
+            break
+    if command is None:
+        return None
+    for token in argv:
+        if token == "--":
+            break
+        if token.startswith("--"):
+            name = token.split("=", 1)[0]
+            if len(name) >= 3 and "--model-config-file".startswith(name):
+                return None
+    return _ephemeral_env_model_config_path()
+
+
+def _remove_ephemeral_model_config_file(path: Path | None) -> None:
+    """Best-effort unlink of a server-issued ephemeral credential file.
+
+    ``lstat`` is used so only regular files are removed: symlinks and other
+    non-regular paths are left untouched (symlink targets are never followed).
+    Missing files and any deletion error are ignored; cleanup must not change
+    exit codes or output.
+    """
+    if path is None:
+        return
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            return
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def _build_provider_model_config(provider: str, entry: Mapping[str, Any]) -> Any:
@@ -2109,40 +2192,50 @@ def main(argv: list[str] | None = None) -> int:
     global _ACTIVE_SECRET_LITERALS
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
+    cleanup_path: Path | None = None
     try:
-        args = parser.parse_args(argv)
-    except _CliError as exc:
-        print(f"tapjury: {exc}", file=sys.stderr)
-        return 3
-    except SystemExit as exc:
-        code = exc.code
-        if code is None or code == 0:
-            return 0
-        return 3
+        try:
+            args = parser.parse_args(argv)
+        except _CliError as exc:
+            cleanup_path = _ephemeral_model_config_path_from_argv(argv)
+            print(f"tapjury: {exc}", file=sys.stderr)
+            return 3
+        except SystemExit as exc:
+            code = exc.code
+            if code is None or code == 0:
+                return 0
+            cleanup_path = _ephemeral_model_config_path_from_argv(argv)
+            return 3
 
-    command = getattr(args, "command", None)
-    if not command:
-        parser.print_help(sys.stderr)
-        return 3
+        command = getattr(args, "command", None)
+        if not command:
+            parser.print_help(sys.stderr)
+            return 3
+        if command in ("run", "retest") or (
+            command == "models" and getattr(args, "models_command", None) == "test"
+        ):
+            cleanup_path = _ephemeral_model_config_path(args)
 
-    previous_secrets = _ACTIVE_SECRET_LITERALS
-    _ACTIVE_SECRET_LITERALS = ()
-    try:
-        return _HANDLERS[command](args)
-    except _CliError as exc:
-        print(f"tapjury: {_redact_active(exc)}", file=sys.stderr)
-        return 3
-    except PlanError as exc:
-        print(f"tapjury: {_redact_active(exc)}", file=sys.stderr)
-        return 3
-    except KeyboardInterrupt:
-        print("tapjury: 已中断", file=sys.stderr)
-        return 4
-    except Exception as exc:  # noqa: BLE001 - unexpected errors map to exit code 4
-        print(
-            f"tapjury: 未预期错误：{type(exc).__name__}: {_redact_active(exc)}",
-            file=sys.stderr,
-        )
-        return 4
+        previous_secrets = _ACTIVE_SECRET_LITERALS
+        _ACTIVE_SECRET_LITERALS = ()
+        try:
+            return _HANDLERS[command](args)
+        except _CliError as exc:
+            print(f"tapjury: {_redact_active(exc)}", file=sys.stderr)
+            return 3
+        except PlanError as exc:
+            print(f"tapjury: {_redact_active(exc)}", file=sys.stderr)
+            return 3
+        except KeyboardInterrupt:
+            print("tapjury: 已中断", file=sys.stderr)
+            return 4
+        except Exception as exc:  # noqa: BLE001 - unexpected errors map to exit code 4
+            print(
+                f"tapjury: 未预期错误：{type(exc).__name__}: {_redact_active(exc)}",
+                file=sys.stderr,
+            )
+            return 4
+        finally:
+            _ACTIVE_SECRET_LITERALS = previous_secrets
     finally:
-        _ACTIVE_SECRET_LITERALS = previous_secrets
+        _remove_ephemeral_model_config_file(cleanup_path)

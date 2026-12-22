@@ -21,6 +21,7 @@ ENV_NAMES = (
     "ANTHROPIC_MODEL",
     "TAPJURY_LLM_TIMEOUT",
     "TAPJURY_MODEL_CONFIG_FILE",
+    "TAPJURY_MODEL_CONFIG_EPHEMERAL",
 )
 
 # Snapshot taken before the autouse fixture clears the LLM environment. Only

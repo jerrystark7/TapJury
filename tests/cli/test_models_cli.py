@@ -23,6 +23,8 @@ import pytest
 from cli_fakes import (
     FakeReportRecorder,
     RunnerHarness,
+    blocked_judge,
+    fail_judge,
     notes_plan_dict,
     pass_judge,
     scripted_llm,
@@ -1556,3 +1558,655 @@ def test_model_config_staging_cleanup_leaves_no_secret_temp_or_run_artifacts(
     assert config.is_file() and (config.stat().st_mode & 0o777) == 0o600
     assert sorted(p.name for p in config_dir.iterdir()) == ["cleanup.json"]
     assert not (runs_dir.parent / "secrets").exists()
+
+
+# ---------------------------------------------------------------------------
+# T-028-fix: server-issued ephemeral model config cleanup
+# ---------------------------------------------------------------------------
+
+def _set_ephemeral_env(
+    monkeypatch: pytest.MonkeyPatch,
+    path: Path,
+    *,
+    ephemeral: str | None = "1",
+) -> None:
+    monkeypatch.setenv("TAPJURY_MODEL_CONFIG_FILE", str(path))
+    if ephemeral is None:
+        monkeypatch.delenv("TAPJURY_MODEL_CONFIG_EPHEMERAL", raising=False)
+    else:
+        monkeypatch.setenv("TAPJURY_MODEL_CONFIG_EPHEMERAL", ephemeral)
+
+
+def _ephemeral_config(tmp_path: Path, *, name: str, base_url: str | None = None) -> Path:
+    deepseek: dict[str, Any] = {"api_key": ENV_SECRET, "model": "deepseek-chat"}
+    if base_url is not None:
+        deepseek["base_url"] = base_url
+    return _write_config(tmp_path, {"deepseek": deepseek}, name=name)
+
+
+def test_ephemeral_env_config_deleted_after_successful_run_and_retest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    harness.use(llm=scripted_llm(judge=pass_judge))
+    _install_fake_reports(monkeypatch)
+    runs_dir = tmp_path / "runs"
+
+    env_file = _ephemeral_config(tmp_path, name="ephemeral-run.json")
+    _set_ephemeral_env(monkeypatch, env_file)
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-ephemeral",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert harness.calls[-1]["kwargs"]["model_config"].api_key == ENV_SECRET
+    assert not env_file.exists()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+    env_retest = _ephemeral_config(tmp_path, name="ephemeral-retest.json")
+    _set_ephemeral_env(monkeypatch, env_retest)
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(runs_dir / "r-ephemeral"),
+            "--case",
+            "N-01",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-ephemeral-retest",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert harness.calls[-1]["kwargs"]["model_config"].api_key == ENV_SECRET
+    assert not env_retest.exists()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+
+def test_ephemeral_env_config_deleted_on_exit_codes_1_2_3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    _install_fake_reports(monkeypatch)
+    runs_dir = tmp_path / "runs"
+
+    failure_cases = [
+        ("exit-1", scripted_llm(judge=fail_judge), 1, "r-eph-1"),
+        ("exit-2", scripted_llm(judge=blocked_judge), 2, "r-eph-2"),
+    ]
+    for name, llm, expected_code, run_id in failure_cases:
+        harness.use(llm=llm)
+        env_file = _ephemeral_config(tmp_path, name=f"{name}.json")
+        _set_ephemeral_env(monkeypatch, env_file)
+        code = cli.main(
+            [
+                "run",
+                "--plan",
+                str(plan),
+                "--runs-dir",
+                str(runs_dir),
+                "--run-id",
+                run_id,
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == expected_code, (name, captured.err)
+        assert not env_file.exists(), name
+        _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+    # Exit 3: config file parses but lacks deepseek (CLI error path).
+    bad_env = _write_config(
+        tmp_path,
+        {
+            "jev": {
+                "api_key": JEV_SECRET,
+                "model": "jev-latest",
+                "endpoint": "http://127.0.0.1:9/jev",
+            }
+        },
+        name="exit-3.json",
+    )
+    _set_ephemeral_env(monkeypatch, bad_env)
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-eph-3",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "缺少 deepseek" in captured.err
+    assert not bad_env.exists()
+    _assert_no_secret(captured.out + captured.err, JEV_SECRET)
+
+
+def test_retest_ephemeral_env_config_deleted_on_failure_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    harness.use(llm=scripted_llm(judge=pass_judge))
+    _install_fake_reports(monkeypatch)
+    runs_dir = tmp_path / "runs"
+    assert (
+        cli.main(
+            [
+                "run",
+                "--plan",
+                str(plan),
+                "--runs-dir",
+                str(runs_dir),
+                "--run-id",
+                "r-orig",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    harness.use(llm=scripted_llm(judge=fail_judge))
+    env_file = _ephemeral_config(tmp_path, name="retest-fail.json")
+    _set_ephemeral_env(monkeypatch, env_file)
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(runs_dir / "r-orig"),
+            "--case",
+            "N-01",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-retest-fail",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 1, captured.err
+    assert not env_file.exists()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+    assert isinstance(json.loads(captured.out), dict)
+
+
+def test_ephemeral_env_config_deleted_on_exit_4_and_interrupts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    runs_dir = tmp_path / "runs"
+    _install_fake_reports(monkeypatch)
+
+    def exploding(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("runner exploded")
+
+    monkeypatch.setattr(cli, "_call_run_plan", exploding)
+    env_file = _ephemeral_config(tmp_path, name="exit-4.json")
+    _set_ephemeral_env(monkeypatch, env_file)
+    code = cli.main(
+        ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--run-id", "r-e4"]
+    )
+    captured = capsys.readouterr()
+    assert code == 4
+    assert not env_file.exists()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_call_run_plan", interrupted)
+    env_kb = _ephemeral_config(tmp_path, name="interrupt-run.json")
+    _set_ephemeral_env(monkeypatch, env_kb)
+    code = cli.main(
+        ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--run-id", "r-kb"]
+    )
+    captured = capsys.readouterr()
+    assert code == 4
+    assert not env_kb.exists()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+    # KeyboardInterrupt escaping a handler reaches main's KeyboardInterrupt path.
+    import tapjury.core.models as models_module
+
+    def interrupted_connection(kind: str, config: dict[str, Any]) -> dict[str, Any]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(models_module, "test_connection", interrupted_connection)
+    env_models_kb = _ephemeral_config(tmp_path, name="interrupt-models.json")
+    _set_ephemeral_env(monkeypatch, env_models_kb)
+    code = cli.main(["models", "test", "--kind", "deepseek", "--json"])
+    captured = capsys.readouterr()
+    assert code == 4
+    assert not env_models_kb.exists()
+    assert captured.out == ""
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+
+def test_live_ephemeral_env_config_deleted_after_run_retest_and_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, _base, runs_dir = live_stub
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    live_base_url = "http://127.0.0.1:9/anthropic"
+
+    env_run = _ephemeral_config(
+        tmp_path, name="ephemeral-live-run.json", base_url=live_base_url
+    )
+    _set_ephemeral_env(monkeypatch, env_run)
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert not env_run.exists()
+    sent = state.plan_requests[-1]["model_config"]
+    assert sent["deepseek"]["api_key"] == ENV_SECRET
+    assert sent["deepseek"]["model"] == "deepseek-chat"
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+    for entry in state.request_paths:
+        _assert_no_secret(entry, ENV_SECRET)
+
+    original_dir = runs_dir / "r-orig"
+    original_dir.mkdir(parents=True, exist_ok=True)
+    env_retest = _ephemeral_config(
+        tmp_path, name="ephemeral-live-retest.json", base_url=live_base_url
+    )
+    _set_ephemeral_env(monkeypatch, env_retest)
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(original_dir),
+            "--case",
+            "N-03",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert not env_retest.exists()
+    retest_body = state.retest_requests[-1][1]
+    assert retest_body["model_config"]["deepseek"]["api_key"] == ENV_SECRET
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+    # Live request failure (exit 3) still cleans up the ephemeral file.
+    state.create_status = 400
+    state.create_body = {"error": "bad model config", "code": "invalid_model_config"}
+    env_err = _ephemeral_config(
+        tmp_path, name="ephemeral-live-err.json", base_url=live_base_url
+    )
+    _set_ephemeral_env(monkeypatch, env_err)
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert not env_err.exists()
+    assert captured.out == ""
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+
+def test_models_test_ephemeral_env_deleted_on_success_and_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, base = provider_stub
+
+    env_ok = _ephemeral_config(
+        tmp_path, name="models-ok.json", base_url=f"{base}/connected"
+    )
+    _set_ephemeral_env(monkeypatch, env_ok)
+    code = cli.main(["models", "test", "--kind", "deepseek", "--json"])
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert state.requests[-1]["authorization"] == f"Bearer {ENV_SECRET}"
+    assert not env_ok.exists()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+    env_auth = _write_config(
+        tmp_path,
+        {
+            "deepseek": {
+                "api_key": SECRET_2,
+                "model": "deepseek-chat",
+                "base_url": f"{base}/auth",
+            }
+        },
+        name="models-auth.json",
+    )
+    _set_ephemeral_env(monkeypatch, env_auth)
+    code = cli.main(["models", "test", "--kind", "deepseek", "--json"])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert not env_auth.exists()
+    _assert_no_secret(captured.out + captured.err, SECRET_2)
+
+    env_missing_cfg = _write_config(
+        tmp_path,
+        {
+            "jev": {
+                "api_key": JEV_SECRET,
+                "model": "jev-latest",
+                "endpoint": f"{base}/okjev",
+            }
+        },
+        name="models-missing.json",
+    )
+    _set_ephemeral_env(monkeypatch, env_missing_cfg)
+    code = cli.main(["models", "test", "--kind", "deepseek", "--json"])
+    captured = capsys.readouterr()
+    assert code == 3
+    assert not env_missing_cfg.exists()
+    _assert_no_secret(captured.out + captured.err, JEV_SECRET)
+
+
+def test_explicit_model_config_file_kept_and_env_not_deleted_even_with_ephemeral(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, base = provider_stub
+    env_file = _write_config(
+        tmp_path,
+        {
+            "deepseek": {
+                "api_key": ENV_SECRET,
+                "model": "deepseek-chat",
+                "base_url": f"{base}/connected",
+            }
+        },
+        name="env-ephemeral.json",
+    )
+    explicit = _write_config(
+        tmp_path,
+        {
+            "deepseek": {
+                "api_key": SECRET,
+                "model": "deepseek-chat",
+                "base_url": f"{base}/connected",
+            }
+        },
+        name="explicit.json",
+    )
+    monkeypatch.setenv("TAPJURY_MODEL_CONFIG_FILE", str(env_file))
+    monkeypatch.setenv("TAPJURY_MODEL_CONFIG_EPHEMERAL", "1")
+
+    code = cli.main(
+        [
+            "models",
+            "test",
+            "--kind",
+            "deepseek",
+            "--model-config-file",
+            str(explicit),
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert state.requests[-1]["authorization"] == f"Bearer {SECRET}"
+    assert explicit.is_file() and env_file.is_file()
+    _assert_no_secret(captured.out + captured.err, SECRET, ENV_SECRET)
+
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    harness.use(llm=scripted_llm(judge=pass_judge))
+    _install_fake_reports(monkeypatch)
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(tmp_path / "runs"),
+            "--run-id",
+            "r-explicit-ephemeral",
+            "--model-config-file",
+            str(explicit),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert explicit.is_file() and env_file.is_file()
+    assert harness.calls[-1]["kwargs"]["model_config"].api_key == SECRET
+    _assert_no_secret(captured.out + captured.err, SECRET, ENV_SECRET)
+
+    # Explicit "-" (stdin) wins over env; the env ephemeral file is not deleted.
+    stdin_payload = json.dumps(
+        {
+            "deepseek": {
+                "api_key": STDIN_SECRET,
+                "model": "deepseek-chat",
+                "base_url": f"{base}/connected",
+            }
+        }
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO(stdin_payload))
+    code = cli.main(
+        ["models", "test", "--kind", "deepseek", "--model-config-file", "-", "--json"]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert state.requests[-1]["authorization"] == f"Bearer {STDIN_SECRET}"
+    assert env_file.is_file()
+    _assert_no_secret(captured.out + captured.err, SECRET, ENV_SECRET, STDIN_SECRET)
+
+
+@pytest.mark.parametrize("ephemeral", [None, "0", "true"])
+def test_env_model_config_file_kept_without_ephemeral_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_stub,
+    capsys: pytest.CaptureFixture[str],
+    ephemeral: str | None,
+) -> None:
+    state, base = provider_stub
+    env_file = _write_config(
+        tmp_path,
+        {
+            "deepseek": {
+                "api_key": ENV_SECRET,
+                "model": "deepseek-chat",
+                "base_url": f"{base}/connected",
+            }
+        },
+        name=f"keep-{ephemeral}.json",
+    )
+    _set_ephemeral_env(monkeypatch, env_file, ephemeral=ephemeral)
+    code = cli.main(["models", "test", "--kind", "deepseek", "--json"])
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert state.requests[-1]["authorization"] == f"Bearer {ENV_SECRET}"
+    assert env_file.is_file()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    harness.use(llm=scripted_llm(judge=pass_judge))
+    _install_fake_reports(monkeypatch)
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(tmp_path / "runs"),
+            "--run-id",
+            f"r-keep-{ephemeral}",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert env_file.is_file()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+
+def test_ephemeral_env_missing_bad_json_and_non_regular_cleanup_is_silent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    runs_dir = tmp_path / "runs"
+
+    missing = tmp_path / "missing-ephemeral.json"
+    _set_ephemeral_env(monkeypatch, missing)
+    code = cli.main(
+        ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--run-id", "r-miss"]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "不存在" in captured.err
+    assert "Traceback" not in captured.err
+
+    bad_json = _write_config(
+        tmp_path,
+        None,
+        raw=f'{{"deepseek": {{"api_key": "{BROKEN_SECRET}"',
+        name="bad-ephemeral.json",
+    )
+    _set_ephemeral_env(monkeypatch, bad_json)
+    code = cli.main(
+        ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--run-id", "r-bad"]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "不是有效 JSON" in captured.err
+    assert not bad_json.exists()
+    _assert_no_secret(captured.out + captured.err, BROKEN_SECRET)
+
+    directory = tmp_path / "ephemeral-dir"
+    directory.mkdir()
+    _set_ephemeral_env(monkeypatch, directory)
+    code = cli.main(
+        ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--run-id", "r-dir"]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "不是普通文件" in captured.err
+    assert directory.is_dir()
+
+
+def test_ephemeral_cleanup_failure_keeps_exit_code_and_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _state, base = provider_stub
+    env_file = _ephemeral_config(
+        tmp_path, name="cleanup-fail.json", base_url=f"{base}/connected"
+    )
+    _set_ephemeral_env(monkeypatch, env_file)
+    real_unlink = os.unlink
+
+    def failing_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == env_file:
+            raise PermissionError("simulated cleanup failure")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", failing_unlink)
+    code = cli.main(["models", "test", "--kind", "deepseek", "--json"])
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    payload = json.loads(captured.out)
+    assert payload["kind"] == "deepseek"
+    assert payload["ok"] is True
+    assert payload["status"] == "connected"
+    assert captured.err == ""
+    assert env_file.is_file()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+
+def test_ephemeral_env_symlink_target_not_deleted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, base = provider_stub
+    target = _ephemeral_config(
+        tmp_path, name="user-target.json", base_url=f"{base}/connected"
+    )
+    link = tmp_path / "ephemeral-link.json"
+    link.symlink_to(target)
+    monkeypatch.setenv("TAPJURY_MODEL_CONFIG_FILE", str(link))
+    monkeypatch.setenv("TAPJURY_MODEL_CONFIG_EPHEMERAL", "1")
+
+    code = cli.main(["models", "test", "--kind", "deepseek", "--json"])
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert state.requests[-1]["authorization"] == f"Bearer {ENV_SECRET}"
+    # Cleanup never follows or removes symlinks; the user target stays intact.
+    assert target.is_file()
+    assert link.is_symlink()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)
+
+
+def test_ephemeral_cleanup_covers_argparse_usage_error_exit_3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env_file = _ephemeral_config(tmp_path, name="argparse-error.json")
+    _set_ephemeral_env(monkeypatch, env_file)
+    # Missing required --plan: argparse rejects before Namespace exists.
+    code = cli.main(["run"])
+    captured = capsys.readouterr()
+    assert code == 3
+    assert not env_file.exists()
+    _assert_no_secret(captured.out + captured.err, ENV_SECRET)

@@ -123,7 +123,7 @@ uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <
 ```
 
    - 配置来源优先级：`--model-config-file PATH` > 环境变量 `TAPJURY_MODEL_CONFIG_FILE` > `models test` 的 stdin JSON。两者同时存在时显式参数优先。`run/retest` 不读 stdin，未提供文件/环境变量时保持原有行为（继续使用现有环境回退）。
-   - 服务端子进程场景（T-026）通过 `TAPJURY_MODEL_CONFIG_FILE=<0600 路径>` 传递，CLI/runner 读取后用于该次运行的 planner/LLM 调用；密钥绝不进入命令行参数、日志、输出或运行工件。
+   - 服务端子进程场景（T-026）通过 `TAPJURY_MODEL_CONFIG_FILE=<0600 路径>` 传递，CLI/runner 读取后用于该次运行的 planner/LLM 调用；密钥绝不进入命令行参数、日志、输出或运行工件。服务端同时标记 `TAPJURY_MODEL_CONFIG_EPHEMERAL=1` 时，该临时凭据文件由 CLI 用毕在 `finally` 中尽力删除（覆盖退出码 0/1/2/3/4、异常与中断；仅删普通文件，不跟随符号链接）；用户显式 `--model-config-file` 提供的文件、stdin 以及无该标记的环境变量文件永不删除（显式参数优先时 env 文件也不删除）。
    - 非 live：配置作为 `model_config=` 注入 `run_plan`（核心创建显式凭据客户端，不读 `TAPJURY_LLM_*` 环境变量）；`--live`：`--model-config-file` 的配置按契约 v3 §3 形状 `{"deepseek":{...},"jev":{...}|null}` 放进 `POST /api/runs` / `POST /api/runs/<id>/retest` 请求体。
    - 文件缺失、权限过宽（非 0600）、非法 JSON、格式无效或缺少 deepseek 配置时拒绝并退出码 3，且不把文件内容写入日志/错误。
 4. **`models test` 退出码**：`0` = `connected`；`3` = `missing_config` 或配置/用法错误；`2` = 其他未连接状态（`auth_failed` / `insufficient_balance` / `rate_limited` / `timeout` / `incompatible` / `error`）。`--json` 仅输出脱敏 JSON（`kind/ok/status/message/http_status/latency_ms`），非 JSON 输出人类可读摘要；均不含密钥，不自动重试。
