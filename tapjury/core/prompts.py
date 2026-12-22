@@ -1,0 +1,286 @@
+"""Operator (actor) and judge prompt renderers for TapJury core.
+
+Information isolation is a hard rule (docs/contracts.md sections 2 and 6):
+
+- The operator only sees its own persona/name, natural-language goal,
+  preconditions, the current real interface (text + element table), and its own
+  history.  Acceptance criteria, required evidence checkpoints, target version,
+  target name, reports, source code and defect hints are never rendered.
+- The judge only sees the acceptance criteria, ``evidence_required`` checkpoints,
+  the trajectory, and the operator's ending state.  Persona, goal,
+  preconditions, target metadata and case titles are never rendered.
+
+Everything rendered is passed through ``redact_text`` with the plan's extra
+redaction literals before it can reach a model.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Iterable, Sequence
+
+from tapjury.shared.executor import Observation
+from tapjury.shared.models import Case, UserProfile
+from tapjury.shared.redact import redact_text
+
+OPERATOR_SYSTEM_PROMPT = """你是一名真实的产品使用者，正在真实界面上完成一项任务。
+你只能依据下面给出的【当前真实界面】和【你的历史】决定下一步，不要臆测界面之外的信息。
+
+可用动作（每次只选一个）：
+- click：点击元素，{"type":"click","target":"e1"}
+- fill：整体替换输入框内容，{"type":"fill","target":"e1","text":"要输入的文字"}
+- select：选择下拉项，{"type":"select","target":"e1","value":"选项值"}
+- press_key：按键，{"type":"press_key","key":"Enter"}
+- wait：短暂等待并观察，{"type":"wait"}
+- open_app：重新打开应用，{"type":"open_app"}
+- close_app：关闭应用，{"type":"close_app"}
+- done：你认为目标已完成或不再继续，{"type":"done","summary":"简短说明"}
+- blocked：你无法继续，{"type":"blocked","reason":"原因"}
+
+规则：
+1. target 必须是【当前真实界面】元素表中存在的元素 id（如 e1）；界面变化后旧编号失效。
+2. 只能依据当前真实界面和自己的历史行动，不要编造未看到的内容或结果。
+3. 不确定时可以继续观察、点击可见入口或使用 wait；按真实用户的方式自然地完成任务。
+4. 只输出一个 JSON 对象，不要输出其它文字、代码块标记或解释：
+{"thought":"简短想法","action":{"type":"...", ...}}
+"""
+
+JUDGE_SYSTEM_PROMPT = """你是独立的验收判定器。你只能依据给出的验收判据、必须引用的证据检查点、完整轨迹和操作者结束状态作出判断，不得臆测。
+操作者自述“完成”不能作为通过依据；必须基于轨迹中真实观察到的界面证据独立判断。
+
+只输出一个 JSON 对象，不要输出其它文字或代码块标记：
+{"verdict":"PASS|FAIL|BLOCKED","reason":"…","evidence":[{"checkpoint":"<检查点 id>","step":<整数步>,"summary":"…"}],"missing":["…"],"issue":null,"ux_findings":[{"title":"…","detail":"…","step":<整数步>}]}
+
+规则：
+1. verdict 只能是 PASS、FAIL 或 BLOCKED。
+2. PASS 和 FAIL 必须为每个必须检查点都在 evidence 中引用至少一条证据：checkpoint 为检查点 id，step 必须是轨迹里存在观察记录的整数步，summary 非空。
+3. FAIL 时 issue 必填，包含 category（data_loss|functional|ux）、signature（稳定短语）、title、impact、expected、actual、fix_goal。
+4. 无法可靠判断或证据不足时给 BLOCKED，并在 missing 中说明缺什么（不能为空）。
+5. ux_findings 可记录体验问题，不改变 verdict。
+"""
+
+
+def _r(value: Any, literals: Sequence[str]) -> str:
+    return redact_text("" if value is None else str(value), literals)
+
+
+def _action_json(action: dict[str, Any], literals: Sequence[str]) -> str:
+    try:
+        raw = json.dumps(action or {}, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        raw = str(action)
+    return _r(raw, literals)
+
+
+def _render_history(history: Sequence[dict[str, Any]], literals: Sequence[str]) -> str:
+    if not history:
+        return "（还没有动作记录）"
+    lines: list[str] = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        step = entry.get("step")
+        ok = entry.get("ok")
+        if ok is True:
+            outcome = "动作被接受"
+        elif ok is False:
+            outcome = "动作未被执行/失败"
+        else:
+            outcome = "结果未知"
+        lines.append(f"- 第 {step} 步")
+        lines.append(f"  想法：{_r(entry.get('thought', ''), literals)}")
+        lines.append(f"  动作：{_action_json(entry.get('action') or {}, literals)}")
+        lines.append(f"  结果：{outcome}")
+        error = entry.get("error")
+        if error:
+            lines.append(f"  错误：{_r(error, literals)}")
+        observation = entry.get("observation")
+        if observation:
+            lines.append(f"  当时观察：{_r(observation, literals)}")
+    return "\n".join(lines)
+
+
+def _render_elements(observation: Observation, literals: Sequence[str]) -> str:
+    if not observation.elements:
+        return "（无可交互元素）"
+    lines: list[str] = []
+    for element in observation.elements:
+        value = f" | value={_r(element.value, literals)}" if element.value else ""
+        lines.append(
+            f"- {_r(element.id, literals)} | {_r(element.role, literals)} | "
+            f"{_r(element.name, literals)}{value}"
+        )
+    return "\n".join(lines)
+
+
+def render_operator_user_content(
+    case: Case,
+    user: UserProfile,
+    observation: Observation,
+    history: Sequence[dict[str, Any]],
+    *,
+    redact_literals: Iterable[str] = (),
+) -> str:
+    """Render everything the operating AI user may see for this turn.
+
+    Strictly only user.name, user.persona, case.goal, case.preconditions, the
+    current observation and the operator's own history are read here.
+    """
+    literals = tuple(str(item) for item in redact_literals if str(item))
+    if observation.app_state == "closed":
+        interface_hint = "（应用当前已关闭，界面为空；如需继续可从原入口重新打开）"
+    else:
+        interface_hint = ""
+    lines = [
+        "【你的角色】",
+        f"称呼：{_r(user.name, literals)}",
+        f"性格与习惯：{_r(user.persona, literals)}",
+        "",
+        "【你的目标】",
+        _r(case.goal, literals),
+        "",
+        "【前置资料】",
+        _r(case.preconditions, literals),
+        "",
+        "【你的历史】",
+        _render_history(history, literals),
+        "",
+        "【当前真实界面】",
+        f"step: {_r(observation.step, literals)}",
+        f"app_state: {_r(observation.app_state, literals)}",
+        f"title: {_r(observation.title, literals)}",
+        f"url: {_r(observation.url, literals)}",
+        f"可见文本：\n{_r(observation.text, literals) or '（无可见文本）'}",
+        f"可交互元素：\n{_render_elements(observation, literals)}",
+    ]
+    if interface_hint:
+        lines.append(interface_hint)
+    lines.extend(
+        [
+            "",
+            '请决定下一步，只输出 JSON：{"thought":"…","action":{"type":"…", …}}',
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_operator_request(
+    case: Case,
+    user: UserProfile,
+    observation: Observation,
+    history: Sequence[dict[str, Any]],
+    *,
+    redact_literals: Iterable[str] = (),
+) -> tuple[str, list[dict[str, str]]]:
+    literals = tuple(str(item) for item in redact_literals if str(item))
+    content = render_operator_user_content(
+        case, user, observation, history, redact_literals=literals
+    )
+    system = redact_text(OPERATOR_SYSTEM_PROMPT, literals)
+    return system, [{"role": "user", "content": content}]
+
+
+def _render_trace(trace_events: Sequence[dict[str, Any]], literals: Sequence[str]) -> str:
+    lines: list[str] = []
+    for event in trace_events:
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("kind")
+        step = event.get("step")
+        if kind == "observation":
+            screenshot = event.get("screenshot")
+            screenshot_text = (
+                _r(screenshot, literals) if isinstance(screenshot, str) else "null"
+            )
+            lines.append(
+                f"step {step} 观察: app_state={_r(event.get('app_state', ''), literals)}; "
+                f"title={_r(event.get('title', ''), literals)}; "
+                f"url={_r(event.get('url', ''), literals)}; "
+                f"screenshot={screenshot_text}; "
+                f"text={_r(event.get('text', ''), literals)}; "
+                f"elements={_action_json({'elements': event.get('elements') or []}, literals)}"
+            )
+        elif kind == "decision":
+            lines.append(
+                f"step {step} 决策(attempt {event.get('attempt')}): "
+                f"thought={_r(event.get('thought', ''), literals)}; "
+                f"action={_action_json(event.get('action') or {}, literals)}"
+            )
+        elif kind == "action":
+            error = event.get("error")
+            error_text = _r(error, literals) if error is not None else "null"
+            lines.append(
+                f"step {step} 动作: action={_action_json(event.get('action') or {}, literals)}; "
+                f"ok={event.get('ok')}; error={error_text}"
+            )
+        elif kind == "event":
+            lines.append(
+                f"step {step} 事件: {_r(event.get('event', ''), literals)}; "
+                f"detail={_r(event.get('detail', ''), literals)}"
+            )
+    return "\n".join(lines) if lines else "（没有轨迹事件）"
+
+
+def render_judge_user_content(
+    case: Case,
+    trace_events: Sequence[dict[str, Any]],
+    *,
+    finish_reason: str,
+    operator_summary: str,
+    redact_literals: Iterable[str] = (),
+    correction: str | None = None,
+) -> str:
+    """Render the judge's only input: acceptance, checkpoints, trace, ending."""
+    literals = tuple(str(item) for item in redact_literals if str(item))
+    checkpoints = "\n".join(
+        f"- {_r(cp.id, literals)}: {_r(cp.when, literals)}"
+        for cp in case.evidence_required
+    )
+    lines = [
+        "【验收判据】",
+        f"pass_when: {_r(case.acceptance.pass_when, literals)}",
+        f"fail_when: {_r(case.acceptance.fail_when, literals)}",
+        f"blocked_when: {_r(case.acceptance.blocked_when, literals)}",
+        "",
+        "【必须引用的证据检查点】",
+        checkpoints or "（无）",
+        "",
+        "【操作者结束状态】",
+        f"finish_reason: {_r(finish_reason, literals)}",
+        f"summary: {_r(operator_summary, literals)}",
+        "",
+        "【完整轨迹】",
+        _render_trace(trace_events, literals),
+    ]
+    if correction:
+        lines.extend(
+            [
+                "",
+                f"上一次输出无效：{_r(correction, literals)}",
+                "请只输出符合要求的 JSON 对象。",
+            ]
+        )
+    lines.append("")
+    lines.append("请给出独立判定，只输出 JSON 对象。")
+    return "\n".join(lines)
+
+
+def build_judge_request(
+    case: Case,
+    trace_events: Sequence[dict[str, Any]],
+    *,
+    finish_reason: str,
+    operator_summary: str,
+    redact_literals: Iterable[str] = (),
+    correction: str | None = None,
+) -> tuple[str, list[dict[str, str]]]:
+    literals = tuple(str(item) for item in redact_literals if str(item))
+    content = render_judge_user_content(
+        case,
+        trace_events,
+        finish_reason=finish_reason,
+        operator_summary=operator_summary,
+        redact_literals=literals,
+        correction=correction,
+    )
+    system = redact_text(JUDGE_SYSTEM_PROMPT, literals)
+    return system, [{"role": "user", "content": content}]
