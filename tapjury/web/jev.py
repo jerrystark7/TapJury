@@ -558,6 +558,98 @@ def call_text_model(
     }
 
 
+def probe_connection(
+    api_key: str,
+    model: str = DEFAULT_JEV_MODEL,
+    endpoint: str = DEFAULT_JEV_ENDPOINT,
+    timeout: float = 10.0,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Probe the TypeSafe System One endpoint with a minimal real request.
+
+    Returns a plain dict (never raises) with keys ``status``,
+    ``message``, ``http_status`` and ``latency_ms``. ``status`` is one of
+    ``connected``, ``auth_failed``, ``insufficient_balance``, ``rate_limited``,
+    ``timeout``, ``incompatible`` or ``error``. Redirects are refused, the
+    request timeout is capped at 10 seconds, and messages never contain the
+    API key. A 200 response is ``connected`` only when its ``answers`` object
+    passes the upstream ``validate_choice`` rules for the probe's
+    ``{DONE, BLOCKED}`` operation criteria.
+    """
+    started = time.perf_counter()
+
+    def result(status: str, message: str, http_status: int | None = None) -> dict[str, Any]:
+        return {
+            "status": status,
+            "message": message,
+            "http_status": http_status,
+            "latency_ms": int(round((time.perf_counter() - started) * 1000)),
+        }
+
+    try:
+        timeout_s = float(timeout)
+    except (TypeError, ValueError):
+        timeout_s = 10.0
+    if timeout_s <= 0:
+        timeout_s = 10.0
+    timeout_s = min(timeout_s, 10.0)
+    key = str(api_key or "").strip()
+    if not key:
+        return result("error", "Jev 未配置：缺少 API Key；未发起连接探测。")
+    model_name = str(model or "").strip() or DEFAULT_JEV_MODEL
+    endpoint_url = str(endpoint or "").strip() or DEFAULT_JEV_ENDPOINT
+    body = {
+        "model": model_name,
+        "state": {
+            "page": {"url": "about:blank", "title": "", "text": ""},
+            "elements": [],
+            "recent_actions": [],
+        },
+        "questions": {
+            "operation": {
+                "type": "choice",
+                "criteria": {
+                    "DONE": "The connection probe is complete.",
+                    "BLOCKED": "No supported operation can progress.",
+                },
+                "instructions": {
+                    "goal": "TapJury connection probe with no page or elements. Return DONE.",
+                    "rules": NEXT_ACTION,
+                },
+            }
+        },
+    }
+    try:
+        response = _post_json(endpoint_url, key, body, timeout_s, sleep)
+        answers = response.get("answers")
+        if not isinstance(answers, dict):
+            raise JevProtocolError("Invalid Jev response (missing answers); no action executed.")
+        validate_choice(answers.get("operation"), ("DONE", "BLOCKED"))
+        model_field = response.get("model")
+        if model_field is not None and (not isinstance(model_field, str) or not model_field):
+            raise JevProtocolError("Invalid Jev response (invalid model field); no action executed.")
+        return result("connected", f"Jev 连接成功（模型 {model_name}）。")
+    except JevHTTPError as exc:
+        status = exc.status if exc.status in {
+            "auth_failed",
+            "insufficient_balance",
+            "rate_limited",
+            "incompatible",
+            "error",
+        } else "error"
+        return result(status, str(exc) or "Jev 服务请求失败；未执行任何动作。", exc.http_status)
+    except JevConnectionError as exc:
+        status = "timeout" if exc.status == "timeout" else "error"
+        return result(status, str(exc) or "Jev 模型连接失败；未执行任何动作。")
+    except JevProtocolError as exc:
+        return result("incompatible", str(exc) or "Invalid Jev response; no action executed.")
+    except JevError as exc:
+        return result("error", str(exc) or "Jev 连接探测失败；未执行任何动作。")
+    except Exception:
+        return result("error", "Jev 连接探测失败；未执行任何动作。")
+
+
 class JevActionSelector:
     """Select one local TapJury Action using the official TypeSafe/Jev protocol."""
 

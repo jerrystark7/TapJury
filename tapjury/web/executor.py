@@ -141,6 +141,7 @@ import json
 import math
 import os
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -160,6 +161,7 @@ from tapjury.shared.executor import Action, ActionResult, Element, Observation
 from tapjury.shared.models import LOCAL_HOSTS, Case, Target, UserProfile, is_safe_identifier
 from tapjury.shared.paths import RunPaths, utc_now
 from tapjury.shared.redact import redact_text
+from tapjury.shared import safety as _shared_safety
 from tapjury.shared.safety import match_irreversible
 
 DEFAULT_MACOS_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -467,6 +469,15 @@ def _ease_in_out_cubic(t: float) -> float:
     return 1.0 - ((-2.0 * t + 2.0) ** 3) / 2.0
 
 
+def resolve_public_host(hostname: str, getaddrinfo: Any = None) -> bool:
+    """Runtime DNS guard hook (T-032 V-03); delegates to ``shared.safety``.
+
+    Kept as a module-level wrapper so tests can monkeypatch either this seam or
+    ``tapjury.shared.safety.resolve_public_host`` / ``socket.getaddrinfo``.
+    """
+    return bool(_shared_safety.resolve_public_host(hostname, getaddrinfo=getaddrinfo))
+
+
 def _load_plan_safety(run_dir: Path) -> dict[str, Any]:
     """Read ``safety`` from ``<run_dir>/plan.json``; missing/broken -> ``{}``."""
     try:
@@ -491,6 +502,11 @@ def _load_extra_irreversible_patterns(run_dir: Path) -> tuple[str, ...]:
     return tuple(
         item.strip() for item in patterns if isinstance(item, str) and item.strip()
     )
+
+
+def _load_require_public_ips(run_dir: Path) -> bool:
+    """Read ``safety.require_public_ips`` (T-032 V-03); missing/broken -> False."""
+    return _load_plan_safety(run_dir).get("require_public_ips") is True
 
 
 def _load_allowed_origins(run_dir: Path) -> tuple[str, ...]:
@@ -551,6 +567,7 @@ class WebSession:
         allowed.update(_load_allowed_origins(self._run_dir))
         self._allowed_origins = frozenset(allowed)
         self._allow_remote = bool(_load_plan_safety(self._run_dir).get("allow_remote", False))
+        self._require_public_ips = _load_require_public_ips(self._run_dir)
         self._redact_literals = _load_redact_literals(self._run_dir)
         self._blocked_requests: list[str] = []
         self._blocked_navigations: list[str] = []
@@ -700,13 +717,40 @@ class WebSession:
             except PlaywrightError:
                 return
 
+    def _host_is_public(self, hostname: str | None) -> bool:
+        """Resolve a request hostname at runtime and require public unicast (V-03).
+
+        Called for every allowed http(s)/ws(s) request and redirect hop when
+        the plan sets ``safety.require_public_ips``; there is deliberately no
+        positive DNS cache so a rebinding answer cannot be reused.
+        """
+        host = (hostname or "").strip()
+        if not host:
+            return False
+        try:
+            return bool(resolve_public_host(host, getaddrinfo=socket.getaddrinfo))
+        except Exception:
+            return False
+
+    def _request_host_allowed(self, url: str) -> bool:
+        """Public-IP runtime check for http(s)/ws(s) URLs when required."""
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            host = None
+        return self._host_is_public(host)
+
     def _ws_origin_allowed(self, url: str) -> bool:
         origin = _web_socket_origin(url)
-        return bool(
+        if not (
             origin is not None
             and origin in self._allowed_origins
             and (self._allow_remote or _is_loopback_origin(origin))
-        )
+        ):
+            return False
+        if self._require_public_ips and not self._request_host_allowed(url):
+            return False
+        return True
 
     def _on_web_socket(self, ws_route: Any) -> None:
         try:
@@ -736,11 +780,15 @@ class WebSession:
 
     def _http_origin_allowed(self, url: str) -> bool:
         origin = _origin_of(url)
-        return bool(
+        if not (
             origin is not None
             and origin in self._allowed_origins
             and (self._allow_remote or _is_loopback_origin(origin))
-        )
+        ):
+            return False
+        if self._require_public_ips and not self._request_host_allowed(url):
+            return False
+        return True
 
     def _is_main_frame_request(self, params: dict[str, Any]) -> bool:
         try:

@@ -130,6 +130,13 @@
     `about:`、`data:`、`blob:`；其他非 http(s) scheme（`ftp:`、`file:`、
     `chrome-extension:` 等）一律拦截。`service_workers="block"` 关闭 Service
     Worker，避免其请求绕过页面级拦截。
+  - **运行时公网 IP 复验（T-033 / V-03）**：当 `<run_dir>/plan.json` 的
+    `safety.require_public_ips: true` 时，在上述 HTTP/CDP Fetch（主页、每跳 3xx、
+    子资源、OOPIF/worker 子 target）与 WebSocket 放行前，每次请求都调用
+    `tapjury.shared.safety.resolve_public_host(host, getaddrinfo=socket.getaddrinfo)`
+    重新解析并拒绝任何非公网单播地址（含解析失败/重绑定）；阻断记入
+    `blocked_requests`（顶层为 blocked navigation），WS 以 code 1008 关闭。
+    `start_session` / `open_app` 入口导航同样经过守卫；缺省/False 行为不变。
   - **WebSocket（`context.route_web_socket`）**：`ws://` 映射 `http://`、
     `wss://` 映射 `https://` 后套用同一 allow-list 与回环/`allow_remote`
     规则；允许的连接 `connect_to_server()` 正常建立，越界连接不连接服务端并以
@@ -193,6 +200,11 @@
   模型选择映射为本地 `Action`（`click/fill/select/wait/done/blocked`），由
   `WebSession.act` 在本会话真实 Chrome 中复验命中并执行。`select` 选项需调用方
   提供已观察的 `options` 映射。
+- `probe_connection(api_key, model="jev-latest", endpoint=DEFAULT, timeout=10.0)`
+  提供与真实调用一致的 System One 最小单请求连接探测（供 TJCore `test_connection("jev")`
+  调用）：返回 `{status, message, http_status, latency_ms}`，不抛异常、不跟随重定向、
+  超时上限 10s，200 响应须通过 `validate_choice`（`{DONE, BLOCKED}`）才判
+  `connected`，消息不含 API Key。
 - 真实 Jev 调用测试默认 skip（`真实调用未实测，缺凭据`）；仅当
   `TAPJURY_LIVE_TESTS=1` 且设置 `JEV_API_KEY` 时运行。完整核对结论、实测数据与
   残余边界见 `docs/web/cursor-and-jev.md`。

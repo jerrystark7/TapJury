@@ -39,6 +39,7 @@ from tapjury.web.jev import (
     build_jev_request,
     call_text_model,
     field_context,
+    probe_connection,
     validate_choice,
 )
 
@@ -960,6 +961,194 @@ def test_jev_selector_uses_env_text_config_when_provider_absent():
         assert server.requests[1]["path"] == "/v1/chat/completions"
         assert SECRET not in str(decision)
         assert TEXT_SECRET not in str(decision)
+
+
+# ---------------------------------------------------------------------------
+# probe_connection (minimal TypeSafe System One probe for TJCore T-034)
+# ---------------------------------------------------------------------------
+
+
+def test_probe_connection_valid_200_connected():
+    with stub_server() as server:
+        response = {
+            "answers": {
+                "operation": choice_answer("DONE", ["DONE", "BLOCKED"]),
+            },
+            "model": "jev-latest",
+            "usage": {"input_tokens": 1},
+        }
+        server.reset(script=[{"status": 200, "body": response}])
+        result = probe_connection(
+            SECRET,
+            model="jev-probe",
+            endpoint=server.base_url + "/v1/systemone",
+            timeout=5.0,
+            sleep=lambda _s: None,
+        )
+        assert set(result) == {"status", "message", "http_status", "latency_ms"}
+        assert result["status"] == "connected", result
+        assert result["http_status"] is None
+        assert isinstance(result["latency_ms"], int) and result["latency_ms"] >= 0
+        assert "jev-probe" in result["message"]
+        assert SECRET not in result["message"] and SECRET not in str(result)
+        request = server.requests[0]
+        assert request["path"] == "/v1/systemone"
+        assert request["headers"]["authorization"] == f"Bearer {SECRET}"
+        assert SECRET.encode() not in request["raw"]
+        body = request["body"]
+        assert body["model"] == "jev-probe"
+        assert body["state"] == {
+            "page": {"url": "about:blank", "title": "", "text": ""},
+            "elements": [],
+            "recent_actions": [],
+        }
+        assert set(body["questions"]) == {"operation"}
+        assert set(body["questions"]["operation"]["criteria"]) == {"DONE", "BLOCKED"}
+        assert body["questions"]["operation"]["type"] == "choice"
+
+        # BLOCKED is also a valid System One choice for the minimal probe.
+        server.reset(
+            script=[
+                {
+                    "status": 200,
+                    "body": {
+                        "answers": {"operation": choice_answer("BLOCKED", ["DONE", "BLOCKED"])},
+                        "model": "jev-latest",
+                    },
+                }
+            ]
+        )
+        result = probe_connection(
+            SECRET,
+            endpoint=server.base_url + "/v1/systemone",
+            sleep=lambda _s: None,
+        )
+        assert result["status"] == "connected", result
+
+
+def test_probe_connection_error_classifications_and_no_key_leak():
+    with stub_server() as server:
+        endpoint = server.base_url + "/v1/systemone"
+        for status_code, expected in (
+            (401, "auth_failed"),
+            (403, "auth_failed"),
+            (402, "insufficient_balance"),
+        ):
+            server.reset(
+                script=[{"status": status_code, "body": {"error": f"bad {SECRET}"}}]
+            )
+            result = probe_connection(SECRET, endpoint=endpoint, sleep=lambda _s: None)
+            assert result["status"] == expected, (status_code, result)
+            assert result["http_status"] == status_code
+            assert SECRET not in result["message"] and SECRET not in str(result)
+            assert len(server.requests) == 1
+
+        # 429 is retried with the official 0.5/1.0s backoff, then classified.
+        server.reset(script=[{"status": 429, "body": {}}] * 3)
+        sleeps: list[float] = []
+        result = probe_connection(SECRET, endpoint=endpoint, sleep=sleeps.append)
+        assert result["status"] == "rate_limited"
+        assert result["http_status"] == 429
+        assert sleeps == [0.5, 1.0]
+        assert len(server.requests) == 3
+
+        # Redirects are refused (no Authorization forwarding).
+        server.reset(
+            script=[
+                {
+                    "status": 302,
+                    "headers": {"Location": server.base_url + "/steal"},
+                    "body": {},
+                }
+            ]
+        )
+        result = probe_connection(SECRET, endpoint=endpoint, sleep=lambda _s: None)
+        assert result["status"] == "incompatible"
+        assert result["http_status"] == 302
+        assert "重定向" in result["message"]
+        assert SECRET not in result["message"]
+        assert len(server.requests) == 1
+
+
+def test_probe_connection_timeout_and_incompatible_json():
+    with stub_server() as server:
+        endpoint = server.base_url + "/v1/systemone"
+        server.reset(script=[{"sleep": 0.7, "status": 200, "body": {}}])
+        started = time.monotonic()
+        result = probe_connection(SECRET, endpoint=endpoint, timeout=0.15)
+        elapsed = time.monotonic() - started
+        assert result["status"] == "timeout", result
+        assert result["http_status"] is None
+        assert elapsed < 0.65
+        assert len(server.requests) == 1
+
+        bad_bodies: list[Any] = [
+            "not-json",
+            {"ok": True},
+            {"answers": {}},
+            {"answers": {"operation": {"choice": "DONE", "probabilities": {"DONE": 1.0}, "confidence": 1.0}}},
+            {
+                "answers": {
+                    "operation": {
+                        "choice": "WAIT",
+                        "probabilities": {"DONE": 0.0, "BLOCKED": 1.0},
+                        "confidence": 1.0,
+                    }
+                },
+                "model": "jev-latest",
+            },
+            {
+                "answers": {"operation": choice_answer("DONE", ["DONE", "BLOCKED"])},
+                "model": 123,
+            },
+        ]
+        for body in bad_bodies:
+            server.reset(script=[{"status": 200, "body": body}])
+            result = probe_connection(SECRET, endpoint=endpoint, sleep=lambda _s: None)
+            assert result["status"] == "incompatible", (body, result)
+            assert result["http_status"] is None
+            assert SECRET not in result["message"] and SECRET not in str(result)
+
+
+def test_probe_connection_missing_key_timeout_cap_and_generic_leak_guard(monkeypatch):
+    with stub_server() as server:
+        endpoint = server.base_url + "/v1/systemone"
+        server.reset(default={"status": 500, "body": {}})
+        result = probe_connection("", endpoint=endpoint)
+        assert result["status"] == "error"
+        assert result["http_status"] is None
+        assert "缺少 API Key" in result["message"]
+        assert result["latency_ms"] >= 0
+        assert server.requests == []
+
+        result = probe_connection(SECRET, endpoint="ftp://127.0.0.1/x")
+        assert result["status"] == "error"
+        assert SECRET not in result["message"] and SECRET not in str(result)
+
+        captured: list[dict[str, Any]] = []
+
+        def fake_post(url, api_key, body, timeout_s, sleep):
+            captured.append({"url": url, "timeout_s": timeout_s, "body": body})
+            return {
+                "answers": {"operation": choice_answer("DONE", ["DONE", "BLOCKED"])},
+                "model": "jev-latest",
+            }
+
+        monkeypatch.setattr(jev, "_post_json", fake_post)
+        result = probe_connection(SECRET, endpoint=endpoint, timeout=99)
+        assert result["status"] == "connected"
+        assert captured[-1]["timeout_s"] == 10.0
+        result = probe_connection(SECRET, endpoint=endpoint, timeout=0.25)
+        assert result["status"] == "connected"
+        assert captured[-1]["timeout_s"] == 0.25
+
+        def bad_post(*_args, **_kwargs):
+            raise RuntimeError(f"unexpected transport failure {SECRET}")
+
+        monkeypatch.setattr(jev, "_post_json", bad_post)
+        result = probe_connection(SECRET, endpoint=endpoint)
+        assert result["status"] == "error"
+        assert SECRET not in result["message"] and SECRET not in str(result)
 
 
 # ---------------------------------------------------------------------------
