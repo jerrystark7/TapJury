@@ -343,6 +343,78 @@ def test_judge_system_prompt_defines_issue_categories_without_overriding_priorit
         assert forbidden not in system
 
 
+def test_judge_system_prompt_requires_direct_fail_evidence_and_blocked_semantics() -> None:
+    """非实机证据：仅断言判定器系统提示文本，不调用真实模型或浏览器。"""
+    system = JUDGE_SYSTEM_PROMPT
+    assert "FAIL 只有在轨迹中直接观察到 fail_when 所述的失败结果" in system
+    assert "在会话结束或停止之前已发生" in system
+    assert "禁止用“没有看到通过证据”推断产品失败" in system
+    assert "操作者自述不作依据" in system
+    assert (
+        "缺失步骤、被停止（stopped）、达到步数上限（max_steps）、模型错误、"
+        "操作者按安全规则 blocked 或安全门 safety_blocked 而未产生失败证据时"
+    ) in system
+    assert "一律给 BLOCKED，并在 missing 中说明缺什么" in system
+
+    for forbidden in (
+        SECRET_USER_NAME,
+        SECRET_PERSONA,
+        SECRET_GOAL,
+        SECRET_PRECONDITIONS,
+        SECRET_PRODUCT_NAME,
+        SECRET_VERSION,
+        SECRET_TARGET_NOTES,
+        SECRET_CASE_TITLE,
+        SECRET_FEATURE,
+    ):
+        assert forbidden not in system
+
+
+def test_judge_review_prompt_mentions_stopped_or_blocked_and_keeps_isolation(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：仅断言复核提示文本与隔离，不调用真实模型或浏览器。"""
+    plan = make_plan(tmp_path)
+    case = plan.case("N-01")
+    system, messages = build_judge_request(
+        case,
+        sample_trace(),
+        finish_reason="stopped",
+        operator_summary="被停止",
+        redact_literals=plan.safety.redact,
+        review=True,
+    )
+    content = messages[0]["content"]
+    rendered = system + "\n" + content
+    assert "停止/受阻复核" in system
+    assert "停止/受阻复核" in content
+    assert "本会话以 stopped 结束" in content
+    assert "fail_when" in content
+    assert "直接观察" in content
+    assert "输出同一 JSON 结构" in content
+    for forbidden in (
+        SECRET_USER_NAME,
+        SECRET_PERSONA,
+        SECRET_GOAL,
+        SECRET_PRECONDITIONS,
+        SECRET_PRODUCT_NAME,
+        SECRET_VERSION,
+        SECRET_TARGET_NOTES,
+        SECRET_CASE_TITLE,
+        SECRET_FEATURE,
+    ):
+        assert forbidden not in rendered, f"judge review prompt leaked {forbidden!r}"
+
+    _, plain_messages = build_judge_request(
+        case,
+        sample_trace(),
+        finish_reason="done",
+        operator_summary="完成",
+        redact_literals=plan.safety.redact,
+    )
+    assert "停止/受阻复核" not in plain_messages[0]["content"]
+
+
 def test_operator_system_prompt_includes_generic_safety_boundary(
     tmp_path: Path,
 ) -> None:

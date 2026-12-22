@@ -737,16 +737,21 @@ def _safe_close(session: Any) -> None:
         pass
 
 
-def _judge_case(
+REVIEW_FINISH_REASONS = frozenset({"stopped", "blocked"})
+
+
+def _request_judge_verdict(
     case: Case,
     trace_events: list[dict[str, Any]],
+    observed_steps: set[int],
     *,
     finish_reason: str,
     operator_summary: str,
     llm: Any,
     literals: tuple[str, ...],
+    review: bool,
 ) -> dict[str, Any]:
-    observed_steps = _observed_steps(trace_events)
+    label = "复核判定" if review else "判定"
     correction: str | None = None
     last_error = ""
     for _attempt in range(JUDGE_PARSE_ATTEMPTS):
@@ -757,12 +762,13 @@ def _judge_case(
             operator_summary=operator_summary,
             redact_literals=literals,
             correction=correction,
+            review=review,
         )
         try:
             raw = llm.complete(system=system, messages=messages, max_tokens=JUDGE_MAX_TOKENS)
         except Exception as exc:
             detail = _error_detail(exc, literals)
-            reason = f"判定模型不可用：{detail}"
+            reason = f"{label}模型不可用：{detail}"
             return blocked_verdict(
                 case,
                 reason=reason,
@@ -773,7 +779,7 @@ def _judge_case(
             )
         data, parse_error = _parse_json_object(raw)
         if data is None:
-            last_error = parse_error or "判定输出无法解析"
+            last_error = parse_error or f"{label}输出无法解析"
             correction = last_error
             continue
         raw_verdict = data.get("verdict")
@@ -794,14 +800,100 @@ def _judge_case(
             operator_summary=operator_summary,
             redact_literals=literals,
         )
-    reason = f"判定模型输出无法解析：{last_error}"
+    reason = f"{label}模型输出无法解析：{last_error}"
     return blocked_verdict(
         case,
         reason=reason,
-        missing=[f"判定输出无法解析：{last_error}"],
+        missing=[f"{label}输出无法解析：{last_error}"],
         operator_finished_by=finish_reason,
         operator_summary=operator_summary,
         redact_literals=literals,
+    )
+
+
+def _blocked_after_review(
+    case: Case,
+    *,
+    finish_reason: str,
+    operator_summary: str,
+    review_verdict: dict[str, Any],
+    literals: tuple[str, ...],
+) -> dict[str, Any]:
+    review_result = str(review_verdict.get("result") or "BLOCKED")
+    review_reason = str(review_verdict.get("reason") or "").strip()
+    review_missing = [
+        str(item).strip()
+        for item in (review_verdict.get("missing") or [])
+        if str(item).strip()
+    ]
+    missing = [f"独立复核结论：{review_result}"]
+    if review_reason:
+        missing.append(f"复核理由：{review_reason}")
+    missing.extend(review_missing)
+    reason = (
+        f"停止/受阻会话（{finish_reason}）的独立复核未维持 FAIL"
+        f"（复核结论：{review_result}）"
+    )
+    if review_reason:
+        reason += f"：{review_reason}"
+    return blocked_verdict(
+        case,
+        reason=reason,
+        missing=missing,
+        operator_finished_by=finish_reason,
+        operator_summary=operator_summary,
+        redact_literals=literals,
+    )
+
+
+def _judge_case(
+    case: Case,
+    trace_events: list[dict[str, Any]],
+    *,
+    finish_reason: str,
+    operator_summary: str,
+    llm: Any,
+    literals: tuple[str, ...],
+) -> dict[str, Any]:
+    observed_steps = _observed_steps(trace_events)
+    verdict = _request_judge_verdict(
+        case,
+        trace_events,
+        observed_steps,
+        finish_reason=finish_reason,
+        operator_summary=operator_summary,
+        llm=llm,
+        literals=literals,
+        review=False,
+    )
+    if verdict.get("result") != "FAIL":
+        return verdict
+    finished_by = str((verdict.get("operator") or {}).get("finished_by") or finish_reason)
+    if finished_by not in REVIEW_FINISH_REASONS:
+        return verdict
+    review_verdict = _request_judge_verdict(
+        case,
+        trace_events,
+        observed_steps,
+        finish_reason=finish_reason,
+        operator_summary=operator_summary,
+        llm=llm,
+        literals=literals,
+        review=True,
+    )
+    if review_verdict.get("result") == "FAIL":
+        # Both independent judgments agree on FAIL with complete checkpoint
+        # evidence: keep the original FAIL verdict, updating judged_at to
+        # include the review pass.
+        kept = dict(verdict)
+        kept["judged_at"] = utc_now()
+        return kept
+    return _blocked_after_review(
+        case,
+        finish_reason=finish_reason,
+        operator_summary=operator_summary,
+        review_verdict=review_verdict,
+        literals=literals,
     )
 
 

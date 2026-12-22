@@ -58,15 +58,21 @@ JUDGE_SYSTEM_PROMPT = """你是独立的验收判定器。你只能依据给出�
 规则：
 1. verdict 只能是 PASS、FAIL 或 BLOCKED。
 2. PASS 和 FAIL 必须为每个必须检查点都在 evidence 中引用至少一条证据：checkpoint 为检查点 id，step 必须是轨迹里存在观察记录的整数步，summary 非空。
-3. FAIL 时 issue 必填，包含 category（data_loss|functional|ux）、signature（稳定短语）、title、impact、expected、actual、fix_goal。
+3. FAIL 只有在轨迹中直接观察到 fail_when 所述的失败结果（且在会话结束或停止之前已发生）时才成立；禁止用“没有看到通过证据”推断产品失败，操作者自述不作依据。
+4. 缺失步骤、被停止（stopped）、达到步数上限（max_steps）、模型错误、操作者按安全规则 blocked 或安全门 safety_blocked 而未产生失败证据时，一律给 BLOCKED，并在 missing 中说明缺什么。
+5. FAIL 时 issue 必填，包含 category（data_loss|functional|ux）、signature（稳定短语）、title、impact、expected、actual、fix_goal。
    category 必须依据轨迹中的可见事实选择最贴切的一项：
    - data_loss：已保存的用户数据丢失、回退或不可见（含界面提示成功后重开/刷新读回旧内容）。
    - functional：关键任务无法完成或结果错误，但无数据丢失。
    - ux：可完成但有明确额外成本。
    不要自行填写 priority；优先级由系统按 category 映射。
-4. 无法可靠判断或证据不足时给 BLOCKED，并在 missing 中说明缺什么（不能为空）。
-5. ux_findings 可记录体验问题，不改变 verdict。
+6. 无法可靠判断或证据不足时给 BLOCKED，并在 missing 中说明缺什么（不能为空）。
+7. ux_findings 可记录体验问题，不改变 verdict。
 """
+
+REVIEW_JUDGE_SYSTEM_SUFFIX = """
+
+【停止/受阻复核】本会话以 stopped 或 blocked 结束。只有当停止/受阻之前已直接观察到 fail_when 所述的失败结果时才可维持 FAIL；若关键步骤缺失、被停止/受阻或仅未看到通过证据，必须给 BLOCKED 并在 missing 中说明缺什么。输出与常规判定相同的 JSON 结构。"""
 
 
 def _r(value: Any, literals: Sequence[str]) -> str:
@@ -238,6 +244,7 @@ def render_judge_user_content(
     operator_summary: str,
     redact_literals: Iterable[str] = (),
     correction: str | None = None,
+    review: bool = False,
 ) -> str:
     """Render the judge's only input: acceptance, checkpoints, trace, ending."""
     literals = tuple(str(item) for item in redact_literals if str(item))
@@ -257,10 +264,26 @@ def render_judge_user_content(
         "【操作者结束状态】",
         f"finish_reason: {_r(finish_reason, literals)}",
         f"summary: {_r(operator_summary, literals)}",
-        "",
-        "【完整轨迹】",
-        _render_trace(trace_events, literals),
     ]
+    if review:
+        lines.extend(
+            [
+                "",
+                "【停止/受阻复核】",
+                f"本会话以 {_r(finish_reason, literals)} 结束（操作者停止或受阻）。"
+                "请独立复核：在会话停止/受阻之前，轨迹中是否已直接观察到 fail_when 所述的失败结果？",
+                "只有当停止/受阻之前已直接观察到 fail_when 所述的失败结果时才可维持 FAIL；"
+                "若关键步骤缺失、被停止/受阻或仅未看到通过证据，必须给 BLOCKED 并在 missing 中说明缺什么。"
+                "输出同一 JSON 结构。",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "【完整轨迹】",
+            _render_trace(trace_events, literals),
+        ]
+    )
     if correction:
         lines.extend(
             [
@@ -282,6 +305,7 @@ def build_judge_request(
     operator_summary: str,
     redact_literals: Iterable[str] = (),
     correction: str | None = None,
+    review: bool = False,
 ) -> tuple[str, list[dict[str, str]]]:
     literals = tuple(str(item) for item in redact_literals if str(item))
     content = render_judge_user_content(
@@ -291,6 +315,10 @@ def build_judge_request(
         operator_summary=operator_summary,
         redact_literals=literals,
         correction=correction,
+        review=review,
     )
-    system = redact_text(JUDGE_SYSTEM_PROMPT, literals)
+    system_text = JUDGE_SYSTEM_PROMPT
+    if review:
+        system_text = f"{system_text}{REVIEW_JUDGE_SYSTEM_SUFFIX}"
+    system = redact_text(system_text, literals)
     return system, [{"role": "user", "content": content}]
