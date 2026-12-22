@@ -40,6 +40,7 @@ T-025 · 负责人 TJLead · 2026-12-22 · 基线 main `fb5d1cf`（其前 `68545
   - 访客 localhost、桌面 App、Android/iOS 真机只能经访客本人明确连接的本地执行器（本机 `tapjury serve` 本地模式）运行；云服务不代访客访问其 localhost；App 页只展示真实能力状态与下一步，技术诊断折叠。
   - 官网案例固定为随发行版发布的脱敏演示/回放（`samples/replay-demo`），**不得随访客私有运行变化**；禁止无限递归自测（测试目标白名单 + 演示数据只读 + 运行上限）。
   - 资源与费用上限：并发运行数、每运行用户数（≤3 并发线程）、步数上限、事件与工件大小上限、单 IP/会话速率限制；运行目录留存期与清理（私有运行按 TTL 清理，不对外提供历史全量目录）。
+- **T-026 实现注记（已合入 `tapjury/server`）**：`tapjury serve --public` 启用公网模式；环境 `TAPJURY_PUBLIC_ORIGIN`（逗号分隔的可信公网 origin，如 `https://tap.example.com`）决定 Host/Origin 白名单，`TAPJURY_SESSION_SECRET` 为会话签名密钥（缺省进程随机）。`/api/models/test` 为无状态探测（校验凭据后即弃、不回显、不落盘）；`/api/analyze|runs|retest` 的 `model_config` 经校验后：`analyze` 以显式凭据调用 planner（不改写 env）；`runs|retest` 写入 `<runs_dir.parent>/secrets/<run_id>.json`（目录 0700、文件 0600、含 `model_mode`），仅通过子进程环境变量 `TAPJURY_MODEL_CONFIG_FILE` 传递路径，子进程环境在 public 模式移除全部开发凭据变量（`TAPJURY_LLM_*`、`ANTHROPIC_*`、`DEEPSEEK_API_KEY`、`JEV_API_KEY`、`TYPESAFE_API_KEY`、`OPENAI_API_KEY`）；公网模式下接受凭据的请求必须带可信代理头 `X-Forwarded-Proto: https`（否则 403 `https_required`）。Owner 记录位于 `<runs_dir.parent>/sessions/<run_id>.json` 与 `<analyses_dir>/<analysis_id>.owner.json`；跨会话访问运行/事件/报告/证据/停止/处理/复测一律 404；replay 公共只读。公网模式 `/api/analyze` 与 `/api/runs` 目标需为可解析到公网单播地址的 http(s) URL（拒绝回环、私网、链路本地、保留段、云元数据 169.254.169.254；DNS 解析任一地址不满足即拒）。
 
 ## 5. 发布与部署（授权流程，T-030）
 

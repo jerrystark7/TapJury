@@ -7,16 +7,21 @@ the local-only target/safety boundaries. Standard library only.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import importlib
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -71,6 +76,10 @@ class ServerConfig:
     allow_remote: bool = False
     replay_dir: Path | None = DEFAULT_REPLAY_DIR
     web_dir: Path = DEFAULT_WEB_DIR
+    # Public deployment mode (contracts-v3 §4): sessions + owner checks,
+    # per-run user credentials only, no developer env credentials for children,
+    # public-IP-only targets.
+    public_mode: bool = False
 
     def __post_init__(self) -> None:
         # Absolute paths: child processes use cwd=REPO_ROOT, so relative dirs
@@ -79,6 +88,18 @@ class ServerConfig:
         self.web_dir = Path(self.web_dir).expanduser().resolve()
         if self.replay_dir is not None:
             self.replay_dir = Path(self.replay_dir).expanduser().resolve()
+        raw_origins = os.environ.get("TAPJURY_PUBLIC_ORIGIN", "")
+        origins: list[str] = []
+        for item in raw_origins.split(","):
+            value = item.strip().rstrip("/")
+            parsed = urlsplit(value)
+            if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.query:
+                origins.append(value)
+        self.public_origins = tuple(origins)
+
+    @property
+    def public_hosts(self) -> frozenset[str]:
+        return frozenset(urlsplit(origin).hostname or "" for origin in self.public_origins)
 
     @property
     def analyses_dir(self) -> Path:
@@ -87,6 +108,14 @@ class ServerConfig:
     @property
     def logs_dir(self) -> Path:
         return self.runs_dir.parent / "logs"
+
+    @property
+    def secrets_dir(self) -> Path:
+        return self.runs_dir.parent / "secrets"
+
+    @property
+    def sessions_dir(self) -> Path:
+        return self.runs_dir.parent / "sessions"
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +183,112 @@ def _host_from_header(host_header: str) -> str:
 def _is_loopback_url(url: str) -> bool:
     parsed = urlsplit(url)
     return parsed.scheme in ("http", "https") and (parsed.hostname or "") in LOCAL_HOSTS
+
+
+# ---------------------------------------------------------------------------
+# v3: sessions, public targets, per-run model credentials
+# ---------------------------------------------------------------------------
+
+SESSION_COOKIE = "tj_session"
+DEV_CREDENTIAL_ENV_PREFIXES = ("TAPJURY_LLM_", "ANTHROPIC_")
+DEV_CREDENTIAL_ENV_KEYS = frozenset(
+    {"DEEPSEEK_API_KEY", "JEV_API_KEY", "TYPESAFE_API_KEY", "OPENAI_API_KEY"}
+)
+MODEL_CONFIG_FIELDS = ("api_key", "model", "base_url", "endpoint")
+MAX_SECRET_FIELD_LEN = 8192
+
+
+def _sign_session(secret: bytes, session_id: str) -> str:
+    return hmac.new(secret, session_id.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def _make_session_cookie_value(secret: bytes, session_id: str) -> str:
+    return f"{session_id}.{_sign_session(secret, session_id)}"
+
+
+def _verify_session_cookie(secret: bytes, value: str) -> str | None:
+    if not isinstance(value, str) or "." not in value:
+        return None
+    session_id, signature = value.rsplit(".", 1)
+    if not re.fullmatch(r"[0-9a-f]{16,64}", session_id):
+        return None
+    expected = _sign_session(secret, session_id)
+    if hmac.compare_digest(expected, signature):
+        return session_id
+    return None
+
+
+def _parse_model_config_payload(
+    raw: Any,
+) -> tuple[dict[str, dict[str, str]] | None, str | None]:
+    """Validate a client model_config payload without echoing any secret."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, "model_config must be an object"
+    result: dict[str, dict[str, str]] = {}
+    for provider, value in raw.items():
+        if provider not in ("deepseek", "jev"):
+            return None, f"unsupported model provider: {provider!r}"
+        if value is None or value == {}:
+            continue
+        if not isinstance(value, dict):
+            return None, f"model_config.{provider} must be an object"
+        cleaned: dict[str, str] = {}
+        for field_name in MODEL_CONFIG_FIELDS:
+            item = value.get(field_name)
+            if item is None:
+                continue
+            if not isinstance(item, str) or len(item) > MAX_SECRET_FIELD_LEN:
+                return None, f"model_config.{provider}.{field_name} is invalid"
+            if item:
+                cleaned[field_name] = item
+        if not cleaned.get("api_key"):
+            return None, f"model_config.{provider}.api_key is required"
+        result[provider] = cleaned
+    return result, None
+
+
+def _is_public_ip(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or str(ip) == "169.254.169.254"
+    )
+
+
+def _resolve_public_host(hostname: str) -> bool:
+    """Resolve hostname and require every address to be public unicast."""
+    if not hostname or hostname.lower() in ("localhost",) or hostname.lower().endswith(".localhost"):
+        return False
+    try:
+        infos = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    return all(_is_public_ip(str(info[4][0])) for info in infos)
+
+
+def _validate_public_target(url: str) -> bool:
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not 1 <= port <= 65535:
+        return False
+    return _resolve_public_host(parsed.hostname)
 
 
 def _origin_allowed(origin: str) -> bool:
@@ -281,8 +416,55 @@ def _detail_for(config: ServerConfig, run_dir: Path, source: str) -> dict[str, A
 # Subprocess spawning (module-level so tests can patch)
 # ---------------------------------------------------------------------------
 
+def write_run_secrets(config: ServerConfig, run_id: str, model_config: dict[str, dict[str, str]]) -> Path:
+    """Write per-run user model credentials to a 0600 file outside the repo/runs."""
+    directory = config.secrets_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    payload: dict[str, Any] = {"schema_version": 1, "run_id": run_id}
+    payload["deepseek"] = model_config.get("deepseek")
+    payload["jev"] = model_config.get("jev")
+    payload["model_mode"] = "deepseek+jev" if model_config.get("jev") else "deepseek"
+    path = directory / f"{run_id}.json"
+    tmp = directory / f".{run_id}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return path
+
+
+def _child_env(config: ServerConfig, env_extra: dict[str, str] | None) -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    if config.public_mode:
+        for key in list(env.keys()):
+            if key in DEV_CREDENTIAL_ENV_KEYS or key.startswith(DEV_CREDENTIAL_ENV_PREFIXES):
+                env.pop(key, None)
+        env.pop("TAPJURY_MODEL_CONFIG_FILE", None)
+    if env_extra:
+        env.update(env_extra)
+    return env
+
+
 def spawn_plan_run(
-    config: ServerConfig, plan_path: Path, run_id: str, max_steps: int | None = None
+    config: ServerConfig,
+    plan_path: Path,
+    run_id: str,
+    max_steps: int | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> None:
     cmd = [
         sys.executable,
@@ -298,7 +480,7 @@ def spawn_plan_run(
     ]
     if max_steps is not None:
         cmd.extend(["--max-steps", str(max_steps)])
-    _spawn(config, run_id, cmd)
+    _spawn(config, run_id, cmd, env_extra=env_extra)
 
 
 def spawn_retest_run(
@@ -309,6 +491,7 @@ def spawn_retest_run(
     entry: str | None,
     run_id: str,
     max_steps: int | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> None:
     cmd = [
         sys.executable,
@@ -330,14 +513,18 @@ def spawn_retest_run(
         cmd.extend(["--entry", entry])
     if max_steps is not None:
         cmd.extend(["--max-steps", str(max_steps)])
-    _spawn(config, run_id, cmd)
+    _spawn(config, run_id, cmd, env_extra=env_extra)
 
 
-def _spawn(config: ServerConfig, run_id: str, cmd: list[str]) -> None:
+def _spawn(
+    config: ServerConfig,
+    run_id: str,
+    cmd: list[str],
+    env_extra: dict[str, str] | None = None,
+) -> None:
     logs = config.logs_dir
     logs.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env.setdefault("PYTHONUNBUFFERED", "1")
+    env = _child_env(config, env_extra)
     with (logs / f"{run_id}.log").open("ab") as log:
         subprocess.Popen(
             cmd,
@@ -371,7 +558,55 @@ class TapJuryServer(ThreadingHTTPServer):
         self._handle_lock = threading.Lock()
         self._analysis_runs: dict[str, str] = {}
         self._pending_stops: dict[str, str | None] = {}
+        env_secret = os.environ.get("TAPJURY_SESSION_SECRET", "").strip()
+        self.session_secret = env_secret.encode("utf-8") if env_secret else secrets.token_bytes(32)
         super().__init__((config.host, config.port), TapJuryHandler)
+
+    # -- v3: per-session ownership registry --------------------------------
+    def owner_of(self, run_id: str) -> str | None:
+        if not is_safe_run_id(run_id):
+            return None
+        stored = _read_json(self.config.sessions_dir / f"{run_id}.json")
+        if stored and isinstance(stored.get("session_id"), str):
+            return str(stored["session_id"])
+        return None
+
+    def record_owner(self, run_id: str, session_id: str) -> None:
+        if not session_id or not is_safe_run_id(run_id):
+            return
+        try:
+            _atomic_write_json(
+                self.config.sessions_dir / f"{run_id}.json",
+                {"run_id": run_id, "session_id": session_id, "created_at": utc_now()},
+            )
+        except OSError:
+            pass
+
+    def analysis_owner_of(self, analysis_id: str) -> str | None:
+        if not ANALYSIS_ID_RE.fullmatch(analysis_id or ""):
+            return None
+        stored = _read_json(self.config.analyses_dir / f"{analysis_id}.owner.json")
+        if stored and isinstance(stored.get("session_id"), str):
+            return str(stored["session_id"])
+        return None
+
+    def record_analysis_owner(self, analysis_id: str, session_id: str) -> None:
+        if not session_id or not ANALYSIS_ID_RE.fullmatch(analysis_id or ""):
+            return
+        try:
+            _atomic_write_json(
+                self.config.analyses_dir / f"{analysis_id}.owner.json",
+                {"analysis_id": analysis_id, "session_id": session_id, "created_at": utc_now()},
+            )
+        except OSError:
+            pass
+
+    def pending_owner_of(self, run_id: str) -> str | None:
+        with self._lock:
+            entry = self._pending.get(run_id)
+            if entry and entry.get("owner"):
+                return str(entry["owner"])
+        return None
 
     # -- idempotent analysis -> run mapping (T-021 F-03) --------------------
     def find_analysis_run(self, analysis_id: str) -> str | None:
@@ -435,9 +670,13 @@ class TapJuryServer(ThreadingHTTPServer):
                 return
             time.sleep(0.1)
 
-    def register_pending(self, run_id: str) -> None:
+    def register_pending(self, run_id: str, owner: str | None = None) -> None:
         with self._lock:
-            self._pending[run_id] = {"run_id": run_id, "queued_at": utc_now()}
+            self._pending[run_id] = {
+                "run_id": run_id,
+                "queued_at": utc_now(),
+                "owner": owner or "",
+            }
 
     def pending_entry(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -466,7 +705,62 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         return
 
     def _host_ok(self) -> bool:
-        return _host_from_header(self.headers.get("Host", "")) in ALLOWED_HOSTS
+        host = _host_from_header(self.headers.get("Host", "") or self.headers.get("X-Forwarded-Host", ""))
+        if host in ALLOWED_HOSTS:
+            return True
+        cfg = self.cfg
+        return bool(cfg.public_mode and host and host in cfg.public_hosts)
+
+    def _origin_ok(self, origin: str) -> bool:
+        if not self.cfg.public_mode:
+            return _origin_allowed(origin)
+        value = (origin or "").strip().rstrip("/")
+        if value in self.cfg.public_origins:
+            return True
+        return _origin_allowed(value)
+
+    def _session(self) -> str:
+        return getattr(self, "_session_id", "") or ""
+
+    def _init_session(self) -> None:
+        self._session_id = ""
+        self._new_session = ""
+        cfg = self.cfg
+        if not cfg.public_mode:
+            return
+        secret = self.server.session_secret  # type: ignore[attr-defined]
+        cookie_header = self.headers.get("Cookie")
+        if cookie_header:
+            try:
+                jar = SimpleCookie()
+                jar.load(cookie_header)
+                morsel = jar.get(SESSION_COOKIE)
+                if morsel is not None:
+                    verified = _verify_session_cookie(secret, morsel.value)
+                    if verified:
+                        self._session_id = verified
+                        return
+            except Exception:
+                pass
+        self._session_id = secrets.token_hex(16)
+        self._new_session = self._session_id
+
+    def _require_https_for_credentials(self) -> bool:
+        """Public mode only accepts credential-bearing calls behind trusted HTTPS."""
+        cfg = self.cfg
+        if not cfg.public_mode:
+            return True
+        proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+        return proto == "https"
+
+    def _can_access_run(self, run_id: str, source: str) -> bool:
+        cfg = self.cfg
+        if not cfg.public_mode:
+            return True
+        if source == "replay":
+            return True
+        owner = self.server.owner_of(run_id)  # type: ignore[attr-defined]
+        return bool(owner) and owner == self._session()
 
     def _send_bytes(
         self,
@@ -480,6 +774,15 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        new_session = getattr(self, "_new_session", "")
+        if self.cfg.public_mode and new_session:
+            secret = self.server.session_secret  # type: ignore[attr-defined]
+            value = _make_session_cookie_value(secret, new_session)
+            self.send_header(
+                "Set-Cookie",
+                f"{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Secure",
+            )
+            self._new_session = ""
         if close:
             self.send_header("Connection", "close")
             self.close_connection = True
@@ -526,6 +829,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         try:
             if not self._host_ok():
                 return self._error(403, "forbidden_host", "Host header must be a loopback address")
+            self._init_session()
             split = urlsplit(self.path)
             path = split.path
             query = parse_qs(split.query)
@@ -549,6 +853,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                     "version": __version__,
                     "runs_dir": str(self.cfg.runs_dir),
                     "allow_remote": self.cfg.allow_remote,
+                    "public": self.cfg.public_mode,
                 },
             )
         if path == "/api/apps/capabilities":
@@ -568,7 +873,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             return self._serve_events(run_id, query)
         if len(parts) == 2 and parts[1] == "report":
             found = _run_dir_for(self.cfg, run_id)
-            if not found:
+            if not found or not self._can_access_run(run_id, found[1]):
                 return self._not_found()
             report_path = found[0] / "report.json"
             if not report_path.is_file():
@@ -594,6 +899,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             entry = _run_entry(cfg, child, "run")
             if entry["run_id"] in seen:
                 continue
+            if cfg.public_mode and not self._can_access_run(entry["run_id"], "run"):
+                continue
             seen.add(entry["run_id"])
             entries.append(entry)
         with self.server._lock:  # type: ignore[attr-defined]
@@ -601,6 +908,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         for item in pending:
             run_id = item["run_id"]
             if run_id in seen:
+                continue
+            if cfg.public_mode and item.get("owner") != self._session():
                 continue
             seen.add(run_id)
             entries.append(
@@ -632,11 +941,15 @@ class TapJuryHandler(BaseHTTPRequestHandler):
     def _get_run(self, run_id: str) -> None:
         found = _run_dir_for(self.cfg, run_id)
         if found:
+            if not self._can_access_run(run_id, found[1]):
+                return self._not_found()
             detail = _detail_for(self.cfg, found[0], found[1])
             self.server.clear_pending(run_id)  # type: ignore[attr-defined]
             return self._send_json(200, detail)
         pending = self.server.pending_entry(run_id)  # type: ignore[attr-defined]
         if pending:
+            if self.cfg.public_mode and pending.get("owner") != self._session():
+                return self._not_found()
             return self._send_json(
                 200,
                 {
@@ -670,6 +983,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             retest_of = meta.get("retest_of")
             if not isinstance(retest_of, dict) or retest_of.get("run_id") != run_id:
                 continue
+            if cfg.public_mode and not self._can_access_run(str(meta.get("run_id") or child.name), "run"):
+                continue
             report = _read_json(child / "report.json") or {}
             comparison = report.get("comparison") if isinstance(report, dict) else None
             retests.append(
@@ -691,7 +1006,12 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             return self._error(400, "invalid_since", "since must be an integer")
         cfg = self.cfg
         found = _run_dir_for(cfg, run_id)
+        if found is not None and not self._can_access_run(run_id, found[1]):
+            return self._not_found()
         pending = self.server.is_pending(run_id)  # type: ignore[attr-defined]
+        if found is None and pending and cfg.public_mode:
+            if self.server.pending_owner_of(run_id) != self._session():  # type: ignore[attr-defined]
+                return self._not_found()
         if found is None and not pending:
             return self._not_found()
 
@@ -700,6 +1020,14 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
+        if cfg.public_mode and getattr(self, "_new_session", ""):
+            secret = self.server.session_secret  # type: ignore[attr-defined]
+            value = _make_session_cookie_value(secret, self._new_session)
+            self.send_header(
+                "Set-Cookie",
+                f"{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Secure",
+            )
+            self._new_session = ""
         self.end_headers()
         self.close_connection = True
 
@@ -797,6 +1125,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             found = _run_dir_for(cfg, run_id)
             if not found or not _run_rel_allowed(rel):
                 return self._not_found()
+            if not self._can_access_run(run_id, found[1]):
+                return self._not_found()
             target = _safe_join(found[0], rel)
             if target is None:
                 return self._not_found()
@@ -824,12 +1154,13 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         try:
             if not self._host_ok():
                 return self._error(403, "forbidden_host", "Host header must be a loopback address")
+            self._init_session()
             # CSRF guard (T-020 U-01): JSON-only bodies, same-origin fetches only.
             sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
             if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
                 return self._error(403, "forbidden_site", "cross-site requests are not allowed")
             origin = self.headers.get("Origin")
-            if origin is not None and not _origin_allowed(origin):
+            if origin is not None and not self._origin_ok(origin):
                 return self._error(403, "forbidden_origin", "Origin must be a loopback TapJury page")
             content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
@@ -841,6 +1172,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             body, error = self._read_json_body()
             if body is None:
                 return self._error(400, "invalid_body", error or "invalid body")
+            if path == "/api/models/test":
+                return self._post_models_test(body)
             if path == "/api/analyze":
                 return self._post_analyze(body)
             if path == "/api/runs":
@@ -866,6 +1199,40 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             except Exception:
                 self.close_connection = True
 
+    def _post_models_test(self, body: dict[str, Any]) -> None:
+        cfg = self.cfg
+        kind = body.get("kind")
+        if kind not in ("deepseek", "jev"):
+            return self._error(400, "invalid_kind", "kind must be deepseek or jev")
+        config = body.get("config")
+        if not isinstance(config, dict):
+            return self._error(400, "invalid_config", "config must be an object")
+        if cfg.public_mode and not self._require_https_for_credentials():
+            return self._error(403, "https_required", "公网模式需要可信 HTTPS 才能测试模型凭据")
+        cleaned = {}
+        for field_name in MODEL_CONFIG_FIELDS:
+            item = config.get(field_name)
+            if item is None:
+                continue
+            if not isinstance(item, str) or len(item) > MAX_SECRET_FIELD_LEN:
+                return self._error(400, "invalid_config", f"config.{field_name} is invalid")
+            if item:
+                cleaned[field_name] = item
+        cleaned["provider"] = kind
+        try:
+            models = importlib.import_module("tapjury.core.models")
+            result = models.test_connection(kind, cleaned)
+        except Exception:
+            result = {
+                "ok": False,
+                "status": "error",
+                "message": "无法确认连接",
+                "http_status": None,
+                "latency_ms": 0,
+            }
+        # Never echo or log the credential; test_connection already sanitizes.
+        return self._send_json(200, result)
+
     def _post_analyze(self, body: dict[str, Any]) -> None:
         cfg = self.cfg
         app = body.get("app")
@@ -882,11 +1249,29 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             return self._error(400, "invalid_url", "url must be an http(s) URL")
-        if parsed.hostname not in LOCAL_HOSTS and not cfg.allow_remote:
+        if cfg.public_mode:
+            if not self._require_https_for_credentials():
+                return self._error(403, "https_required", "公网模式需要可信 HTTPS 才能提交目标与模型凭据")
+            if not _validate_public_target(url):
+                return self._error(
+                    400,
+                    "target_not_allowed",
+                    "公网模式仅允许可解析到公网地址的 http(s) 目标；禁止回环、私网、链路本地与云元数据",
+                )
+        elif parsed.hostname not in LOCAL_HOSTS and not cfg.allow_remote:
             return self._error(
                 403,
                 "remote_not_allowed",
                 "非回环目标需要在启动服务时显式传入 --allow-remote 授权",
+            )
+        model_config, cfg_error = _parse_model_config_payload(body.get("model_config"))
+        if cfg_error:
+            return self._error(400, "invalid_model_config", cfg_error)
+        if cfg.public_mode and not (model_config and model_config.get("deepseek")):
+            return self._error(
+                400,
+                "missing_model_config",
+                "公网模式需要调用方提供自己的测试用户模型配置（DeepSeek）",
             )
         user_count = body.get("user_count", 3)
         if isinstance(user_count, bool) or not isinstance(user_count, int) or not 1 <= user_count <= 5:
@@ -908,12 +1293,14 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 "自动规划模块尚未提供（tapjury.core.planner）",
             )
         try:
+            deepseek_cfg = (model_config or {}).get("deepseek")
             plan = planner.auto_plan(
                 url,
                 user_count=user_count,
                 include=include,
                 exclude=exclude,
-                allow_remote=cfg.allow_remote,
+                allow_remote=(cfg.allow_remote or cfg.public_mode),
+                model_config=deepseek_cfg,
             )
         except planner.PlannerBlocked as exc:  # type: ignore[attr-defined]
             return self._error(503, "planner_blocked", str(exc))
@@ -931,6 +1318,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             _atomic_write_json(cfg.analyses_dir / f"{analysis_id}.json", plan_dict)
         except OSError:
             return self._error(500, "storage_error", "cannot store analysis")
+        if cfg.public_mode:
+            self.server.record_analysis_owner(analysis_id, self._session())  # type: ignore[attr-defined]
 
         preview = {
             "target": plan_dict["target"],
@@ -981,6 +1370,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             stored = _read_json(cfg.analyses_dir / f"{analysis_id}.json")
             if stored is None:
                 return self._error(404, "analysis_not_found", "analysis not found or expired")
+            if cfg.public_mode and self.server.analysis_owner_of(analysis_id) != self._session():  # type: ignore[attr-defined]
+                return self._error(404, "analysis_not_found", "analysis not found or expired")
             plan_dict = stored
         elif isinstance(body.get("plan"), dict):
             plan_dict = body["plan"]
@@ -997,14 +1388,43 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 "platform_not_supported",
                 f"平台 {plan.target.platform!r} 尚未支持/未验证；当前仅支持 web",
             )
-        denied = _authorize_plan(plan, cfg)
-        if denied is not None:
-            return self._error(*denied)
+        model_config, cfg_error = _parse_model_config_payload(body.get("model_config"))
+        if cfg_error:
+            return self._error(400, "invalid_model_config", cfg_error)
+        if cfg.public_mode:
+            if not self._require_https_for_credentials():
+                return self._error(403, "https_required", "公网模式需要可信 HTTPS 才能提交模型凭据")
+            if not (model_config and model_config.get("deepseek")):
+                return self._error(
+                    400,
+                    "missing_model_config",
+                    "公网模式需要调用方提供自己的测试用户模型配置（DeepSeek）",
+                )
+            if not plan.safety.allow_remote:
+                return self._error(
+                    403,
+                    "remote_not_allowed",
+                    "公网模式要求计划目标为已授权公网地址（safety.allow_remote=true）",
+                )
+            if not _validate_public_target(plan.target.entry):
+                return self._error(
+                    400,
+                    "target_not_allowed",
+                    "公网模式仅允许可解析到公网地址的 http(s) 目标；禁止回环、私网、链路本地与云元数据",
+                )
+            for origin in plan.safety.allowed_origins:
+                if not _validate_public_target(origin.rstrip("/") + "/"):
+                    return self._error(400, "target_not_allowed", "allowed_origins 仅允许公网地址")
+        else:
+            denied = _authorize_plan(plan, cfg)
+            if denied is not None:
+                return self._error(*denied)
         max_steps, max_steps_error = _validate_max_steps(body)
         if max_steps_error:
             return self._error(400, "invalid_max_steps", max_steps_error)
         # Idempotency: resubmitting the same analysis must not start a second run (F-03).
         clean_analysis_id = analysis_id if isinstance(analysis_id, str) else None
+        owner = self._session() if cfg.public_mode else None
         with self.server._lock:  # type: ignore[attr-defined]
             if clean_analysis_id:
                 existing = self.server.find_analysis_run(clean_analysis_id)  # type: ignore[attr-defined]
@@ -1028,20 +1448,41 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                             },
                         )
             run_id = new_run_id()
-            self.server.register_pending(run_id)  # type: ignore[attr-defined]
+            self.server.register_pending(run_id, owner=owner)  # type: ignore[attr-defined]
+            if owner:
+                self.server.record_owner(run_id, owner)  # type: ignore[attr-defined]
             if clean_analysis_id:
                 self.server.record_analysis_run(clean_analysis_id, run_id)  # type: ignore[attr-defined]
+        env_extra: dict[str, str] | None = None
+        secrets_path: Path | None = None
+        if model_config:
+            try:
+                secrets_path = write_run_secrets(cfg, run_id, model_config)
+            except OSError:
+                self.server.clear_pending(run_id)  # type: ignore[attr-defined]
+                return self._error(500, "storage_error", "cannot store model credentials")
+            env_extra = {"TAPJURY_MODEL_CONFIG_FILE": str(secrets_path)}
         try:
             cfg.analyses_dir.mkdir(parents=True, exist_ok=True)
             plan_path = cfg.analyses_dir / f"{run_id}.plan.json"
             _atomic_write_json(plan_path, plan.to_dict())
         except OSError:
             self.server.clear_pending(run_id)  # type: ignore[attr-defined]
+            if secrets_path is not None:
+                try:
+                    secrets_path.unlink()
+                except OSError:
+                    pass
             return self._error(500, "storage_error", "cannot store plan")
         try:
-            spawn_plan_run(cfg, plan_path, run_id, max_steps=max_steps)
+            spawn_plan_run(cfg, plan_path, run_id, max_steps=max_steps, env_extra=env_extra)
         except Exception as exc:
             self.server.clear_pending(run_id)  # type: ignore[attr-defined]
+            if secrets_path is not None:
+                try:
+                    secrets_path.unlink()
+                except OSError:
+                    pass
             return self._error(500, "spawn_failed", f"cannot start run: {type(exc).__name__}")
         return self._send_json(
             202,
@@ -1057,6 +1498,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         cfg = self.cfg
         found = _run_dir_for(cfg, run_id)
         if not found and self.server.is_pending(run_id):  # type: ignore[attr-defined]
+            if cfg.public_mode and self.server.pending_owner_of(run_id) != self._session():  # type: ignore[attr-defined]
+                return self._error(404, "run_not_found", f"unknown run: {run_id}")
             # Queued run that has not written its run dir yet: queue the stop (F-03).
             case_id = body.get("case_id")
             if case_id is not None:
@@ -1067,6 +1510,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 200, {"ok": True, "case_id": case_id, "queued_stop": True}
             )
         if not found or found[1] != "run":
+            return self._error(404, "run_not_found", f"unknown run: {run_id}")
+        if not self._can_access_run(run_id, found[1]):
             return self._error(404, "run_not_found", f"unknown run: {run_id}")
         case_id = body.get("case_id")
         if case_id is not None:
@@ -1098,6 +1543,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         run_dir, source = found
         if source != "run":
             return self._error(400, "replay_read_only", "回放快照为只读，不能修改处理标记")
+        if not self._can_access_run(run_id, source):
+            return self._error(404, "run_not_found", f"unknown run: {run_id}")
         issue_id = body.get("issue_id")
         handled = body.get("handled")
         if not isinstance(issue_id, str) or not ISSUE_ID_RE.fullmatch(issue_id):
@@ -1146,6 +1593,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         original_dir, source = found
         if source != "run":
             return self._error(400, "replay_not_retestable", "回放快照不能发起复测")
+        if not self._can_access_run(run_id, source):
+            return self._error(404, "run_not_found", f"unknown run: {run_id}")
         case_id = body.get("case_id")
         if not isinstance(case_id, str) or not is_safe_identifier(case_id):
             return self._error(400, "invalid_case_id", "case_id is required")
@@ -1154,7 +1603,10 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             return self._error(400, "invalid_target_version", "target_version is required")
         entry = body.get("entry")
         if entry not in (None, ""):
-            if not isinstance(entry, str) or not _is_loopback_url(entry):
+            if cfg.public_mode:
+                if not isinstance(entry, str) or not _validate_public_target(entry):
+                    return self._error(400, "target_not_allowed", "复测入口必须为公网 http(s) 地址")
+            elif not isinstance(entry, str) or not _is_loopback_url(entry):
                 if not (isinstance(entry, str) and cfg.allow_remote and urlsplit(entry).hostname and urlsplit(entry).scheme in ("http", "https")):
                     return self._error(400, "invalid_entry", "entry must be a local http(s) URL")
         else:
@@ -1171,20 +1623,59 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             return self._error(400, "unknown_case", f"case {case_id!r} is not a must case of the original run")
         if case.scope != "must":
             return self._error(400, "unknown_case", f"case {case_id!r} is not a must case of the original run")
-        denied = _authorize_plan(plan, cfg)
-        if denied is not None:
-            return self._error(*denied)
+        model_config, cfg_error = _parse_model_config_payload(body.get("model_config"))
+        if cfg_error:
+            return self._error(400, "invalid_model_config", cfg_error)
+        if cfg.public_mode:
+            if not self._require_https_for_credentials():
+                return self._error(403, "https_required", "公网模式需要可信 HTTPS 才能提交模型凭据")
+            if not (model_config and model_config.get("deepseek")):
+                return self._error(
+                    400,
+                    "missing_model_config",
+                    "公网模式需要调用方提供自己的测试用户模型配置（DeepSeek）",
+                )
+            if not _validate_public_target(plan.target.entry):
+                return self._error(400, "target_not_allowed", "公网模式仅允许公网 IP 目标")
+        else:
+            denied = _authorize_plan(plan, cfg)
+            if denied is not None:
+                return self._error(*denied)
         max_steps, max_steps_error = _validate_max_steps(body)
         if max_steps_error:
             return self._error(400, "invalid_max_steps", max_steps_error)
         new_id = new_run_id()
-        self.server.register_pending(new_id)  # type: ignore[attr-defined]
+        owner = self._session() if cfg.public_mode else None
+        self.server.register_pending(new_id, owner=owner)  # type: ignore[attr-defined]
+        if owner:
+            self.server.record_owner(new_id, owner)  # type: ignore[attr-defined]
+        env_extra: dict[str, str] | None = None
+        secrets_path: Path | None = None
+        if model_config:
+            try:
+                secrets_path = write_run_secrets(cfg, new_id, model_config)
+            except OSError:
+                self.server.clear_pending(new_id)  # type: ignore[attr-defined]
+                return self._error(500, "storage_error", "cannot store model credentials")
+            env_extra = {"TAPJURY_MODEL_CONFIG_FILE": str(secrets_path)}
         try:
             spawn_retest_run(
-                cfg, original_dir, case_id, target_version.strip(), entry, new_id, max_steps=max_steps
+                cfg,
+                original_dir,
+                case_id,
+                target_version.strip(),
+                entry,
+                new_id,
+                max_steps=max_steps,
+                env_extra=env_extra,
             )
         except Exception as exc:
             self.server.clear_pending(new_id)  # type: ignore[attr-defined]
+            if secrets_path is not None:
+                try:
+                    secrets_path.unlink()
+                except OSError:
+                    pass
             return self._error(500, "spawn_failed", f"cannot start retest: {type(exc).__name__}")
         return self._send_json(
             202,
@@ -1265,6 +1756,7 @@ def run_server(
     allow_remote: bool = False,
     replay_dir: Path | str | None = DEFAULT_REPLAY_DIR,
     web_dir: Path | str = DEFAULT_WEB_DIR,
+    public_mode: bool = False,
 ) -> int:
     if host not in ALLOWED_HOSTS:
         print(
@@ -1282,6 +1774,7 @@ def run_server(
         allow_remote=allow_remote,
         replay_dir=Path(replay_dir) if replay_dir is not None else None,
         web_dir=Path(web_dir),
+        public_mode=public_mode,
     )
     try:
         httpd = create_server(config)
@@ -1314,6 +1807,7 @@ def serve_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_SERVER_PORT)
     parser.add_argument("--runs-dir", default=".tapjury/runs")
     parser.add_argument("--allow-remote", action="store_true")
+    parser.add_argument("--public", dest="public_mode", action="store_true")
     parser.add_argument("--replay-dir", default=str(DEFAULT_REPLAY_DIR))
     parser.add_argument("--web-dir", default=str(DEFAULT_WEB_DIR))
     try:
@@ -1328,6 +1822,7 @@ def serve_main(argv: list[str] | None = None) -> int:
         allow_remote=args.allow_remote,
         replay_dir=args.replay_dir,
         web_dir=args.web_dir,
+        public_mode=args.public_mode,
     )
 
 

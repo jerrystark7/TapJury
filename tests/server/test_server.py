@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import sys
 import threading
 import time
@@ -317,7 +318,7 @@ def test_sse_unavailable_for_old_run_and_404(env) -> None:
 def test_post_runs_starts_pending_and_spawns(env, monkeypatch) -> None:
     spawned: list[tuple[Path, str]] = []
 
-    def fake_spawn(config, plan_path, run_id, max_steps=None):
+    def fake_spawn(config, plan_path, run_id, max_steps=None, env_extra=None):
         spawned.append((Path(plan_path), run_id))
 
     monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
@@ -382,8 +383,8 @@ def _fake_planner(plan: Plan | None = None, *, blocked: str | None = None, error
 
     calls: list[dict] = []
 
-    def auto_plan(url, *, user_count=3, include=None, exclude=None, allow_remote=False):
-        calls.append({"url": url, "user_count": user_count, "include": include, "exclude": exclude, "allow_remote": allow_remote})
+    def auto_plan(url, *, user_count=3, include=None, exclude=None, allow_remote=False, model_config=None):
+        calls.append({"url": url, "user_count": user_count, "include": include, "exclude": exclude, "allow_remote": allow_remote, "model_config": model_config})
         if blocked:
             raise PlannerBlocked(blocked)
         if error:
@@ -414,7 +415,7 @@ def test_post_analyze_validation_and_success(env, monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "tapjury.core.planner", fake)
     status, data = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/", "user_count": 2, "exclude": ["搜索"]})
     assert status == 200
-    assert fake._calls[-1] == {"url": "http://127.0.0.1:8765/", "user_count": 2, "include": None, "exclude": ["搜索"], "allow_remote": False}
+    assert fake._calls[-1] == {"url": "http://127.0.0.1:8765/", "user_count": 2, "include": None, "exclude": ["搜索"], "allow_remote": False, "model_config": None}
     assert data["analysis_id"].startswith("an-")
     assert data["preview"]["cases"][0]["case_id"] == "N-01"
     assert data["preview"]["users"][0]["user_id"] == "U1"
@@ -472,7 +473,7 @@ def test_stop_handle_retest_and_retests(env, monkeypatch) -> None:
 
     spawned: list[dict] = []
 
-    def fake_retest(config, original_dir, case_id, target_version, entry, run_id, max_steps=None):
+    def fake_retest(config, original_dir, case_id, target_version, entry, run_id, max_steps=None, env_extra=None):
         spawned.append({"original_dir": Path(original_dir), "case_id": case_id, "target_version": target_version, "entry": entry, "run_id": run_id})
 
     monkeypatch.setattr(server_app, "spawn_retest_run", fake_retest)
@@ -603,7 +604,7 @@ def test_replay_handle_read_only_and_handle_rollback(env, monkeypatch) -> None:
 def test_max_steps_passed_to_spawn(env, monkeypatch) -> None:
     seen: list[int | None] = []
 
-    def fake_spawn(config, plan_path, run_id, max_steps=None):
+    def fake_spawn(config, plan_path, run_id, max_steps=None, env_extra=None):
         seen.append(max_steps)
 
     monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
@@ -617,7 +618,7 @@ def test_max_steps_passed_to_spawn(env, monkeypatch) -> None:
 def test_post_runs_idempotent_for_same_analysis_id(env, monkeypatch) -> None:
     spawned: list[str] = []
 
-    def fake_spawn(config, plan_path, run_id, max_steps=None):
+    def fake_spawn(config, plan_path, run_id, max_steps=None, env_extra=None):
         spawned.append(run_id)
 
     monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
@@ -664,3 +665,306 @@ def test_pending_run_stop_is_queued_until_run_dir_appears(env, monkeypatch) -> N
     assert control["action"] == "stop_all" and control["source"] == "web"
     status, stop2 = _json(env, "POST", f"/api/runs/{run_id}/stop", {"case_id": "../x"})
     assert status == 400
+
+
+# ---------------------------------------------------------------------------
+# v3 (T-026): models test API, per-run secrets, public sessions & targets
+# ---------------------------------------------------------------------------
+
+def _public_plan_dict() -> dict:
+    data = sample_plan_dict()
+    data["target"]["entry"] = "https://example.com/"
+    data["safety"]["allow_remote"] = True
+    return data
+
+
+def _raw_request(env, method: str, path: str, body: dict | None = None, headers: dict[str, str] | None = None):
+    split = urlsplit(env.base)
+    conn = http.client.HTTPConnection(split.hostname, split.port, timeout=15)
+    try:
+        payload = None
+        request_headers = dict(headers or {})
+        if body is not None:
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=payload, headers=request_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, response.getheaders(), raw
+    finally:
+        conn.close()
+
+
+class _Browser:
+    """Minimal public-mode client that keeps the tj_session cookie."""
+
+    def __init__(self, env, origin: str = "https://tap.example.com") -> None:
+        self.env = env
+        self.origin = origin
+        self.cookie = ""
+
+    def get(self, path: str):
+        headers = {"Cookie": self.cookie} if self.cookie else {}
+        status, hdrs, raw = _raw_request(self.env, "GET", path, headers=headers)
+        self._absorb(hdrs)
+        return status, raw
+
+    def post(self, path: str, body: dict, *, proto: str | None = "https"):
+        headers = {"Origin": self.origin, "Sec-Fetch-Site": "same-origin"}
+        if proto:
+            headers["X-Forwarded-Proto"] = proto
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        status, hdrs, raw = _raw_request(self.env, "POST", path, body, headers=headers)
+        self._absorb(hdrs)
+        return status, json.loads(raw.decode("utf-8"))
+
+    def _absorb(self, hdrs) -> None:
+        for key, value in hdrs:
+            if key.lower() == "set-cookie" and value.startswith("tj_session="):
+                self.cookie = value.split(";", 1)[0]
+
+
+@pytest.fixture()
+def public_env(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TAPJURY_PUBLIC_ORIGIN", "https://tap.example.com")
+    runs_dir = tmp_path / "runs"
+    replay = tmp_path / "replay"
+    _make_run(replay.parent, "replay-demo", started_at="2026-12-22T02:00:00Z")
+    replay.mkdir(parents=True, exist_ok=True)
+    src = tmp_path / "replay-demo"
+    for item in src.iterdir():
+        item.rename(replay / item.name)
+    src.rmdir()
+    _write_json(replay / "run.json", {**json.loads((replay / "run.json").read_text()), "run_id": "replay-demo"})
+    web_dir = tmp_path / "web"
+    (web_dir / "site").mkdir(parents=True)
+    (web_dir / "site" / "index.html").write_text("<title>site</title>", encoding="utf-8")
+    config = ServerConfig(
+        host="127.0.0.1", port=0, runs_dir=runs_dir, replay_dir=replay, web_dir=web_dir, public_mode=True
+    )
+    srv = create_server(config)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        yield types.SimpleNamespace(base=base, config=config, server=srv, runs_dir=runs_dir, replay=replay, tmp=tmp_path)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_models_test_endpoint_classifies_without_echo(env, monkeypatch) -> None:
+    from tapjury.core import models as core_models
+
+    seen: list[tuple[str, dict]] = []
+
+    def fake_test_connection(kind, config, **kwargs):
+        seen.append((kind, dict(config)))
+        if config.get("api_key") == "sk-TESTSECRET1234567890abcdef":
+            return {"ok": True, "status": "connected", "message": "验证通过", "http_status": 200, "latency_ms": 42}
+        return {"ok": False, "status": "missing_config", "message": "请提供此模型的凭据", "http_status": None, "latency_ms": 0}
+
+    monkeypatch.setattr(core_models, "test_connection", fake_test_connection)
+    status, data = _json(
+        env,
+        "POST",
+        "/api/models/test",
+        {"kind": "deepseek", "config": {"api_key": "sk-TESTSECRET1234567890abcdef", "model": "deepseek-chat"}},
+    )
+    assert status == 200 and data["status"] == "connected" and data["latency_ms"] == 42
+    assert "sk-TESTSECRET" not in json.dumps(data)
+    assert seen and seen[0][0] == "deepseek" and seen[0][1]["api_key"] == "sk-TESTSECRET1234567890abcdef"
+    status, data = _json(env, "POST", "/api/models/test", {"kind": "deepseek", "config": {"model": "deepseek-chat"}})
+    assert status == 200 and data["status"] == "missing_config"
+    status, data = _json(env, "POST", "/api/models/test", {"kind": "other", "config": {}})
+    assert status == 400 and data["code"] == "invalid_kind"
+    status, data = _json(env, "POST", "/api/models/test", {"kind": "jev", "config": "x"})
+    assert status == 400 and data["code"] == "invalid_config"
+
+
+def test_run_model_config_writes_0600_secrets_file(env, monkeypatch) -> None:
+    captured: dict = {}
+
+    def fake_spawn(config, plan_path, run_id, max_steps=None, env_extra=None):
+        captured["env_extra"] = dict(env_extra or {})
+
+    monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
+    secret = "sk-TESTSECRET-abcdef0123456789"
+    status, data = _json(
+        env,
+        "POST",
+        "/api/runs",
+        {
+            "plan": sample_plan_dict(),
+            "model_config": {"deepseek": {"api_key": secret, "model": "deepseek-chat"}, "jev": None},
+        },
+    )
+    assert status == 202
+    assert secret not in json.dumps(data)
+    secret_file = Path(captured["env_extra"]["TAPJURY_MODEL_CONFIG_FILE"])
+    assert secret_file.is_file()
+    assert str(secret_file.parent) == str(env.config.secrets_dir)
+    assert not secret_file.is_relative_to(env.runs_dir)
+    assert (secret_file.stat().st_mode & 0o777) == 0o600
+    assert (secret_file.parent.stat().st_mode & 0o777) == 0o700
+    stored = json.loads(secret_file.read_text(encoding="utf-8"))
+    assert stored["deepseek"]["api_key"] == secret and stored["model_mode"] == "deepseek"
+    assert stored["jev"] is None
+    # Jev enabled changes the recorded mode.
+    status, data = _json(
+        env,
+        "POST",
+        "/api/runs",
+        {
+            "plan": sample_plan_dict(),
+            "model_config": {
+                "deepseek": {"api_key": secret},
+                "jev": {"api_key": "jev-SYNTHETIC-KEY-0001"},
+            },
+        },
+    )
+    assert status == 202
+    stored2 = json.loads(Path(captured["env_extra"]["TAPJURY_MODEL_CONFIG_FILE"]).read_text(encoding="utf-8"))
+    assert stored2["model_mode"] == "deepseek+jev"
+    for bad in (
+        {"deepseek": {"model": "deepseek-chat"}},
+        {"unknown": {"api_key": "x"}},
+        "not-an-object",
+    ):
+        status, data = _json(env, "POST", "/api/runs", {"plan": sample_plan_dict(), "model_config": bad})
+        assert status == 400 and data["code"] == "invalid_model_config"
+
+
+def test_public_target_validation_and_child_env(monkeypatch) -> None:
+    assert not server_app._validate_public_target("http://127.0.0.1:8765/")
+    assert not server_app._validate_public_target("http://169.254.169.254/latest/meta-data/")
+    assert not server_app._validate_public_target("http://10.0.0.5/")
+    assert not server_app._validate_public_target("http://[::1]/")
+    assert not server_app._validate_public_target("http://localhost/")
+
+    def fake_getaddrinfo(host, *_args, **_kwargs):
+        table = {
+            "public.test": ["93.184.216.34"],
+            "priv.test": ["10.1.2.3"],
+            "mixed.test": ["93.184.216.34", "192.168.1.9"],
+        }
+        if host not in table:
+            raise OSError("unknown host")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in table[host]]
+
+    monkeypatch.setattr(server_app.socket, "getaddrinfo", fake_getaddrinfo)
+    assert server_app._validate_public_target("https://public.test/")
+    assert not server_app._validate_public_target("https://priv.test/")
+    assert not server_app._validate_public_target("https://mixed.test/")
+    assert not server_app._validate_public_target("https://unknown.test/")
+
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "dev-token")
+    monkeypatch.setenv("TAPJURY_LLM_TOKEN", "dev-token-2")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "dev-deepseek")
+    monkeypatch.setenv("JEV_API_KEY", "dev-jev")
+    monkeypatch.setenv("TAPJURY_MODEL_CONFIG_FILE", "/tmp/inherited.json")
+    public_cfg = ServerConfig(runs_dir="/tmp/tj-x/runs", public_mode=True)
+    env_pub = server_app._child_env(public_cfg, {"TAPJURY_MODEL_CONFIG_FILE": "/tmp/run-secret.json", "KEEP": "1"})
+    for key in ("ANTHROPIC_AUTH_TOKEN", "TAPJURY_LLM_TOKEN", "DEEPSEEK_API_KEY", "JEV_API_KEY"):
+        assert key not in env_pub
+    assert env_pub["TAPJURY_MODEL_CONFIG_FILE"] == "/tmp/run-secret.json"
+    local_cfg = ServerConfig(runs_dir="/tmp/tj-x/runs")
+    env_local = server_app._child_env(local_cfg, None)
+    assert env_local["ANTHROPIC_AUTH_TOKEN"] == "dev-token"
+
+
+def test_public_mode_sessions_isolation_and_https(public_env, monkeypatch) -> None:
+    monkeypatch.setattr(server_app, "_validate_public_target", lambda url: urlsplit(url).hostname == "example.com")
+    from tapjury.core import models as core_models
+
+    monkeypatch.setattr(
+        core_models,
+        "test_connection",
+        lambda kind, config, **kw: {"ok": True, "status": "connected", "message": "ok", "http_status": 200, "latency_ms": 5},
+    )
+    spawned: list[dict] = []
+
+    def fake_spawn(config, plan_path, run_id, max_steps=None, env_extra=None):
+        spawned.append({"run_id": run_id, "env_extra": dict(env_extra or {})})
+
+    monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
+    fake = _fake_planner(Plan.from_dict(_public_plan_dict()))
+    monkeypatch.setitem(sys.modules, "tapjury.core.planner", fake)
+    a = _Browser(public_env)
+    b = _Browser(public_env)
+    status, raw = a.get("/")
+    assert status == 200 and a.cookie.startswith("tj_session=")
+    status, raw = b.get("/")
+    assert status == 200 and b.cookie.startswith("tj_session=") and b.cookie != a.cookie
+    health = json.loads(a.get("/api/health")[1])
+    assert health["public"] is True
+
+    # Credential endpoints require trusted HTTPS (proxy header).
+    status, data = a.post("/api/models/test", {"kind": "deepseek", "config": {"api_key": "sk-x"}}, proto=None)
+    assert status == 403 and data["code"] == "https_required"
+    status, data = a.post("/api/models/test", {"kind": "deepseek", "config": {"api_key": "sk-x"}})
+    assert status == 200 and data["status"] == "connected"
+
+    mc = {"deepseek": {"api_key": "sk-USER-A-KEY-000000000000"}}
+    # Local targets are rejected in public mode.
+    status, data = a.post("/api/analyze", {"url": "http://127.0.0.1:8765/", "model_config": mc})
+    assert status == 400 and data["code"] == "target_not_allowed"
+    # Model config is mandatory in public mode.
+    status, data = a.post("/api/analyze", {"url": "https://example.com/"})
+    assert status == 400 and data["code"] == "missing_model_config"
+    status, data = a.post("/api/analyze", {"url": "https://example.com/", "model_config": mc})
+    assert status == 200
+    assert fake._calls[-1]["allow_remote"] is True and fake._calls[-1]["model_config"]["api_key"] == "sk-USER-A-KEY-000000000000"
+    analysis_id = data["analysis_id"]
+    # Session B cannot use session A's analysis or run.
+    status, data = b.post("/api/runs", {"analysis_id": analysis_id, "model_config": mc})
+    assert status == 404 and data["code"] == "analysis_not_found"
+    status, data = a.post("/api/runs", {"analysis_id": analysis_id, "model_config": mc})
+    assert status == 202
+    run_id = data["run_id"]
+    assert spawned and spawned[-1]["run_id"] == run_id
+    secret_file = Path(spawned[-1]["env_extra"]["TAPJURY_MODEL_CONFIG_FILE"])
+    assert secret_file.is_file() and (secret_file.stat().st_mode & 0o777) == 0o600
+    status, _ = a.get(f"/api/runs/{run_id}")
+    assert status == 200
+    status, _ = b.get(f"/api/runs/{run_id}")
+    assert status == 404
+    status, raw = b.get("/api/runs")
+    assert run_id not in raw.decode()
+    status, raw = a.get("/api/runs")
+    assert run_id in raw.decode()
+    status, data = b.post(f"/api/runs/{run_id}/stop", {"case_id": None})
+    assert status == 404
+    status, data = a.post(f"/api/runs/{run_id}/stop", {"case_id": None})
+    assert status == 200 and data.get("queued_stop") is True
+
+    # Simulate the runner creating the run dir with a report; B still cannot read it.
+    run_dir = public_env.runs_dir / run_id
+    _write_json(
+        run_dir / "run.json",
+        {"schema_version": 1, "run_id": run_id, "started_at": "2026-12-22T10:00:00Z", "finished_at": "2026-12-22T10:00:05Z", "status": "completed", "cases_planned": ["N-01"]},
+    )
+    _write_json(
+        run_dir / "report.json",
+        {"schema_version": 1, "run_id": run_id, "counts": {"must_total": 1}, "issues": [{"id": "I-01"}], "ux_findings": [], "comparison": []},
+    )
+    (run_dir / "evidence" / "N-01").mkdir(parents=True, exist_ok=True)
+    (run_dir / "evidence" / "N-01" / "step-0000.png").write_bytes(b"\x89PNG\r\n\x1a\nx")
+    assert a.get(f"/api/runs/{run_id}")[0] == 200
+    assert b.get(f"/api/runs/{run_id}")[0] == 404
+    assert b.get(f"/api/runs/{run_id}/report")[0] == 404
+    assert b.get(f"/runs/{run_id}/report.json")[0] == 404
+    assert b.get(f"/runs/{run_id}/evidence/N-01/step-0000.png")[0] == 404
+    assert a.get(f"/runs/{run_id}/report.json")[0] == 200
+    monkeypatch.setattr(server_app, "rebuild_report", lambda run_dir: {})
+    status, data = b.post(f"/api/runs/{run_id}/handle", {"issue_id": "I-01", "handled": True})
+    assert status == 404
+    status, data = a.post(f"/api/runs/{run_id}/handle", {"issue_id": "I-01", "handled": True})
+    assert status == 200
+    # Replay demo stays public read-only for every session.
+    assert b.get("/api/runs/replay-demo")[0] == 200
+    assert b.get("/api/runs/replay-demo/report")[0] == 200
+    status, data = b.post("/api/runs/replay-demo/handle", {"issue_id": "I-01", "handled": True})
+    assert status == 400 and data["code"] == "replay_read_only"
