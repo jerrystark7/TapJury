@@ -100,7 +100,7 @@ uv run python -c "from tapjury.shared.models import Plan; a=Plan.load('samples/n
 
 3. 预期结果：产生新的运行目录（`retest_of` 指向原 B 运行），原运行目录的任何文件都不被修改；新报告的 `comparison` 中 N-03 为 `current_result: PASS`、`status: verified_resolved`，原 FAIL 证据与结论保留；未重跑的 N-01/N-02 不更新。
 
-说明：`tapjury` CLI（`run/retest/report/handle/stop/status`）、core、web 执行器与 report 已合入 `main`；T-008 对候选 `ebe1e7d` 的独立端到端实机验收记录见 `docs/qa/T-008-acceptance.md`（PASS）。升级后的 Web 流程（`tapjury serve`、`/api/analyze` 自动规划、`/live/<id>` 实况、`/report/<id>` 报告、`run/retest --live` 与三宿主 Skill）以 `docs/qa/T-019-upgrade-acceptance.md`、`docs/product/upgrade/*` 与 `docs/contracts-live.md` 为准；基线尚未合入 T-017（`tapjury serve`/`--live`、Skill 可视化），相关项在升级验收计划中记录阻塞与恢复条件。
+说明：`tapjury` CLI（`run/retest/report/handle/stop/status`）、core、web 执行器与 report 已合入 `main`；T-008 对候选 `ebe1e7d` 的独立端到端实机验收记录见 `docs/qa/T-008-acceptance.md`（PASS）。升级后的 Web 流程已合入：`tapjury serve`、`/api/analyze` 自动规划、`/live/<id>` 实况、`/report/<id>` 报告、`run/retest --live` 与三宿主 Skill 文档（T-017）；`--live` 自启的本地服务在运行结束后保持运行以便查看实况/报告（停止方式见 CLI 结束提示），行为以 `docs/contracts-live.md` 与 `docs/product/upgrade/*` 为准；升级验收记录见 `docs/qa/T-019-upgrade-acceptance.md`、`docs/qa/T-021-upgrade-acceptance.md`、`docs/qa/T-021R-retest.md`。三宿主真实会话内的 Skill 调用仍未实测/未验收（不夸大）。
 
 ## 自检（真实 Chrome 黑盒测试）
 
@@ -112,4 +112,4 @@ uv run pytest tests/samples -q
 - 不使用 Playwright 自带 Chromium 或任何 Mock/测试替身顶替真实 Chrome；只有本机确实找不到 Chrome 时才 `pytest.skip` 并写明原因（跳过的测试不计为实机通过）。
 - 测试内以 `sys.executable` 子进程启动 `samples/notes-app/server.py --port 0`（模块级 fixture 分别启动 good/buggy/fixed），每个测试使用独立 browser context（localStorage 隔离），断言均为真实浏览器操作与可见结果。
 
-相关文档：[acceptance.md](acceptance.md)（黑盒验收步骤与预期结果）、`docs/qa/T-005-notes-sample.md`（T-005 验收记录）、`docs/qa/T-008-acceptance.md`（T-008 端到端实机验收记录）、`docs/qa/T-019-upgrade-acceptance.md`（升级验收计划与基线初测）。
+相关文档：[acceptance.md](acceptance.md)（黑盒验收步骤与预期结果）、`docs/qa/T-005-notes-sample.md`（T-005 验收记录）、`docs/qa/T-008-acceptance.md`（T-008 端到端实机验收记录）、`docs/qa/T-019-upgrade-acceptance.md`（升级验收计划与基线初测）、`docs/qa/T-021-upgrade-acceptance.md`（升级正式验收记录）、`docs/qa/T-021R-retest.md`（候选 `0b94114` 复测记录）。
