@@ -41,7 +41,7 @@
 
 ## 3. 全量 pytest
 
-- 命令：`cd /Users/jerrystark/orca/workspaces/TapJury/tjqa && TAPJURY_HEADLESS=1 ~/.local/bin/uv run pytest -q`
+- 命令：`cd ~/orca/workspaces/TapJury/tjqa && TAPJURY_HEADLESS=1 ~/.local/bin/uv run pytest -q`
 - 日志：`.tapjury/t064/logs/pytest-final.log` → 尾行 **`923 passed, 5 skipped in 324.72s (0:05:24)`**，`EXIT=0`。
 - 说明：5 项 skip 为既有 live/真实 Jev 门控（无凭据）；本次全量一次通过，无抖动、无单跑复测。T-061 时的 10 项旧样例耦合失败与 1 项超时已随 T-063 测试联动修复消失。
 
