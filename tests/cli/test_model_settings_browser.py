@@ -1342,3 +1342,141 @@ def test_panel_works_standalone_without_topbar_hooks(
         assert page.evaluate("window.TapJuryModelSettings.isReady()") is False
         assert page.evaluate("window.TapJuryModelSettings.getModelConfig()") is None
         assert logs["pageerror"] == []
+
+
+def test_context_string_from_site_gate_is_preserved_including_readonly(
+    chrome_browser: Any, stub
+) -> None:
+    _state, base = stub
+    with open_page(chrome_browser, base + "/harness") as (page, logs):
+        # Simulates web/site/site.js missing-model gate passing string context.
+        page.evaluate(
+            """() => window.TapJuryModelSettings.open({
+                reason: 'need-model',
+                context: '返回网页测试 · 已保留网址、目标和 5 人设置'
+            })"""
+        )
+        expect(page.locator("#tj-model-settings-panel")).to_be_visible()
+        expect(page.locator("#tj-model-settings-context")).to_have_text(
+            "返回网页测试 · 已保留网址、目标和 5 人设置"
+        )
+        expect(page.locator("#tj-model-settings-primary")).to_have_text("返回并继续规划")
+        expect(page.locator("#tj-model-settings-primary")).to_be_disabled()
+        expect(page.locator("#tj-model-settings-primary-hint")).to_have_text(
+            "请先验证并启用测试用户模型"
+        )
+
+        # Direct string open() (with surrounding whitespace) is trimmed;
+        # a string without the 返回网页测试 prefix gets it prepended.
+        page.evaluate(
+            "() => window.TapJuryModelSettings.open('  返回网页测试 · 已保留网址和目标  ')"
+        )
+        expect(page.locator("#tj-model-settings-context")).to_have_text(
+            "返回网页测试 · 已保留网址和目标"
+        )
+        page.evaluate("() => window.TapJuryModelSettings.open('已保留 3 人设置')")
+        expect(page.locator("#tj-model-settings-context")).to_have_text(
+            "返回网页测试 · 已保留 3 人设置"
+        )
+
+        # Object context behavior is unchanged.
+        page.evaluate(
+            "() => window.TapJuryModelSettings.open({reason:'need-model', context:{url:'http://127.0.0.1:8765/', goal:'清单', userCount:2}})"
+        )
+        expect(page.locator("#tj-model-settings-context")).to_have_text(
+            "返回网页测试 · 已保留网址、目标和 2 人设置"
+        )
+
+        # Empty string context with need-model still shows the base line;
+        # a non-gate reason without context keeps the context line hidden.
+        page.evaluate(
+            "() => window.TapJuryModelSettings.open({reason:'need-model', context:'   '})"
+        )
+        expect(page.locator("#tj-model-settings-context")).to_have_text("返回网页测试")
+        page.evaluate("() => window.TapJuryModelSettings.open({reason:'manual'})")
+        expect(page.locator("#tj-model-settings-context")).to_be_hidden()
+        assert logs["pageerror"] == []
+
+    port = urlsplit(base).port
+    insecure_url = f"http://insecure.tapjury.test:{port}/harness"
+    with open_page(chrome_browser, insecure_url) as (page, logs):
+        page.evaluate(
+            """() => window.TapJuryModelSettings.open({
+                reason: 'need-model',
+                context: '返回网页测试 · 已保留网址、目标和 5 人设置'
+            })"""
+        )
+        expect(page.locator("#tj-model-settings-readonly")).to_be_visible()
+        expect(page.locator("#tj-model-settings-context")).to_have_text(
+            "返回网页测试 · 已保留网址、目标和 5 人设置"
+        )
+        expect(page.locator("#tj-model-settings-primary")).to_be_disabled()
+        expect(page.locator("#tj-model-settings-primary-hint")).to_have_text(
+            "仅浏览样例 · 不接收模型凭据"
+        )
+        assert logs["pageerror"] == []
+
+
+def test_escape_and_focus_trap_hold_when_focus_falls_to_body(
+    chrome_browser: Any, stub
+) -> None:
+    state, base = stub
+    with open_page(chrome_browser, base + "/harness", width=390, height=844) as (page, logs):
+        panel = page.locator("#tj-model-settings-panel")
+        in_panel = (
+            "!!(document.activeElement && "
+            "document.getElementById('tj-model-settings-panel').contains(document.activeElement))"
+        )
+
+        page.click("#tj-model-settings-open")
+        expect(panel).to_be_visible()
+        page.evaluate("document.activeElement && document.activeElement.blur()")
+        assert page.evaluate("document.activeElement === document.body") is True
+
+        # Tab with focus on body pulls focus back into the dialog.
+        page.keyboard.press("Tab")
+        assert page.evaluate(in_panel) is True
+
+        # Escape still closes when focus escaped to body; focus returns to trigger.
+        page.evaluate("document.activeElement && document.activeElement.blur()")
+        assert page.evaluate("document.activeElement === document.body") is True
+        page.keyboard.press("Escape")
+        expect(panel).to_be_hidden()
+        assert page.evaluate("document.activeElement && document.activeElement.id") == "tj-model-settings-open"
+
+        # Repeated open/close cycles must not leak document keydown listeners.
+        for _ in range(3):
+            page.click("#tj-model-settings-open")
+            expect(panel).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(panel).to_be_hidden()
+        page.focus("#tj-model-settings-open")
+        page.keyboard.press("Escape")
+        assert page.evaluate("document.getElementById('tj-model-settings-root').hidden") is True
+        page.keyboard.press("Tab")
+        assert page.evaluate(in_panel) is False
+
+        # After "本次会话使用" hides the form, focus stays inside the panel.
+        page.click("#tj-model-settings-open")
+        expect(panel).to_be_visible()
+        page.select_option("#tj-model-settings-deepseek-model", "__custom__")
+        page.fill("#tj-model-settings-deepseek-model-custom", "deepseek-chat-focus-check")
+        page.fill("#tj-model-settings-deepseek-key", SECRET)
+        state.probe_queue = [connected_probe(latency_ms=10)]
+        page.click("#tj-model-settings-deepseek-test")
+        expect(page.locator("#tj-model-settings-deepseek-result")).to_have_attribute(
+            "data-state", "connected"
+        )
+        page.click("#tj-model-settings-deepseek-use")
+        expect(page.locator("#tj-model-settings-deepseek-configured")).to_be_visible()
+        focus_state = page.evaluate(
+            "(() => { const a = document.activeElement;"
+            " return { id: a && a.id, tag: a && a.tagName,"
+            " inPanel: !!(a && document.getElementById('tj-model-settings-panel').contains(a)) }; })()"
+        )
+        assert focus_state["inPanel"] is True, focus_state
+        assert focus_state["tag"] != "BODY", focus_state
+        page.keyboard.press("Escape")
+        expect(panel).to_be_hidden()
+        assert page.evaluate("document.activeElement && document.activeElement.id") == "tj-model-settings-open"
+        assert_no_secret_leaks(page, logs, SECRET)
