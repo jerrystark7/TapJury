@@ -41,6 +41,8 @@ class _StubState:
         self.lock = threading.Lock()
         self.health_ok = True
         self.health_calls = 0
+        # Value sent as /api/health "runs_dir"; None omits the field entirely.
+        self.runs_dir: Any = ""
         self.plan_requests: list[dict[str, Any]] = []
         self.retest_requests: list[tuple[str, dict[str, Any]]] = []
         self.stop_requests: list[tuple[str, dict[str, Any]]] = []
@@ -99,7 +101,14 @@ class _StubHandler(http.server.BaseHTTPRequestHandler):
                 state.health_calls += 1
                 ok = state.health_ok
             if ok:
-                return self._send(200, {"ok": True, "version": "0.1.0", "runs_dir": "", "allow_remote": False})
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "version": "0.1.0",
+                    "allow_remote": False,
+                }
+                if state.runs_dir is not None:
+                    payload["runs_dir"] = state.runs_dir
+                return self._send(200, payload)
             return self._send(503, {"error": "starting", "code": "unavailable"})
         if path.startswith("/api/runs/") and path.endswith("/report"):
             run_id = path[len("/api/runs/") : -len("/report")].strip("/")
@@ -220,6 +229,7 @@ def test_run_live_posts_plan_prints_urls_immediately_progress_and_exit_0(
     plan = write_plan(tmp_path, notes_plan_dict(["N-01", "N-02"]))
     plan_doc = json.loads(plan.read_text(encoding="utf-8"))
     runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
     _write_live_events(
         runs_dir,
         state.run_id,
@@ -267,7 +277,7 @@ def test_run_live_posts_plan_prints_urls_immediately_progress_and_exit_0(
     captured = capsys.readouterr()
     assert code == 0
     assert captured.err == ""
-    assert state.plan_requests == [{"plan": plan_doc}]
+    assert state.plan_requests == [{"plan": plan_doc, "max_steps": 20}]
     assert state.run_id in state.detail_requests
     assert state.report_requests == [state.run_id]
     assert len(state.detail_requests) >= 3
@@ -319,6 +329,7 @@ def test_run_live_json_summary_has_urls_and_pure_stdout(
     }
     plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
     runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
     _write_live_events(
         runs_dir,
         state.run_id,
@@ -429,6 +440,7 @@ def test_run_live_exit_code_from_report_counts(
     state.report = {"schema_version": 1, "run_id": state.run_id, "counts": counts}
     plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
     runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
 
     code = cli.main(
         [
@@ -459,6 +471,7 @@ def test_run_live_error_status_and_missing_report_exit_4(
     state.report = None
     plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
     runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
     code = cli.main(
         ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--live", "--json"]
     )
@@ -474,6 +487,7 @@ def test_run_live_error_status_and_missing_report_exit_4(
     ]
     state.detail_requests.clear()
     state.report_requests.clear()
+    state.runs_dir = str((runs_dir / "b").resolve())
     code = cli.main(
         ["run", "--plan", str(plan), "--runs-dir", str(runs_dir / "b"), "--live"]
     )
@@ -491,6 +505,7 @@ def test_run_live_service_and_local_plan_errors_exit_3(
     state.create_body = {"error": "invalid plan: bad", "code": "invalid_plan"}
     plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
     runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
     code = cli.main(
         ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--live"]
     )
@@ -574,6 +589,7 @@ def test_retest_live_uses_run_dir_basename_and_posts_retest_body(
         },
     }
     runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
     original_dir = runs_dir / "r-orig-basename"
     original_dir.mkdir(parents=True)
     # Deliberately no plan.json/run.json: --live takes the original run_id from
@@ -618,7 +634,12 @@ def test_retest_live_uses_run_dir_basename_and_posts_retest_body(
     assert state.retest_requests == [
         (
             "r-orig-basename",
-            {"case_id": "N-03", "target_version": "C", "entry": None},
+            {
+                "case_id": "N-03",
+                "target_version": "C",
+                "entry": None,
+                "max_steps": 20,
+            },
         )
     ]
     assert _line_value(captured.out, "run_id") == state.retest_run_id
@@ -658,6 +679,7 @@ def test_retest_live_uses_run_dir_basename_and_posts_retest_body(
                 "case_id": "N-03",
                 "target_version": "D",
                 "entry": "http://127.0.0.1:9999/",
+                "max_steps": 20,
             },
         )
     ]
@@ -672,6 +694,7 @@ def test_retest_live_validation_errors_and_m02_exit_3(
 ) -> None:
     state, _base = stub
     runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
     original_dir = runs_dir / "r-orig"
     original_dir.mkdir(parents=True)
 
@@ -812,6 +835,7 @@ def test_run_live_autostarts_server_on_env_port_and_stops_it(
     monkeypatch.setattr(cli, "LIVE_POLL_INTERVAL", 0.01)
     monkeypatch.setattr(cli, "SERVER_START_TIMEOUT", 2.0)
     runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
     plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
 
     def fake_spawn(cmd):
@@ -877,6 +901,7 @@ def test_run_live_autostart_passes_allow_remote_when_plan_authorizes_it(
     plan_doc["target"]["entry"] = "https://example.com/"
     plan_doc["safety"]["allow_remote"] = True
     plan = write_plan(tmp_path, plan_doc)
+    state.runs_dir = str((tmp_path / "runs").resolve())
 
     def fake_spawn(cmd):
         spawned.append(list(cmd))
@@ -962,3 +987,393 @@ def test_run_live_real_serve_autostart_blocked_without_model_and_cleans_up(
             closed = True
             break
     assert closed, "auto-started tapjury serve process is still listening after run"
+
+
+ONE_PASS_COUNTS = {
+    "must_total": 1,
+    "attempted": 1,
+    "conclusive": 1,
+    "pass": 1,
+    "fail": 0,
+    "blocked": 0,
+    "not_run": 0,
+}
+
+
+def _completed_stub(state: _StubState, run_id: str | None = None) -> None:
+    state.detail_sequence = [
+        {"status": "completed", "pending": False, "report_available": True}
+    ]
+    state.report = {
+        "schema_version": 1,
+        "run_id": run_id or state.run_id,
+        "counts": dict(ONE_PASS_COUNTS),
+    }
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_run_live_refuses_existing_service_with_mismatched_runs_dir(
+    tmp_path: Path,
+    stub,
+    capsys: pytest.CaptureFixture[str],
+    as_json: bool,
+) -> None:
+    state, _base = stub
+    runs_dir = tmp_path / "runs"
+    other_dir = tmp_path / "other-runs"
+    state.runs_dir = str(other_dir.resolve())
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+
+    argv = ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--live"]
+    if as_json:
+        argv.append("--json")
+    code = cli.main(argv)
+    captured = capsys.readouterr()
+    assert code == 3
+    # Error only on stderr; stdout stays empty/pure for --json consumers.
+    assert captured.out == ""
+    assert "--runs-dir" in captured.err
+    assert "TAPJURY_SERVER_URL" in captured.err
+    assert str(runs_dir.resolve()) in captured.err
+    assert str(other_dir.resolve()) in captured.err
+    assert state.health_calls >= 1
+    # No run request, no polling, and no auto-started second server.
+    assert state.plan_requests == []
+    assert state.detail_requests == []
+    assert state.report_requests == []
+
+
+def test_retest_live_refuses_existing_service_with_mismatched_runs_dir(
+    tmp_path: Path,
+    stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, _base = stub
+    runs_dir = tmp_path / "runs"
+    original_dir = runs_dir / "r-orig"
+    original_dir.mkdir(parents=True)
+    state.runs_dir = str((tmp_path / "elsewhere").resolve())
+
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(original_dir),
+            "--case",
+            "N-03",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert captured.out == ""
+    assert "--runs-dir" in captured.err and "TAPJURY_SERVER_URL" in captured.err
+    assert state.plan_requests == []
+    assert state.retest_requests == []
+    assert state.detail_requests == []
+
+
+@pytest.mark.parametrize("bad_runs_dir", [None, "", 123])
+def test_run_live_refuses_health_without_comparable_runs_dir(
+    tmp_path: Path,
+    stub,
+    capsys: pytest.CaptureFixture[str],
+    bad_runs_dir: Any,
+) -> None:
+    state, _base = stub
+    state.runs_dir = bad_runs_dir
+    runs_dir = tmp_path / "runs"
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+
+    code = cli.main(
+        ["run", "--plan", str(plan), "--runs-dir", str(runs_dir), "--live", "--json"]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert captured.out == ""
+    assert "/api/health" in captured.err and "runs_dir" in captured.err
+    assert "--runs-dir" in captured.err and "TAPJURY_SERVER_URL" in captured.err
+    assert state.plan_requests == []
+    assert state.detail_requests == []
+    assert state.report_requests == []
+
+
+def test_run_live_reuses_matching_runs_dir_with_tilde_and_relative_paths(
+    tmp_path: Path,
+    stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, _base = stub
+    runs_dir = tmp_path / "runs"
+    runs_dir_abs = runs_dir.resolve()
+    state.runs_dir = str(runs_dir_abs)
+    _completed_stub(state)
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    _write_live_events(
+        runs_dir_abs,
+        state.run_id,
+        [
+            (
+                "case_started",
+                "N-01",
+                {"case_id": "N-01", "user_name": "新手", "title": "任务 N-01"},
+            ),
+            (
+                "verdict",
+                "N-01",
+                {"case_id": "N-01", "result": "PASS", "reason": "通过", "issue": None},
+            ),
+        ],
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    for runs_dir_arg in ("~/runs", "runs"):
+        state.plan_requests.clear()
+        state.detail_requests.clear()
+        state.report_requests.clear()
+        state.health_calls = 0
+        code = cli.main(
+            [
+                "run",
+                "--plan",
+                str(plan),
+                "--runs-dir",
+                runs_dir_arg,
+                "--live",
+                "--json",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == 0, captured.err
+        summary = json.loads(captured.out)
+        assert summary["run_id"] == state.run_id
+        assert summary["run_dir"] == str(runs_dir_abs / state.run_id)
+        assert summary["report_md"] == str(runs_dir_abs / state.run_id / "report.md")
+        assert summary["report_json"] == str(runs_dir_abs / state.run_id / "report.json")
+        assert summary["exit_code"] == 0
+        assert "[N-01]" in captured.err
+        assert state.health_calls == 1
+        assert state.plan_requests and state.plan_requests[0]["max_steps"] == 20
+        assert len(state.detail_requests) == 1
+        assert state.report_requests == [state.run_id]
+
+
+def test_run_live_forwards_max_steps_in_request_body(
+    tmp_path: Path,
+    stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, _base = stub
+    _completed_stub(state)
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    plan_doc = json.loads(plan.read_text(encoding="utf-8"))
+    runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
+
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--max-steps",
+            "5",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert state.plan_requests == [{"plan": plan_doc, "max_steps": 5}]
+    assert json.loads(captured.out)["exit_code"] == 0
+
+
+def test_retest_live_forwards_max_steps_in_request_body(
+    tmp_path: Path,
+    stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, _base = stub
+    _completed_stub(state, state.retest_run_id)
+    runs_dir = tmp_path / "runs"
+    original_dir = runs_dir / "r-orig"
+    original_dir.mkdir(parents=True)
+    state.runs_dir = str(runs_dir.resolve())
+
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(original_dir),
+            "--case",
+            "N-03",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--max-steps",
+            "7",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert state.retest_requests == [
+        (
+            "r-orig",
+            {
+                "case_id": "N-03",
+                "target_version": "C",
+                "entry": None,
+                "max_steps": 7,
+            },
+        )
+    ]
+    assert json.loads(captured.out)["exit_code"] == 0
+
+
+def test_live_rejects_non_positive_max_steps_locally_before_service(
+    tmp_path: Path,
+    stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, _base = stub
+    _completed_stub(state)
+    runs_dir = tmp_path / "runs"
+    original_dir = runs_dir / "r-orig"
+    original_dir.mkdir(parents=True)
+    state.runs_dir = str(runs_dir.resolve())
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--max-steps",
+            "0",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "max-steps" in captured.err
+    assert state.plan_requests == []
+
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(original_dir),
+            "--case",
+            "N-03",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--max-steps",
+            "-1",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "max-steps" in captured.err
+    assert state.retest_requests == []
+    assert state.health_calls == 0
+
+
+def test_run_live_server_max_steps_400_maps_to_exit_3_without_retry(
+    tmp_path: Path,
+    stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, _base = stub
+    state.create_status = 400
+    state.create_body = {
+        "error": "max_steps must be an integer between 1 and 200",
+        "code": "invalid_max_steps",
+    }
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    runs_dir = tmp_path / "runs"
+    state.runs_dir = str(runs_dir.resolve())
+
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--max-steps",
+            "201",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert captured.out == ""
+    assert "HTTP 400" in captured.err
+    assert "invalid_max_steps" in captured.err
+    assert "max_steps must be an integer between 1 and 200" in captured.err
+    assert len(state.plan_requests) == 1
+    assert state.plan_requests[0]["max_steps"] == 201
+    assert state.detail_requests == []
+    assert state.report_requests == []
+
+
+def test_retest_live_server_max_steps_400_maps_to_exit_3_without_retry(
+    tmp_path: Path,
+    stub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, _base = stub
+    state.retest_status = 400
+    state.retest_body = {
+        "error": "max_steps must be an integer between 1 and 200",
+        "code": "invalid_max_steps",
+    }
+    runs_dir = tmp_path / "runs"
+    original_dir = runs_dir / "r-orig"
+    original_dir.mkdir(parents=True)
+    state.runs_dir = str(runs_dir.resolve())
+
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(original_dir),
+            "--case",
+            "N-03",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--live",
+            "--max-steps",
+            "201",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert captured.out == ""
+    assert "HTTP 400" in captured.err
+    assert "invalid_max_steps" in captured.err
+    assert len(state.retest_requests) == 1
+    assert state.retest_requests[0][1]["max_steps"] == 201
+    assert state.detail_requests == []
+    assert state.report_requests == []

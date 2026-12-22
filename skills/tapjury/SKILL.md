@@ -33,14 +33,14 @@ uv run tapjury serve [--host 127.0.0.1] [--port 8790] [--runs-dir DIR] [--allow-
   [--replay-dir samples/replay-demo]
 
 # 运行计划（实时实况流程：自动检查/拉起本地服务，立即输出 run_id 与可点击地址）
-uv run tapjury run --plan <plan.json> [--runs-dir DIR] --live [--json]
+uv run tapjury run --plan <plan.json> [--runs-dir DIR] --live [--max-steps N] [--json]
 
 # 非 live 运行（不启动服务，继续直接写入运行目录，同时 runner 仍写 live/events.jsonl）
 uv run tapjury run --plan <plan.json> [--runs-dir DIR] [--run-id ID] [--max-steps N] [--json]
 
 # 复测原运行中的必测 case（live：由 --run 目录 basename 取原 run_id，经服务创建新运行）
 uv run tapjury retest --run <原 run 目录> --case <case_id> --target-version <VER> \
-  [--entry URL] [--runs-dir DIR] --live [--json]
+  [--entry URL] [--runs-dir DIR] --live [--max-steps N] [--json]
 
 # 非 live 复测（可重复 --case；原运行目录不被修改）
 uv run tapjury retest --run <原 run 目录> --case <case_id> [--case <case_id> ...] \
@@ -59,8 +59,9 @@ uv run tapjury --help
 ### `--live` 服务与输出行为
 
 - 服务基址取 `TAPJURY_SERVER_URL`，否则默认 `http://127.0.0.1:${TAPJURY_SERVER_PORT:-8790}`。
-- CLI 先 `GET /api/health`；不可用时在后台以同一 `--runs-dir` 启动 `tapjury serve` 并等待最多 5 秒。运行结束后会自动关闭这个由本次命令拉起的后台服务，避免遗留进程占用端口（原本已在运行或外部设置的服务不会被关闭）。
-- `run --live` 读取 `--plan` 内容并 `POST /api/runs {"plan": …}`；`retest --live` 由 `--run <目录>` 的 basename 取得原 `run_id` 后 `POST /api/runs/<原 run_id>/retest {"case_id","target_version","entry"}`（live 每次仅支持一个 `--case`；新运行 `run_id` 由服务生成，不能配合 `--run-id`）。
+- CLI 先 `GET /api/health`；若已有健康服务，会核对 health 返回的 `runs_dir`（服务端解析后的绝对路径）与本次 `--runs-dir`（`~` 展开并 `resolve()` 后的路径）：一致才复用；不一致、缺少 `runs_dir` 或无法比较时**不复用也不另起第二个服务**，直接以退出码 3 报错，并提示统一 `--runs-dir` 或设置 `TAPJURY_SERVER_URL` 指向匹配的服务（`--json` 时错误只写 stderr，stdout 保持为空/纯 JSON）。服务不可用时在后台以同一 `--runs-dir` 启动 `tapjury serve` 并等待最多 5 秒。运行结束后会自动关闭这个由本次命令拉起的后台服务，避免遗留进程占用端口（原本已在运行或外部设置的服务不会被关闭）。
+- `run --live` 读取 `--plan` 内容并 `POST /api/runs {"plan": …, "max_steps": N}`；`retest --live` 由 `--run <目录>` 的 basename 取得原 `run_id` 后 `POST /api/runs/<原 run_id>/retest {"case_id","target_version","entry","max_steps": N}`（live 每次仅支持一个 `--case`；新运行 `run_id` 由服务生成，不能配合 `--run-id`）。
+- `--max-steps`（默认 20）在 `--live` 下同样生效：CLI 侧与既有非 live 一致校验为正整数（非正数退出码 3，不联系服务）；服务端接受 1–200 的整数并透传给运行子进程。若服务端返回 400 校验错误（如 `invalid_max_steps`），CLI 按既有错误处理映射为退出码 3，且不重试。
 - 启动请求被受理（HTTP 202）后，CLI **立即**输出 `run_id`、可点击的完整 `live_url`（`{base}/live/<run_id>`）与 `report_url`（`{base}/report/<run_id>`），绝不等待运行结束。
 - 随后 CLI 轮询 `GET /api/runs/<id>`（间隔 ≤1 秒）并从 `<runs_dir>/<id>/live/events.jsonl` 打印逐人进度的一行式摘要（仅 `case_started`/`status`/`verdict`；**不打印任何模型思考或原始输出**）。
 - 运行结束后按 `GET /api/runs/<id>/report` 的 `counts` 计算退出码并打印报告路径与 URL。`--json` 摘要字段为 `run_id, run_dir, report_json, report_md, counts, exit_code, live_url, report_url`（非 live 时 `live_url`/`report_url` 为 `null`）；`--live --json` 时 stdout 只输出最终 JSON，即时信息与逐人进度写到 stderr，保持机器可读。
@@ -73,7 +74,7 @@ uv run tapjury --help
 | `0` | 全部必测 PASS | 逐项核对证据后汇报通过；不得外推到未测平台或未复测任务 |
 | `1` | 至少一个必测 FAIL | 读取 `report.json` 的 `issues`、受影响 case 与证据，列出待修项；未获授权不得修改产品 |
 | `2` | 没有 FAIL，但至少一个 BLOCKED 或 NOT_RUN（含模型不可用、停止导致未完成） | 读取 `needs_retest` 与缺失条件，说明恢复/启动条件；不得当作通过 |
-| `3` | 用法/计划/配置/服务错误（含平台未支持、目录已存在、无效计划、原运行不完整、服务不可用、`--runs-dir` 位于原运行目录内） | 修正计划/参数/环境后重试，不修改原运行目录绕过校验 |
+| `3` | 用法/计划/配置/服务错误（含平台未支持、目录已存在、无效计划、原运行不完整、服务不可用、已有服务 `runs_dir` 与 `--runs-dir` 不一致或无法比较、`--max-steps` 被服务端拒绝、`--runs-dir` 位于原运行目录内） | 修正计划/参数/环境后重试，不修改原运行目录绕过校验 |
 | `4` | 运行期基础设施错误（崩溃、运行 error 且无终态、报告无法生成等；报告可能不完整） | 如实说明失败与缺口；修复环境后再试，不宣称成功 |
 
 `--json` 在 `run`/`retest` 成功执行后输出机器可读摘要：`run_id`、`run_dir`、`report_json`、`report_md`、`counts`、`exit_code`、`live_url`、`report_url`。无论是否使用 `--json`，都应以 `report.json` 的事实为准。
