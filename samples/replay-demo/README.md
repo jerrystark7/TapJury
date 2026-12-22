@@ -24,11 +24,11 @@
 | `live/events.jsonl` | 真实实况事件流（116 条：`run_started` 1 / `case_started` 3 / `status` 27 / `observation` 27 / `action` 24 / `frame` 30 / `verdict` 3 / `run_finished` 1；`seq` 1–116 连续；`run_id` 全部一致；无 `thought`） |
 | `live/frames/<case>/f-0000NN.jpg` | 真实 Chrome 活动帧（30 张真实 JPEG，1280×800，N-01 10 / N-02 8 / N-03 12，共约 0.64 MiB；全部由同次真实运行采集，未补造） |
 
-## 新样例关键帧对照（供官网/测试更新）
+## 新样例关键帧对照
 
-- 新运行报告的关键帧（N-03）为：**第 7 步 +11s 保存 → 第 8 步 +12s 关闭 → 第 9 步 +13s 重开**；差异 **北门 → 东门**；对应证据 `evidence/N-03/step-0000.png`（E08，初始）、`evidence/N-03/step-0007.png`（E09/E10，保存后“周六在北门集合”+“已保存”）、`evidence/N-03/step-0009.png`（E11，重开后“周六在东门集合”）。
-- **待 TJReport 同步**：当前 `web/site/index.html`（以及相关测试）仍硬编码旧样例路径 `samples/replay-demo/evidence/N-03/step-0002.png` 与 `samples/replay-demo/evidence/N-03/step-0014.png`，以及旧文案“保存后 · E13 · +03 秒”“重开后 · E14 · +17 秒”和页面回退 id `t019-replay-source4`。新样例中 `step-0014.png` 不存在（N-03 仅到第 12 步），因此官网证据段会有一个图片 404 并触发“样例暂不可用 · 重试”；`step-0002.png` 虽仍存在且画面与 `step-0007.png` 相同（首次保存反馈，北门+已保存），官方关键帧应改用 `step-0007.png` 与 `step-0009.png`、更新 E 编号与时间，并同步测试与回放回退链接。
-- 在实际 `tapjury serve` 上核对（干净 `runs-dir`，详见 `docs/qa/T-054-r2-r4-acceptance.md`）：`/api/runs` 将本目录列为唯一 `source:"replay"` 条目 `r-20261222T112158Z-97db`；官网样例回放动态使用新 `run_id`（链接指向 `/live/r-20261222T112158Z-97db?replay=1` 与 `/report/r-20261222T112158Z-97db`，样例标题“活动画面”）；`/live/r-20261222T112158Z-97db?replay=1` 正常回放 116 条事件（含 30 个真实活动帧），`/report/r-20261222T112158Z-97db` 正常渲染（“本地隔离 Chrome · DeepSeek”）。仅上述官网硬编码证据路径/文案需 TJReport 更新后复拍。
+- 关键帧（N-03）为：**第 7 步 +11s 保存 → 第 8 步 +12s 关闭 → 第 9 步 +13s 重开**；差异 **北门 → 东门**；对应证据 `evidence/N-03/step-0000.png`（E08，初始）、`evidence/N-03/step-0007.png`（E09/E10，保存后“周六在北门集合”+“已保存”）、`evidence/N-03/step-0009.png`（E11，重开后“周六在东门集合”）。
+- 官网与测试联动：`web/site/index.html`、`site.js` 与 `tests/report` 已切换至本样例（`run_id` `r-20261222T112158Z-97db`；保存 `step-0007.png`/E09/+11s、重开 `step-0009.png`/E11/+13s；旧 `t019-replay-source4`/`step-0002`/`step-0014`/`E13`/`E14` 引用已清零）。
+- 实际 `tapjury serve` 核对（详见 `docs/qa/T-054-r2-r4-acceptance.md`）：`/api/runs` 将本目录列为唯一 `source:"replay"` 条目 `r-20261222T112158Z-97db`；官网样例回放入口指向 `/live/r-20261222T112158Z-97db?replay=1` 与 `/report/r-20261222T112158Z-97db`；`/live/...?replay=1` 回放 116 条事件（含 30 个真实活动帧），报告页显示“本地隔离 Chrome · DeepSeek”。
 
 ## 本地查看方式
 
