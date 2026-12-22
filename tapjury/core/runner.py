@@ -16,6 +16,7 @@ Implements docs/contracts.md sections 5-7 and 11:
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -514,6 +515,64 @@ def _describe_action(
     return redact_text(str(kind), literals)
 
 
+MAX_ACTION_MOVES = 64
+MAX_BLOCKED_REQUESTS = 5
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
+def _validated_moves(raw: Any) -> list[list[Any]] | None:
+    """Return validated pointer samples or None when the whole field is invalid.
+
+    Contract v3 §2 samples are ``[[x, y, t_ms], ...]``; two-value ``[x, y]``
+    samples are also accepted for compatibility. Values are kept as provided
+    (finite int/float, no bool), ``t_ms`` must be non-decreasing, and lists
+    longer than ``MAX_ACTION_MOVES`` are rejected. Any invalid entry
+    invalidates the field so the runner drops ``moves`` without failing the
+    action event.
+    """
+    if not isinstance(raw, list) or len(raw) > MAX_ACTION_MOVES:
+        return None
+    moves: list[list[Any]] = []
+    last_t: int | float | None = None
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) not in (2, 3):
+            return None
+        if not all(_is_finite_number(value) for value in item):
+            return None
+        if len(item) == 3:
+            t_ms = item[2]
+            if last_t is not None and t_ms < last_t:
+                return None
+            last_t = t_ms
+        moves.append(list(item))
+    return moves
+
+
+def _validated_blocked_requests(
+    raw: Any, literals: tuple[str, ...]
+) -> list[str] | None:
+    if not isinstance(raw, list):
+        return None
+    if not all(isinstance(item, str) for item in raw):
+        return None
+    return [redact_text(item, literals) for item in raw[:MAX_BLOCKED_REQUESTS]]
+
+
+def _validated_optional_ms(value: Any) -> int | float | None:
+    if not _is_finite_number(value) or value < 0:
+        return None
+    return value
+
+
 def _live_action(
     journal: LiveJournal,
     literals: tuple[str, ...],
@@ -542,23 +601,40 @@ def _live_action(
         value = meta_dict.get(key)
         return value if isinstance(value, dict) else None
 
+    data: dict[str, Any] = {
+        "step": int(step),
+        "type": action.type,
+        "ok": bool(ok),
+        "error": error_text if error_text else None,
+        "description": _describe_action(action, element, literals),
+        "target": target_data,
+        "hit": geometry("hit"),
+        "focus": geometry("focus"),
+        "scroll": geometry("scroll"),
+        "element_box": geometry("element_box"),
+    }
+    if "moves" in meta_dict:
+        moves = _validated_moves(meta_dict.get("moves"))
+        if moves is not None:
+            data["moves"] = moves
+    if "blocked_requests" in meta_dict:
+        blocked_requests = _validated_blocked_requests(
+            meta_dict.get("blocked_requests"), literals
+        )
+        if blocked_requests is not None:
+            data["blocked_requests"] = blocked_requests
+    for key in ("t_ms", "duration_ms"):
+        if key in meta_dict:
+            number = _validated_optional_ms(meta_dict.get(key))
+            if number is not None:
+                data[key] = number
+
     _emit_live(
         journal,
         "action",
         literals,
         case_id=case_id,
-        data={
-            "step": int(step),
-            "type": action.type,
-            "ok": bool(ok),
-            "error": error_text if error_text else None,
-            "description": _describe_action(action, element, literals),
-            "target": target_data,
-            "hit": geometry("hit"),
-            "focus": geometry("focus"),
-            "scroll": geometry("scroll"),
-            "element_box": geometry("element_box"),
-        },
+        data=data,
     )
 
 
