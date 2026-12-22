@@ -1,0 +1,466 @@
+{
+  "schema_version": 1,
+  "report_id": "rep-smoke2-buggy",
+  "run_id": "smoke2-buggy",
+  "generated_at": "2026-12-22T03:09:18Z",
+  "retest_of": null,
+  "product": {
+    "name": "本地笔记",
+    "version": "B",
+    "platform": "web",
+    "entry": "http://127.0.0.1:8765/",
+    "environment": "local"
+  },
+  "run": {
+    "started_at": "2026-12-22T03:08:25Z",
+    "finished_at": "2026-12-22T03:09:18Z",
+    "status": "completed",
+    "interrupted": false,
+    "stop_reason": null
+  },
+  "scope": {
+    "must_cases": 3,
+    "explore_cases": 1,
+    "explore": [
+      {
+        "case_id": "E-01",
+        "title": "从多条笔记中找回资料",
+        "selected": false
+      }
+    ]
+  },
+  "counts": {
+    "must_total": 3,
+    "attempted": 3,
+    "conclusive": 2,
+    "pass": 1,
+    "fail": 1,
+    "blocked": 1,
+    "not_run": 0
+  },
+  "platform_support": {
+    "web": "tested_in_this_run",
+    "desktop": "not_verified",
+    "android": "not_verified",
+    "ios": "not_verified"
+  },
+  "cases": [
+    {
+      "case_id": "N-01",
+      "title": "创建、保存、再次阅读中文笔记",
+      "feature": "创建、保存、再次阅读中文笔记",
+      "scope": "must",
+      "priority": "P1",
+      "user_id": "U1",
+      "user_name": "新手",
+      "result": "PASS",
+      "reason": "初始界面可见笔记列表为空（“还没有笔记”）且可直接填写标题与正文；填写标题《出门清单》和正文“带钥匙、雨伞和水杯”后点击保存，界面出现“已保存”且编辑器仍完整显示中文内容；随后在列表点击同一条目，编辑器重新显示标题“出门清单”与完整正文“带钥匙、雨伞和水杯”，标点“、”清晰可读，满足全部必须检查点。",
+      "missing": [],
+      "evidence": [
+        "E01",
+        "E02",
+        "E03"
+      ],
+      "issue_ids": [],
+      "ux_finding_ids": [],
+      "trace": "sessions/N-01/trace.jsonl",
+      "goal": "给明天出门留一条叫《出门清单》的中文笔记，记下“带钥匙、雨伞和水杯”。去看一眼笔记列表，再回来读读你写的清单。",
+      "preconditions": "个人测试空间可写，无同名笔记",
+      "acceptance": {
+        "pass_when": "真实创建后从列表再次进入同一条，标题与完整中文正文、标点可读",
+        "fail_when": "已确认写入操作后，重进可见正文被截断、乱码或内容为空，或有效输入被产品明确拒绝",
+        "blocked_when": "无写入权限、无法确认是否同一条，或没有再次阅读的画面"
+      },
+      "operator": {
+        "finished_by": "done",
+        "summary": "已保存中文笔记《出门清单》（正文：带钥匙、雨伞和水杯），在列表确认后重新打开并读到内容。"
+      },
+      "attempts": 1
+    },
+    {
+      "case_id": "N-02",
+      "title": "快速连续编辑并切换笔记",
+      "feature": "快速连续编辑并切换笔记",
+      "scope": "must",
+      "priority": "P0",
+      "user_id": "U2",
+      "user_name": "高频用户",
+      "result": "BLOCKED",
+      "reason": "最终界面中《行程》为“周六去灵隐”、《采购》为“茶叶”，两条笔记区分清晰，且未观察到修改回退或内容串写；但验收要求轨迹显示“两次紧接的修改”并以“第二次修改保存后”作为必须检查点。实际操作只有一次正文修改（step1 填写“周六去灵隐”，step2 保存并显示“已保存”），随后即切换笔记，不存在第二次修改记录，因此无法对该检查点形成可靠验证，也不能据此判 PASS。",
+      "missing": [
+        "轨迹未出现“第二次紧接的修改”；仅有 step1 的一次正文填写与 step2 的保存，无法验证必须检查点 second_edit 中“紧接的第二次修改保存后”的前提。"
+      ],
+      "evidence": [
+        "E04",
+        "E05",
+        "E06",
+        "E07"
+      ],
+      "issue_ids": [],
+      "ux_finding_ids": [],
+      "trace": "sessions/N-02/trace.jsonl",
+      "goal": "赶时间，先把行程日期改成周六，紧接着把目的地改成灵隐。马上去看采购清单，再回来告诉我行程现在怎么写。",
+      "preconditions": "自己的《行程》写着“周五去西湖”，《采购》写着“茶叶”",
+      "acceptance": {
+        "pass_when": "轨迹显示两次紧接的修改，第二次后即切到《采购》再返回。《采购》仍为“茶叶”，《行程》包含周六、灵隐两项最新信息",
+        "fail_when": "可见一次修改回退，或行程内容出现在采购笔记中，且身份与切换轨迹一致",
+        "blocked_when": "未能形成连续修改和切换，或缺少能区分两条笔记的画面"
+      },
+      "operator": {
+        "finished_by": "done",
+        "summary": "行程现在写的是“周六去灵隐”；采购清单写的是“茶叶”。"
+      },
+      "attempts": 1
+    },
+    {
+      "case_id": "N-03",
+      "title": "修改后关闭并重开应用",
+      "feature": "修改后关闭并重开应用",
+      "scope": "must",
+      "priority": "P0",
+      "user_id": "U3",
+      "user_name": "回访者",
+      "result": "FAIL",
+      "reason": "轨迹中已完成修改并出现“已保存”反馈（step 19 正文为“周六在北门集合”、状态“已保存”），但在同一身份、同一条《读书会》笔记下，此前三次（step 2、7、11 保存成功）在真实关闭应用（step 3、8、13 app_state=closed）后从原入口重新打开（step 4、9、14）并加载完成，正文一律回退为旧地点“周六在东门集合”。因此“已保存”反馈与持久化结果不一致，满足 fail_when 条件。最后一次（step 16-19 修改并失焦再次保存）在 step 20 关闭应用后因达到步数上限未再重开，但先前三次独立可观察的保存-关闭-重开循环已足以判定保存未持久化。",
+      "missing": [],
+      "evidence": [
+        "E08",
+        "E09",
+        "E10",
+        "E11",
+        "E12"
+      ],
+      "issue_ids": [
+        "I-01"
+      ],
+      "ux_finding_ids": [
+        "U-01",
+        "U-02"
+      ],
+      "trace": "sessions/N-03/trace.jsonl",
+      "goal": "读书会这周改在北门集合，日期不变。更新你的《读书会》备忘后关掉应用。稍后重新打开应用，查一下备忘里写的集合安排。",
+      "preconditions": "自己的《读书会》只有一条，正文为“周六在东门集合”，允许关闭并重新进入",
+      "acceptance": {
+        "pass_when": "修改与保存反馈对应，真实关闭应用后重新进入，同一笔记仍显示周六和北门",
+        "fail_when": "同一身份、同一条记录、无后续改写，成功反馈后重开可见旧地点或最新内容缺失",
+        "blocked_when": "关闭或重开受阻，换了身份或测试资料，无法关联最后修改与反馈，或读回画面不足以判定"
+      },
+      "operator": {
+        "finished_by": "max_steps",
+        "summary": "正文已改为“周六在北门集合”，并在失焦后再次点击保存，界面显示“已保存”。现在关闭应用，随后重新打开核对是否已持久保留。"
+      },
+      "attempts": 1
+    }
+  ],
+  "issues": [
+    {
+      "id": "I-01",
+      "issue_id": "I-01",
+      "category": "functional",
+      "priority": "P1",
+      "severity": "P1",
+      "title": "笔记保存反馈为“已保存”但修改未持久化，重启后回退旧地点",
+      "signature": "点击保存后显示“已保存”，但关闭应用重开后正文回退为修改前旧内容“周六在东门集合”",
+      "impact": "用户依据“已保存”提示关闭应用，实际修改丢失，集合地点仍是东门，可能导致用户按错误地点赴约；界面反馈与真实存储不一致，损害对保存功能的基本信任。",
+      "expected": "正文改为“周六在北门集合”并显示“已保存”后，真实关闭应用并从原入口重新打开，同一条《读书会》笔记正文仍为“周六在北门集合”。",
+      "actual": "三次保存成功（step 2、7、11）并显示“已保存”后关闭重开（step 4、9、14），正文均回退为“周六在东门集合”；最后一步关闭后因步数上限未能再次读回。",
+      "fix_goal": "保证点击保存后修改真实写入持久化存储，且“已保存”状态仅在写入完成后显示；关闭应用再重开时同一条笔记读回最新正文“周六在北门集合”。",
+      "recommendation": "保证点击保存后修改真实写入持久化存储，且“已保存”状态仅在写入完成后显示；关闭应用再重开时同一条笔记读回最新正文“周六在北门集合”。",
+      "trigger_condition": "自己的《读书会》只有一条，正文为“周六在东门集合”，允许关闭并重新进入",
+      "feature": "修改后关闭并重开应用",
+      "features": [
+        "修改后关闭并重开应用"
+      ],
+      "repro_steps": [
+        {
+          "step": 0,
+          "offset_s": 3.0,
+          "evidence_id": "E08",
+          "text": "打开《读书会》，标题=读书会，正文=“周六在东门集合”，与初始状态要求一致。"
+        },
+        {
+          "step": 14,
+          "offset_s": 23.0,
+          "evidence_id": "E10",
+          "text": "重新打开应用；step 13 真实关闭（app_state=closed），step 14 从原入口重新打开并加载完成，同一《读书会》笔记正文显示旧内容“周六在东门集合”；同样现象在 step 4（对应 step 2 已保存、step 3 关闭）与 step 9（对应 step 7 已保存、step 8 关闭）重复出现，说明“已保存”后最新内容未持久保留。"
+        },
+        {
+          "step": 19,
+          "offset_s": 44.0,
+          "evidence_id": "E11",
+          "text": "点击「保存」；step 16 填入“周六在北门集合”后显示“未保存”，step 17 点击保存显示“已保存”，step 18 点击标题使正文失焦后正文仍为“周六在北门集合”，step 19 再次点击保存，界面仍显示“周六在北门集合”+“已保存”，最后一次修改与“已保存”反馈对应。"
+        }
+      ],
+      "affected_cases": [
+        "N-03"
+      ],
+      "affected_users": [
+        "U3"
+      ],
+      "observation_count": 1,
+      "attempt_count": 1,
+      "evidence": [
+        "E08",
+        "E10",
+        "E11"
+      ],
+      "handled": false,
+      "status": "open",
+      "retest": null,
+      "retest_method": "使用相同 case_id、原用户角色与等价起始资料，仅更换目标版本后复测：tapjury retest --run <原运行目录> --case N-03 --target-version <新版本>。复测时重新给出原自然目标，不向操作者发送复现路径、旧画面或缺陷答案。"
+    }
+  ],
+  "ux_findings": [
+    {
+      "id": "U-01",
+      "case_id": "N-03",
+      "title": "“已保存”状态反馈误导",
+      "detail": "界面在修改实际未落盘时立即给出“已保存”提示，用户在 step 3、8、13 均据此放心关闭应用，随后发现内容回退；建议保存状态与真实写入结果绑定，写入失败时明确提示错误或保留“未保存/保存中”状态。",
+      "step": 2,
+      "evidence_id": "E09",
+      "handled": false
+    },
+    {
+      "id": "U-02",
+      "case_id": "N-03",
+      "title": "缺少重开核对前的保存确认机制",
+      "detail": "操作者多次尝试“点击保存→等待→失焦→再次保存”（step 12、18、19），界面反馈均为“已保存”，但缺乏让用户确认已真正持久化的可靠信号（如保存时间戳/版本号）。",
+      "step": 19,
+      "evidence_id": "E12",
+      "handled": false
+    }
+  ],
+  "needs_retest": {
+    "blocked": [
+      {
+        "case_id": "N-02",
+        "reason": "最终界面中《行程》为“周六去灵隐”、《采购》为“茶叶”，两条笔记区分清晰，且未观察到修改回退或内容串写；但验收要求轨迹显示“两次紧接的修改”并以“第二次修改保存后”作为必须检查点。实际操作只有一次正文修改（step1 填写“周六去灵隐”，step2 保存并显示“已保存”），随后即切换笔记，不存在第二次修改记录，因此无法对该检查点形成可靠验证，也不能据此判 PASS。",
+        "missing": [
+          "轨迹未出现“第二次紧接的修改”；仅有 step1 的一次正文填写与 step2 的保存，无法验证必须检查点 second_edit 中“紧接的第二次修改保存后”的前提。"
+        ]
+      }
+    ],
+    "not_run": []
+  },
+  "evidence": [
+    {
+      "id": "E01",
+      "case_id": "N-01",
+      "user_id": "U1",
+      "step": 0,
+      "checkpoint": "initial_state",
+      "kind": "observation",
+      "path": "evidence/N-01/step-0000.png",
+      "summary": "列表显示“还没有笔记”，页面提供“标题”“正文”输入框与“保存”按钮，可确认初始不存在《出门清单》且处于可新建状态。",
+      "redacted": true
+    },
+    {
+      "id": "E02",
+      "case_id": "N-01",
+      "user_id": "U1",
+      "step": 4,
+      "checkpoint": "save_feedback",
+      "kind": "observation",
+      "path": "evidence/N-01/step-0004.png",
+      "summary": "点击“保存”后界面出现“已保存”，列表新增“出门清单 / 带钥匙、雨伞和水杯”，编辑器标题为“出门清单”、正文为“带钥匙、雨伞和水杯”。",
+      "redacted": true
+    },
+    {
+      "id": "E03",
+      "case_id": "N-01",
+      "user_id": "U1",
+      "step": 5,
+      "checkpoint": "reread_view",
+      "kind": "observation",
+      "path": "evidence/N-01/step-0005.png",
+      "summary": "点击列表中的“出门清单 带钥匙、雨伞和水杯”条目后，编辑器重新显示标题“出门清单”与完整中文正文“带钥匙、雨伞和水杯”，顿号等标点完整可读。",
+      "redacted": true
+    },
+    {
+      "id": "E04",
+      "case_id": "N-02",
+      "user_id": "U2",
+      "step": 0,
+      "checkpoint": "initial_state",
+      "kind": "observation",
+      "path": "evidence/N-02/step-0000.png",
+      "summary": "打开《行程》时标题为“行程”，正文为“周五去西湖”。",
+      "redacted": true
+    },
+    {
+      "id": "E05",
+      "case_id": "N-02",
+      "user_id": "U2",
+      "step": 2,
+      "checkpoint": "second_edit",
+      "kind": "observation",
+      "path": "evidence/N-02/step-0002.png",
+      "summary": "step1 仅进行一次正文修改为“周六去灵隐”，step2 点击保存后界面显示“已保存”，正文含“周六”和“灵隐”；但轨迹中没有紧接的第二次修改动作。",
+      "redacted": true
+    },
+    {
+      "id": "E06",
+      "case_id": "N-02",
+      "user_id": "U2",
+      "step": 3,
+      "checkpoint": "switch_to_purchase",
+      "kind": "observation",
+      "path": "evidence/N-02/step-0003.png",
+      "summary": "点击《采购》后标题为“采购”，正文为“茶叶”，未被行程内容覆盖。",
+      "redacted": true
+    },
+    {
+      "id": "E07",
+      "case_id": "N-02",
+      "user_id": "U2",
+      "step": 4,
+      "checkpoint": "return_to_trip",
+      "kind": "observation",
+      "path": "evidence/N-02/step-0004.png",
+      "summary": "切回《行程》后正文为“周六去灵隐”，包含周六与灵隐两项最新信息。",
+      "redacted": true
+    },
+    {
+      "id": "E08",
+      "case_id": "N-03",
+      "user_id": "U3",
+      "step": 0,
+      "checkpoint": "initial_state",
+      "kind": "observation",
+      "path": "evidence/N-03/step-0000.png",
+      "summary": "打开《读书会》，标题=读书会，正文=“周六在东门集合”，与初始状态要求一致。",
+      "redacted": true
+    },
+    {
+      "id": "E09",
+      "case_id": "N-03",
+      "user_id": "U3",
+      "step": 2,
+      "checkpoint": "ux_finding",
+      "kind": "observation",
+      "path": "evidence/N-03/step-0002.png",
+      "summary": "界面在修改实际未落盘时立即给出“已保存”提示，用户在 step 3、8、13 均据此放心关闭应用，随后发现内容回退；建议保存状态与真实写入结果绑定，写入失败时明确提示错误或保留“未保存/保存中”状态。",
+      "redacted": true
+    },
+    {
+      "id": "E10",
+      "case_id": "N-03",
+      "user_id": "U3",
+      "step": 14,
+      "checkpoint": "reopen_view",
+      "kind": "observation",
+      "path": "evidence/N-03/step-0014.png",
+      "summary": "step 13 真实关闭（app_state=closed），step 14 从原入口重新打开并加载完成，同一《读书会》笔记正文显示旧内容“周六在东门集合”；同样现象在 step 4（对应 step 2 已保存、step 3 关闭）与 step 9（对应 step 7 已保存、step 8 关闭）重复出现，说明“已保存”后最新内容未持久保留。",
+      "redacted": true
+    },
+    {
+      "id": "E11",
+      "case_id": "N-03",
+      "user_id": "U3",
+      "step": 19,
+      "checkpoint": "save_feedback",
+      "kind": "observation",
+      "path": "evidence/N-03/step-0019.png",
+      "summary": "step 16 填入“周六在北门集合”后显示“未保存”，step 17 点击保存显示“已保存”，step 18 点击标题使正文失焦后正文仍为“周六在北门集合”，step 19 再次点击保存，界面仍显示“周六在北门集合”+“已保存”，最后一次修改与“已保存”反馈对应。",
+      "redacted": true
+    },
+    {
+      "id": "E12",
+      "case_id": "N-03",
+      "user_id": "U3",
+      "step": 19,
+      "checkpoint": "ux_finding",
+      "kind": "observation",
+      "path": "evidence/N-03/step-0019.png",
+      "summary": "操作者多次尝试“点击保存→等待→失焦→再次保存”（step 12、18、19），界面反馈均为“已保存”，但缺乏让用户确认已真正持久化的可靠信号（如保存时间戳/版本号）。",
+      "redacted": true
+    }
+  ],
+  "sessions": [
+    {
+      "case_id": "N-01",
+      "user_id": "U1",
+      "status": "finished",
+      "steps": 6,
+      "trace": "sessions/N-01/trace.jsonl",
+      "screenshot_count": 7
+    },
+    {
+      "case_id": "N-02",
+      "user_id": "U2",
+      "status": "finished",
+      "steps": 5,
+      "trace": "sessions/N-02/trace.jsonl",
+      "screenshot_count": 6
+    },
+    {
+      "case_id": "N-03",
+      "user_id": "U3",
+      "status": "finished",
+      "steps": 20,
+      "trace": "sessions/N-03/trace.jsonl",
+      "screenshot_count": 16
+    }
+  ],
+  "comparison": null,
+  "denominators": {
+    "counts": "must_total（本轮计划必测任务总数）；每个 case_id 只计一次，重试不重复计数；探索任务不计入",
+    "feature_coverage": "feature_coverage[].must_total（该功能下本轮必测任务数）；探索任务不计入",
+    "cases": "每项必测任务每轮只计一次，重试不重复计数",
+    "pass_rate": "pass / must_total（must_total 为 0 时不显示通过率）"
+  },
+  "feature_coverage": [
+    {
+      "feature": "创建、保存、再次阅读中文笔记",
+      "case_ids": [
+        "N-01"
+      ],
+      "must_total": 1,
+      "denominator": 1,
+      "denominator_basis": "该功能下的必测任务数（探索任务不计入）",
+      "attempted": 1,
+      "conclusive": 1,
+      "pass": 1,
+      "fail": 0,
+      "blocked": 0,
+      "not_run": 0
+    },
+    {
+      "feature": "快速连续编辑并切换笔记",
+      "case_ids": [
+        "N-02"
+      ],
+      "must_total": 1,
+      "denominator": 1,
+      "denominator_basis": "该功能下的必测任务数（探索任务不计入）",
+      "attempted": 1,
+      "conclusive": 0,
+      "pass": 0,
+      "fail": 0,
+      "blocked": 1,
+      "not_run": 0
+    },
+    {
+      "feature": "修改后关闭并重开应用",
+      "case_ids": [
+        "N-03"
+      ],
+      "must_total": 1,
+      "denominator": 1,
+      "denominator_basis": "该功能下的必测任务数（探索任务不计入）",
+      "attempted": 1,
+      "conclusive": 1,
+      "pass": 0,
+      "fail": 1,
+      "blocked": 0,
+      "not_run": 0
+    }
+  ],
+  "safety": {
+    "environment": "local",
+    "allow_irreversible": false,
+    "allow_remote": false,
+    "redact_literal_count": 0
+  },
+  "explore_findings": []
+}

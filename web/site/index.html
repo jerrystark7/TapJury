@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TapJury · 看 AI 用户亲手试用你的产品</title>
+  <meta name="description" content="TapJury：指定已授权的本地产品网址，看多名独立 AI 用户在真实界面上试用，查看有证据的报告并单项复测。">
+  <link rel="icon" href="/assets/brand/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/tokens.css">
+  <link rel="stylesheet" href="/site/site.css">
+  <script src="/site/site.js" defer></script>
+</head>
+<body class="site-page">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="/" aria-label="TapJury 首页">
+        <img src="/assets/brand/logo.svg" alt="TapJury" width="128" height="32">
+      </a>
+      <button id="mobile-menu-button" class="menu-button" type="button" aria-expanded="false" aria-controls="site-nav">菜单</button>
+      <nav id="site-nav" class="site-nav" aria-label="主导航">
+        <a href="#real-case">真实案例</a>
+        <a href="#platform-support">平台支持</a>
+        <a href="#hosts">接入 Agent</a>
+        <a href="/site/docs.html">文档</a>
+        <a class="external-link" href="https://github.com/jerrystark7/TapJury" target="_blank" rel="noopener noreferrer" aria-label="TapJury GitHub 项目（外部站点）">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="container">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">看 AI 用户亲手试用你的产品。</h1>
+        <p class="hero-lede">输入获准的测试网址。看三名用户各自操作，发现问题后直接查看当时的画面。</p>
+      </div>
+
+      <div class="connection-row" aria-label="本机连接状态">
+        <span id="connection-status" class="connection-status" role="status" aria-live="polite">正在检查本机执行器…</span>
+        <button id="retry-health-button" class="text-button" type="button">重新检查连接</button>
+      </div>
+      <div id="connection-panel" class="connection-panel" hidden>
+        <strong>本机执行器未连接</strong>
+        <p>远端页面不能直接访问访客本机。请在本机启动 TapJury 后重试；已填写的范围会保留。</p>
+        <pre class="command-block"><code>uv run tapjury serve</code></pre>
+        <p class="field-help">首次使用请先在本机确认来源与授权范围，再返回本页检查连接。</p>
+      </div>
+
+      <div class="mode-tabs" role="tablist" aria-label="输入类型">
+        <button id="mode-url" class="mode-tab" type="button" role="tab" aria-selected="true" aria-controls="url-panel" data-mode="url">网址</button>
+        <button id="mode-app" class="mode-tab" type="button" role="tab" aria-selected="false" aria-controls="app-panel" data-mode="app">App</button>
+      </div>
+
+      <div id="url-panel" role="tabpanel" aria-labelledby="mode-url">
+        <form id="url-form" class="url-form" novalidate>
+          <div class="url-row">
+            <label class="field-label" for="url-input">测试网址</label>
+            <div class="url-controls">
+              <input id="url-input" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="例如 http://127.0.0.1:8765/" aria-describedby="url-help">
+              <button id="start-button" class="primary-button" type="submit">开始测试</button>
+            </div>
+          </div>
+          <p id="url-help" class="field-help">默认仅使用测试数据。禁止真实支付、发信和破坏性操作。 <a href="#privacy">隐私说明</a></p>
+          <div class="controls-row">
+            <div class="control-group">
+              <label for="user-count">人数</label>
+              <select id="user-count" name="user_count">
+                <option value="1">1 名用户</option>
+                <option value="2">2 名用户</option>
+                <option value="3" selected>3 名用户</option>
+                <option value="4">4 名用户</option>
+                <option value="5">5 名用户</option>
+              </select>
+            </div>
+            <details id="options-panel" class="options-panel">
+              <summary>补充目标或排除区域</summary>
+              <div class="options-grid">
+                <label for="include-input">重点</label>
+                <textarea id="include-input" name="include" rows="2" placeholder="例如：记录今天的安排，回来再查一遍"></textarea>
+                <label for="exclude-input">排除</label>
+                <textarea id="exclude-input" name="exclude" rows="2" placeholder="例如：账号设置、分享和结算"></textarea>
+                <p class="field-help">排除项优先于目标；冲突时会列出无法执行的部分，不静默扩大范围。</p>
+              </div>
+            </details>
+          </div>
+        </form>
+        <p id="analyze-status" class="status-line" role="status" aria-live="polite"></p>
+        <div id="analyze-error" class="error-box" role="alert" hidden></div>
+      </div>
+
+      <div id="app-panel" role="tabpanel" aria-labelledby="mode-app" hidden>
+        <p>App 入口按本机设备能力如实展示。尚未接入、缺少设备或权限的平台不会显示可启动按钮。</p>
+        <div id="app-capabilities" class="capabilities-inline">正在读取本机设备能力…</div>
+        <button id="app-check-button" class="secondary-button" type="button">检查我的环境</button>
+      </div>
+
+      <div class="hero-actions">
+        <button id="replay-button" class="secondary-button" type="button">▷ 看一次真实回放</button>
+        <span id="replay-label" class="badge badge-replay" hidden>回放</span>
+        <span id="replay-status" class="field-help" role="status" aria-live="polite"></span>
+        <a href="#privacy">隐私说明</a>
+      </div>
+    </section>
+
+    <section id="plan-preview" class="panel plan-preview" aria-labelledby="plan-title" hidden>
+      <div class="panel-head">
+        <div>
+          <p class="eyebrow">本轮计划 · 仅向发起人展示</p>
+          <h2 id="plan-title">确认测试范围</h2>
+        </div>
+        <span id="plan-target" class="mono muted"></span>
+      </div>
+      <p id="plan-summary" class="plan-summary"></p>
+      <h3>用户与目标</h3>
+      <ul id="plan-users" class="plan-users"></ul>
+      <h3>功能与必测任务</h3>
+      <div id="plan-cases" class="plan-cases"></div>
+      <div id="plan-explore-wrap" class="plan-explore-wrap">
+        <h3>探索与待确认</h3>
+        <p class="field-help">缺少明确验证标准的发现单列探索，默认不计入必测；勾选可补选为必测。</p>
+        <ul id="plan-explore" class="plan-explore"></ul>
+      </div>
+
+      <details class="add-case-panel">
+        <summary>补充必测任务</summary>
+        <form id="add-case-form" class="add-case-form" novalidate>
+          <div class="form-grid">
+            <div class="control-group">
+              <label for="new-case-title">任务标题</label>
+              <input id="new-case-title" name="title" type="text" required placeholder="例如：筛选后仍能看到匹配记录">
+            </div>
+            <div class="control-group">
+              <label for="new-case-user">执行用户</label>
+              <select id="new-case-user" name="user_id"></select>
+            </div>
+            <div class="control-group">
+              <label for="new-case-priority">优先级</label>
+              <select id="new-case-priority" name="priority">
+                <option value="P0">P0</option>
+                <option value="P1" selected>P1</option>
+                <option value="P2">P2</option>
+              </select>
+            </div>
+            <div class="control-group full-width">
+              <label for="new-case-goal">自然目标</label>
+              <textarea id="new-case-goal" name="goal" rows="2" required placeholder="只描述用户要做的事，不写答案或判据"></textarea>
+            </div>
+            <div class="control-group full-width">
+              <label for="new-case-pass">可观察的成功条件（pass_when）</label>
+              <textarea id="new-case-pass" name="pass_when" rows="2" required></textarea>
+            </div>
+            <div class="control-group full-width">
+              <label for="new-case-fail">可确认的失败反例（fail_when）</label>
+              <textarea id="new-case-fail" name="fail_when" rows="2" required></textarea>
+            </div>
+            <div class="control-group full-width">
+              <label for="new-case-blocked">阻塞条件（blocked_when）</label>
+              <textarea id="new-case-blocked" name="blocked_when" rows="2" required></textarea>
+            </div>
+          </div>
+          <p id="add-case-error" class="error-box" role="alert" hidden></p>
+          <button id="add-case-button" class="secondary-button" type="submit">添加任务</button>
+        </form>
+      </details>
+
+      <div class="plan-actions">
+        <button id="confirm-run-button" class="primary-button" type="button">确认范围并开始测试</button>
+        <button id="plan-reset-button" class="text-button" type="button">恢复分析结果</button>
+        <span id="plan-status" class="status-line" role="status" aria-live="polite"></span>
+      </div>
+      <div id="plan-error" class="error-box" role="alert" hidden></div>
+    </section>
+
+    <section id="real-case" class="section" aria-labelledby="real-case-title">
+      <div class="section-head">
+        <h2 id="real-case-title">真实案例</h2>
+        <span id="real-case-badge" class="badge">加载中</span>
+      </div>
+      <div id="real-case-content" class="real-case-content">
+        <p class="muted">正在读取本机真实运行记录…</p>
+      </div>
+    </section>
+
+    <section id="platform-support" class="section" aria-labelledby="platform-title">
+      <h2 id="platform-title">平台支持</h2>
+      <div id="web-support" class="support-row">
+        <div>
+          <h3>Web</h3>
+          <p>当前版本仅支持在真实 Chrome 中试用本地网页；仅有带真实界面观察证据的本轮范围可标“本轮实测”。Web 结论不扩展到桌面或手机。</p>
+        </div>
+        <span class="status-pill status-pill-neutral">本机执行</span>
+      </div>
+      <div id="capabilities-list" class="capabilities-list">
+        <p class="muted">正在读取 App 能力状态…</p>
+      </div>
+      <button id="check-environment-button" class="secondary-button" type="button">检查我的环境</button>
+      <p class="field-help">手机浏览器只代表观看端；Android 结果不能代替 iOS，网页结果不能冒充桌面 App。</p>
+    </section>
+
+    <section id="hosts" class="section" aria-labelledby="hosts-title">
+      <h2 id="hosts-title">接入 Agent</h2>
+      <p class="section-lede">三者均引用同一份 Skill：<code>skills/tapjury/SKILL.md</code>。安装与调用方式已准备；宿主内自动触发、内嵌观看和真实会话调用<strong>尚未逐一实测/未验收</strong>，不能把安装成功写成实测通过。</p>
+      <div class="host-tabs" role="tablist" aria-label="选择宿主">
+        <button class="host-tab" type="button" role="tab" id="host-tab-codex" aria-selected="true" aria-controls="host-panel-codex" data-host="codex">Codex</button>
+        <button class="host-tab" type="button" role="tab" id="host-tab-claude-code" aria-selected="false" aria-controls="host-panel-claude-code" data-host="claude-code">Claude Code</button>
+        <button class="host-tab" type="button" role="tab" id="host-tab-deepseek-harness" aria-selected="false" aria-controls="host-panel-deepseek-harness" data-host="deepseek-harness">DeepSeek Harness</button>
+      </div>
+      <div class="host-panels">
+        <article class="host-panel" id="host-panel-codex" role="tabpanel" aria-labelledby="host-tab-codex" data-host="codex">
+          <h3>Codex</h3>
+          <p>项目内安装路径：<code>&lt;project&gt;/.agents/skills/tapjury/SKILL.md</code>（源文件为 TapJury 仓库 <code>skills/tapjury/SKILL.md</code>）。</p>
+          <p>示例话术：<q>用 TapJury 试用刚完成的页面，启动后先给我实况链接。</q></p>
+          <p class="truth-note">验证状态：接入说明已准备；Codex 自动发现 Skill 与真实会话调用尚未实测/未验收。</p>
+          <a href="/site/docs.html#host-codex">查看 Codex 接入步骤</a>
+        </article>
+        <article class="host-panel" id="host-panel-claude-code" role="tabpanel" aria-labelledby="host-tab-claude-code" data-host="claude-code" hidden>
+          <h3>Claude Code</h3>
+          <p>项目内安装路径：<code>&lt;project&gt;/.claude/skills/tapjury/SKILL.md</code>（源文件为 TapJury 仓库 <code>skills/tapjury/SKILL.md</code>）。</p>
+          <p>示例话术：<q>用 TapJury 检查本地产品，让我能看每位用户的操作。</q></p>
+          <p class="truth-note">验证状态：接入说明已准备；Claude Code 自动触发与真实会话调用尚未实测/未验收。</p>
+          <a href="/site/docs.html#host-claude-code">查看 Claude Code 接入步骤</a>
+        </article>
+        <article class="host-panel" id="host-panel-deepseek-harness" role="tabpanel" aria-labelledby="host-tab-deepseek-harness" data-host="deepseek-harness" hidden>
+          <h3>DeepSeek Harness</h3>
+          <p>项目内安装路径：<code>&lt;project&gt;/.agents/skills/tapjury/SKILL.md</code>（源文件为 TapJury 仓库 <code>skills/tapjury/SKILL.md</code>）。</p>
+          <p>示例话术：<q>用 TapJury 检查刚改的功能，给我实况、报告和未测范围。</q></p>
+          <p class="truth-note">验证状态：接入说明已准备；DeepSeek Harness 真实宿主调用尚未实测/未验收。</p>
+          <a href="/site/docs.html#host-deepseek-harness">查看 DeepSeek Harness 接入步骤</a>
+        </article>
+      </div>
+      <p class="field-help">共同步骤：安装项目内 Skill → 在宿主中发起 → 收到可点击实况与编号 → 打开报告 → 获得修复授权后单项复测。未获得修复授权时只提供建议与复测条件。</p>
+    </section>
+
+    <section id="privacy" class="section" aria-labelledby="privacy-title">
+      <h2 id="privacy-title">隐私与运行位置</h2>
+      <div class="privacy-grid">
+        <div>
+          <h3>只在本机与授权范围运行</h3>
+          <p>TapJury 默认只绑定本机回环地址，只操作获准的本地测试环境、测试账号和合成资料；公开访客页面不能借输入地址访问访客设备。</p>
+        </div>
+        <div>
+          <h3>看得见与看不见</h3>
+          <p>报告、截图与轨迹保留在本地本机，前端只显示经筛选和脱敏的可见事实；登录、凭据、私密画面和模型原始思考不进入页面或报告。</p>
+        </div>
+        <div>
+          <h3>停止与禁止操作</h3>
+          <p>可随时停止单个用户或全部运行；真实支付、外部发信、未授权删除、发布等不可逆操作默认禁止，越界前停止并说明原因。</p>
+        </div>
+      </div>
+      <p><a href="/site/docs.html#privacy">阅读完整的隐私、脱敏与运行说明</a></p>
+    </section>
+
+    <section id="docs" class="section" aria-labelledby="docs-title">
+      <h2 id="docs-title">文档与项目</h2>
+      <ul class="docs-links">
+        <li><a href="/site/docs.html">本地文档：启动、运行、报告与复测</a></li>
+        <li><a href="/site/docs.html#hosts">Codex / Claude Code / DeepSeek Harness 接入步骤</a></li>
+        <li><a href="/site/docs.html#privacy">隐私、脱敏与停止说明</a></li>
+        <li><a class="external-link" href="https://github.com/jerrystark7/TapJury" target="_blank" rel="noopener noreferrer">TapJury GitHub 项目（外部访问）<span aria-hidden="true"> ↗</span></a></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="brand-link" href="/" aria-label="TapJury 首页">
+        <img src="/assets/brand/logo.svg" alt="TapJury" width="128" height="32">
+      </a>
+      <p class="field-help">本地运行 · 仅合成测试资料 · 证据已脱敏 · <a href="/site/docs.html">文档</a> · <a href="https://github.com/jerrystark7/TapJury" target="_blank" rel="noopener noreferrer">GitHub ↗</a></p>
+    </div>
+  </footer>
+</body>
+</html>
