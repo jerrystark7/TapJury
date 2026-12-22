@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本地笔记</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>本地笔记</h1>
+  </header>
+  <main class="layout">
+    <aside class="sidebar" aria-label="笔记列表">
+      <div class="search-field">
+        <label for="search-input">搜索笔记</label>
+        <input id="search-input" type="text" placeholder="输入关键词" autocomplete="off">
+      </div>
+      <div class="sidebar-actions">
+        <button id="new-note-button" type="button">新建笔记</button>
+      </div>
+      <ul id="note-list" class="note-list"></ul>
+      <p id="list-empty" class="list-empty" hidden></p>
+    </aside>
+    <section class="editor" aria-label="笔记编辑">
+      <div class="field">
+        <label for="note-title">标题</label>
+        <input id="note-title" type="text" placeholder="输入标题" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="note-body">正文</label>
+        <textarea id="note-body" rows="12" placeholder="输入正文"></textarea>
+      </div>
+      <div class="editor-actions">
+        <button id="save-button" type="button">保存</button>
+        <span id="save-status" class="save-status" role="status" aria-live="polite"></span>
+      </div>
+    </section>
+  </main>
+  <script src="/assets/policy.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>
