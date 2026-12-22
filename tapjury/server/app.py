@@ -15,6 +15,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -68,6 +69,32 @@ CONTENT_TYPES = {
 }
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+PUBLIC_MODEL_ALLOWED_HOSTS: dict[str, frozenset[str]] = {
+    "deepseek": frozenset({"api.deepseek.com"}),
+    "jev": frozenset({"api.typesafe.ai"}),
+}
+
+
 @dataclass
 class ServerConfig:
     host: str = DEFAULT_SERVER_HOST
@@ -96,6 +123,14 @@ class ServerConfig:
             if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.query:
                 origins.append(value)
         self.public_origins = tuple(origins)
+        self.public_max_runs = max(1, _env_int("TAPJURY_PUBLIC_MAX_RUNS", 1))
+        self.public_max_users = max(1, min(5, _env_int("TAPJURY_PUBLIC_MAX_USERS", 5)))
+        self.public_max_cases = max(1, _env_int("TAPJURY_PUBLIC_MAX_CASES", 6))
+        self.public_max_total_cases = max(self.public_max_cases, _env_int("TAPJURY_PUBLIC_MAX_TOTAL_CASES", 10))
+        self.public_max_steps = max(1, _env_int("TAPJURY_PUBLIC_MAX_STEPS", 30))
+        self.public_rate_limit = max(1, _env_int("TAPJURY_PUBLIC_RATE_LIMIT", 8))
+        self.public_rate_window = max(10, _env_int("TAPJURY_PUBLIC_RATE_WINDOW", 300))
+        self.public_run_ttl_hours = max(0.1, _env_float("TAPJURY_PUBLIC_RUN_TTL_HOURS", 12.0))
 
     @property
     def public_hosts(self) -> frozenset[str]:
@@ -250,32 +285,44 @@ def _parse_model_config_payload(
 
 
 def _is_public_ip(address: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
-        return False
-    return not (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-        or str(ip) == "169.254.169.254"
-    )
+    from tapjury.shared.safety import is_public_ip
+
+    return is_public_ip(address)
 
 
 def _resolve_public_host(hostname: str) -> bool:
     """Resolve hostname and require every address to be public unicast."""
-    if not hostname or hostname.lower() in ("localhost",) or hostname.lower().endswith(".localhost"):
-        return False
-    try:
-        infos = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return False
-    if not infos:
-        return False
-    return all(_is_public_ip(str(info[4][0])) for info in infos)
+    from tapjury.shared.safety import resolve_public_host
+
+    return resolve_public_host(hostname, getaddrinfo=socket.getaddrinfo)
+
+
+def _validate_public_model_config(
+    model_config: dict[str, dict[str, str]] | None, config: ServerConfig
+) -> tuple[int, str, str] | None:
+    """Public mode only sends credentials to the trusted provider endpoints (T-032 V-02)."""
+    if not config.public_mode or not model_config:
+        return None
+    for provider, values in model_config.items():
+        allowed = PUBLIC_MODEL_ALLOWED_HOSTS.get(provider, frozenset())
+        for key in ("base_url", "endpoint"):
+            raw = (values or {}).get(key)
+            if not raw:
+                continue
+            parsed = urlsplit(raw)
+            if (
+                parsed.scheme != "https"
+                or (parsed.hostname or "") not in allowed
+                or parsed.username
+                or parsed.password
+                or parsed.query
+            ):
+                return (
+                    400,
+                    "model_endpoint_not_allowed",
+                    "公网模式只允许向受信任的供应商地址发送凭据（DeepSeek: api.deepseek.com；Jev: api.typesafe.ai）",
+                )
+    return None
 
 
 def _validate_public_target(url: str) -> bool:
@@ -570,9 +617,101 @@ class TapJuryServer(ThreadingHTTPServer):
         self._handle_lock = threading.Lock()
         self._analysis_runs: dict[str, str] = {}
         self._pending_stops: dict[str, str | None] = {}
+        self._rate: dict[tuple[str, str], list[float]] = {}
         env_secret = os.environ.get("TAPJURY_SESSION_SECRET", "").strip()
         self.session_secret = env_secret.encode("utf-8") if env_secret else secrets.token_bytes(32)
         super().__init__((config.host, config.port), TapJuryHandler)
+        if config.public_mode:
+            try:
+                self.cleanup_expired()
+            except Exception:
+                pass
+            threading.Thread(target=self._ttl_loop, daemon=True).start()
+
+    # -- v3.1 public-mode resource governance (T-032 V-04) ------------------
+    def allow_rate(self, session_id: str, bucket: str, limit: int, window: float) -> bool:
+        now = time.monotonic()
+        key = (session_id or "anon", bucket)
+        with self._lock:
+            events = [t for t in self._rate.get(key, []) if now - t < window]
+            if len(events) >= limit:
+                self._rate[key] = events
+                return False
+            events.append(now)
+            self._rate[key] = events
+            return True
+
+    def count_active_runs(self) -> int:
+        with self._lock:
+            active = len(self._pending)
+        try:
+            children = list(self.config.runs_dir.iterdir()) if self.config.runs_dir.is_dir() else []
+        except OSError:
+            children = []
+        for child in children:
+            if not child.is_dir():
+                continue
+            meta = _read_json(child / "run.json")
+            if meta and _derive_status(meta) == "running":
+                active += 1
+        return active
+
+    def cleanup_expired(self, now: float | None = None) -> int:
+        """Remove public-mode run/analysis artifacts older than the TTL."""
+        config = self.config
+        if not config.public_mode:
+            return 0
+        current = time.time() if now is None else now
+        cutoff = current - config.public_run_ttl_hours * 3600.0
+        removed = 0
+        try:
+            run_dirs = list(config.runs_dir.iterdir()) if config.runs_dir.is_dir() else []
+        except OSError:
+            run_dirs = []
+        for child in run_dirs:
+            if not child.is_dir() or not is_safe_run_id(child.name):
+                continue
+            try:
+                if child.stat().st_mtime >= cutoff:
+                    continue
+                shutil.rmtree(child, ignore_errors=True)
+                removed += 1
+                for extra in (
+                    config.sessions_dir / f"{child.name}.json",
+                    config.secrets_dir / f"{child.name}.json",
+                    config.analyses_dir / f"{child.name}.plan.json",
+                ):
+                    try:
+                        if extra.is_file():
+                            extra.unlink()
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        for directory, patterns in (
+            (config.analyses_dir, ("an-*.json",)),
+            (config.secrets_dir, ("r-*.json",)),
+            (config.sessions_dir, ("r-*.json",)),
+        ):
+            try:
+                files = list(directory.iterdir()) if directory.is_dir() else []
+            except OSError:
+                files = []
+            for item in files:
+                try:
+                    if item.is_file() and item.stat().st_mtime < cutoff:
+                        item.unlink()
+                except OSError:
+                    pass
+        return removed
+
+    def _ttl_loop(self) -> None:
+        while True:
+            time.sleep(60.0)
+            try:
+                self.cleanup_expired()
+            except Exception:
+                pass
 
     # -- v3: per-session ownership registry --------------------------------
     def owner_of(self, run_id: str) -> str | None:
@@ -863,7 +1002,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "version": __version__,
-                    "runs_dir": str(self.cfg.runs_dir),
+                    "runs_dir": None if self.cfg.public_mode else str(self.cfg.runs_dir),
                     "allow_remote": self.cfg.allow_remote,
                     "public": self.cfg.public_mode,
                 },
@@ -892,6 +1031,9 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 return self._error(404, "report_not_ready", "report not available yet")
             return self._send_bytes(200, report_path.read_bytes(), "application/json; charset=utf-8")
         if len(parts) == 2 and parts[1] == "retests":
+            found = _run_dir_for(self.cfg, run_id)
+            if self.cfg.public_mode and (not found or not self._can_access_run(run_id, found[1])):
+                return self._not_found()
             return self._get_retests(run_id)
         return self._not_found()
 
@@ -1230,6 +1372,9 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 return self._error(400, "invalid_config", f"config.{field_name} is invalid")
             if item:
                 cleaned[field_name] = item
+        denied = _validate_public_model_config({kind: cleaned}, cfg)
+        if denied is not None:
+            return self._error(*denied)
         cleaned["provider"] = kind
         try:
             models = importlib.import_module("tapjury.core.models")
@@ -1264,6 +1409,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         if cfg.public_mode:
             if not self._require_https_for_credentials():
                 return self._error(403, "https_required", "公网模式需要可信 HTTPS 才能提交目标与模型凭据")
+            if (parsed.hostname or "").lower() in cfg.public_hosts:
+                return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
             if not _validate_public_target(url):
                 return self._error(
                     400,
@@ -1285,9 +1432,16 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 "missing_model_config",
                 "公网模式需要调用方提供自己的测试用户模型配置（DeepSeek）",
             )
+        denied_cfg = _validate_public_model_config(model_config, cfg)
+        if denied_cfg is not None:
+            return self._error(*denied_cfg)
+        if cfg.public_mode and not self.server.allow_rate(self._session(), "analyze", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
+            return self._error(429, "rate_limited", "请求过于频繁，请稍后再试")
         user_count = body.get("user_count", 3)
         if isinstance(user_count, bool) or not isinstance(user_count, int) or not 1 <= user_count <= 5:
             return self._error(400, "invalid_user_count", "user_count must be an integer between 1 and 5")
+        if cfg.public_mode and user_count > cfg.public_max_users:
+            return self._error(400, "invalid_user_count", f"公网模式最多允许 {cfg.public_max_users} 名用户")
         include = body.get("include")
         exclude = body.get("exclude")
         for name, value in (("include", include), ("exclude", exclude)):
@@ -1306,6 +1460,9 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             )
         try:
             deepseek_cfg = (model_config or {}).get("deepseek")
+            plan_kwargs: dict[str, Any] = {}
+            if cfg.public_mode:
+                plan_kwargs["require_public_ips"] = True
             plan = planner.auto_plan(
                 url,
                 user_count=user_count,
@@ -1313,6 +1470,7 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 exclude=exclude,
                 allow_remote=(cfg.allow_remote or cfg.public_mode),
                 model_config=deepseek_cfg,
+                **plan_kwargs,
             )
         except planner.PlannerBlocked as exc:  # type: ignore[attr-defined]
             return self._error(503, "planner_blocked", str(exc))
@@ -1322,6 +1480,12 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             return self._error(422, "planner_error", str(exc))
         if not isinstance(plan, Plan):
             return self._error(500, "planner_error", "planner returned an invalid plan")
+        if cfg.public_mode:
+            plan.safety.require_public_ips = True
+            try:
+                plan.validate()
+            except PlanError as exc:
+                return self._error(422, "planner_error", str(exc))
 
         plan_dict = plan.to_dict()
         analysis_id = "an-" + secrets.token_hex(4)
@@ -1412,12 +1576,17 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                     "missing_model_config",
                     "公网模式需要调用方提供自己的测试用户模型配置（DeepSeek）",
                 )
+            denied_cfg = _validate_public_model_config(model_config, cfg)
+            if denied_cfg is not None:
+                return self._error(*denied_cfg)
             if not plan.safety.allow_remote:
                 return self._error(
                     403,
                     "remote_not_allowed",
                     "公网模式要求计划目标为已授权公网地址（safety.allow_remote=true）",
                 )
+            if (urlsplit(plan.target.entry).hostname or "").lower() in cfg.public_hosts:
+                return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
             if not _validate_public_target(plan.target.entry):
                 return self._error(
                     400,
@@ -1427,6 +1596,16 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             for origin in plan.safety.allowed_origins:
                 if not _validate_public_target(origin.rstrip("/") + "/"):
                     return self._error(400, "target_not_allowed", "allowed_origins 仅允许公网地址")
+            if len(plan.users) > cfg.public_max_users:
+                return self._error(400, "plan_too_large", f"公网模式最多允许 {cfg.public_max_users} 名用户")
+            if len(plan.must_cases()) > cfg.public_max_cases or len(plan.cases) > cfg.public_max_total_cases:
+                return self._error(400, "plan_too_large", "公网模式任务数量超出上限")
+            if not self.server.allow_rate(self._session(), "run", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
+                return self._error(429, "rate_limited", "请求过于频繁，请稍后再试")
+            if self.server.count_active_runs() >= cfg.public_max_runs:  # type: ignore[attr-defined]
+                return self._error(429, "too_many_runs", "当前已有运行在进行，请稍后再试")
+            plan.safety.require_public_ips = True
+            plan.safety.allowed_origins = []
         else:
             denied = _authorize_plan(plan, cfg)
             if denied is not None:
@@ -1434,6 +1613,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         max_steps, max_steps_error = _validate_max_steps(body)
         if max_steps_error:
             return self._error(400, "invalid_max_steps", max_steps_error)
+        if cfg.public_mode and max_steps is not None and max_steps > cfg.public_max_steps:
+            return self._error(400, "invalid_max_steps", f"公网模式 max_steps 上限为 {cfg.public_max_steps}")
         # Idempotency: resubmitting the same analysis must not start a second run (F-03).
         clean_analysis_id = analysis_id if isinstance(analysis_id, str) else None
         owner = self._session() if cfg.public_mode else None
@@ -1650,8 +1831,19 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                     "missing_model_config",
                     "公网模式需要调用方提供自己的测试用户模型配置（DeepSeek）",
                 )
+            denied_cfg = _validate_public_model_config(model_config, cfg)
+            if denied_cfg is not None:
+                return self._error(*denied_cfg)
             if not _validate_public_target(plan.target.entry):
                 return self._error(400, "target_not_allowed", "公网模式仅允许公网 IP 目标")
+            if (urlsplit(plan.target.entry).hostname or "").lower() in cfg.public_hosts:
+                return self._error(400, "target_not_allowed", "不能以 TapJury 公共服务自身为目标（防递归自测）")
+            if not plan.safety.require_public_ips:
+                return self._error(403, "remote_not_allowed", "公网复测要求原计划启用 require_public_ips")
+            if not self.server.allow_rate(self._session(), "run", cfg.public_rate_limit, cfg.public_rate_window):  # type: ignore[attr-defined]
+                return self._error(429, "rate_limited", "请求过于频繁，请稍后再试")
+            if self.server.count_active_runs() >= cfg.public_max_runs:  # type: ignore[attr-defined]
+                return self._error(429, "too_many_runs", "当前已有运行在进行，请稍后再试")
         else:
             denied = _authorize_plan(plan, cfg)
             if denied is not None:
@@ -1659,6 +1851,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         max_steps, max_steps_error = _validate_max_steps(body)
         if max_steps_error:
             return self._error(400, "invalid_max_steps", max_steps_error)
+        if cfg.public_mode and max_steps is not None and max_steps > cfg.public_max_steps:
+            return self._error(400, "invalid_max_steps", f"公网模式 max_steps 上限为 {cfg.public_max_steps}")
         new_id = new_run_id()
         owner = self._session() if cfg.public_mode else None
         self.server.register_pending(new_id, owner=owner)  # type: ignore[attr-defined]

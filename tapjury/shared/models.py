@@ -246,6 +246,9 @@ class Safety:
     # Extra origins (scheme://host[:port]) the browser executor may load in
     # addition to the entry origin; anything else is blocked (contracts-live §5).
     allowed_origins: list[str] = field(default_factory=list)
+    # Public deployment mode (contracts-v3 §4): the executor must re-resolve
+    # every request/redirect/WebSocket host and reject non-public IPs.
+    require_public_ips: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -260,6 +263,8 @@ class Safety:
             )
         if self.allowed_origins:
             data["allowed_origins"] = list(self.allowed_origins)
+        if self.require_public_ips:
+            data["require_public_ips"] = True
         return data
 
     @classmethod
@@ -273,6 +278,7 @@ class Safety:
                 data.get("extra_irreversible_patterns")
             ),
             allowed_origins=_raw_list(data.get("allowed_origins")),
+            require_public_ips=bool(data.get("require_public_ips", False)),
         )
 
 
@@ -472,6 +478,8 @@ class Plan:
 
         if not any(case.scope == Scope.MUST.value for case in self.cases):
             errors.append("at least one must case is required")
+        if s.require_public_ips and not s.allow_remote:
+            errors.append("safety.require_public_ips requires safety.allow_remote=true")
 
         if errors:
             raise PlanError("; ".join(errors))

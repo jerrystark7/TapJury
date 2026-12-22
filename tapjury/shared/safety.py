@@ -10,7 +10,9 @@ See docs/contracts.md section 15.1.
 """
 from __future__ import annotations
 
-from typing import Iterable
+import ipaddress
+import socket
+from typing import Callable, Iterable
 
 SAFETY_BLOCKED_PREFIX = "safety-blocked:"
 
@@ -105,3 +107,44 @@ def match_irreversible(
         if any(needle in haystack for haystack in haystacks):
             return pattern
     return None
+
+
+def is_public_ip(address: str) -> bool:
+    """True only for public unicast IPs (rejects loopback/private/link-local/metadata/reserved)."""
+    text = str(address or "").strip()
+    if not text:
+        return False
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or str(ip) == "169.254.169.254"
+    )
+
+
+def resolve_public_host(
+    hostname: str, getaddrinfo: Callable[..., list] | None = None
+) -> bool:
+    """Resolve hostname and require every address to be public unicast."""
+    host = (hostname or "").strip().lower()
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    resolver = getaddrinfo or socket.getaddrinfo
+    try:
+        infos = resolver(host, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    return all(is_public_ip(str(info[4][0])) for info in infos)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import socket
 import sys
 import threading
@@ -383,8 +384,8 @@ def _fake_planner(plan: Plan | None = None, *, blocked: str | None = None, error
 
     calls: list[dict] = []
 
-    def auto_plan(url, *, user_count=3, include=None, exclude=None, allow_remote=False, model_config=None):
-        calls.append({"url": url, "user_count": user_count, "include": include, "exclude": exclude, "allow_remote": allow_remote, "model_config": model_config})
+    def auto_plan(url, *, user_count=3, include=None, exclude=None, allow_remote=False, model_config=None, require_public_ips=False):
+        calls.append({"url": url, "user_count": user_count, "include": include, "exclude": exclude, "allow_remote": allow_remote, "model_config": model_config, "require_public_ips": require_public_ips})
         if blocked:
             raise PlannerBlocked(blocked)
         if error:
@@ -415,7 +416,7 @@ def test_post_analyze_validation_and_success(env, monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "tapjury.core.planner", fake)
     status, data = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/", "user_count": 2, "exclude": ["搜索"]})
     assert status == 200
-    assert fake._calls[-1] == {"url": "http://127.0.0.1:8765/", "user_count": 2, "include": None, "exclude": ["搜索"], "allow_remote": False, "model_config": None}
+    assert fake._calls[-1] == {"url": "http://127.0.0.1:8765/", "user_count": 2, "include": None, "exclude": ["搜索"], "allow_remote": False, "model_config": None, "require_public_ips": False}
     assert data["analysis_id"].startswith("an-")
     assert data["preview"]["cases"][0]["case_id"] == "N-01"
     assert data["preview"]["users"][0]["user_id"] == "U1"
@@ -902,7 +903,7 @@ def test_public_mode_sessions_isolation_and_https(public_env, monkeypatch) -> No
     status, raw = b.get("/")
     assert status == 200 and b.cookie.startswith("tj_session=") and b.cookie != a.cookie
     health = json.loads(a.get("/api/health")[1])
-    assert health["public"] is True
+    assert health["public"] is True and health["runs_dir"] is None
 
     # Credential endpoints require trusted HTTPS (proxy header).
     status, data = a.post("/api/models/test", {"kind": "deepseek", "config": {"api_key": "sk-x"}}, proto=None)
@@ -920,6 +921,9 @@ def test_public_mode_sessions_isolation_and_https(public_env, monkeypatch) -> No
     status, data = a.post("/api/analyze", {"url": "https://example.com/", "model_config": mc})
     assert status == 200
     assert fake._calls[-1]["allow_remote"] is True and fake._calls[-1]["model_config"]["api_key"] == "sk-USER-A-KEY-000000000000"
+    assert fake._calls[-1]["require_public_ips"] is True
+    stored_plan = json.loads((public_env.config.analyses_dir / f"{data['analysis_id']}.json").read_text(encoding="utf-8"))
+    assert stored_plan["safety"].get("require_public_ips") is True
     analysis_id = data["analysis_id"]
     # Session B cannot use session A's analysis or run.
     status, data = b.post("/api/runs", {"analysis_id": analysis_id, "model_config": mc})
@@ -958,6 +962,8 @@ def test_public_mode_sessions_isolation_and_https(public_env, monkeypatch) -> No
     assert a.get(f"/api/runs/{run_id}")[0] == 200
     assert b.get(f"/api/runs/{run_id}")[0] == 404
     assert b.get(f"/api/runs/{run_id}/report")[0] == 404
+    assert b.get(f"/api/runs/{run_id}/retests")[0] == 404
+    assert a.get(f"/api/runs/{run_id}/retests")[0] == 200
     assert b.get(f"/runs/{run_id}/report.json")[0] == 404
     assert b.get(f"/runs/{run_id}/evidence/N-01/step-0000.png")[0] == 404
     assert a.get(f"/runs/{run_id}/report.json")[0] == 200
@@ -971,3 +977,120 @@ def test_public_mode_sessions_isolation_and_https(public_env, monkeypatch) -> No
     assert b.get("/api/runs/replay-demo/report")[0] == 200
     status, data = b.post("/api/runs/replay-demo/handle", {"issue_id": "I-01", "handled": True})
     assert status == 400 and data["code"] == "replay_read_only"
+
+
+def test_public_model_endpoint_allowlist(public_env, monkeypatch) -> None:
+    from tapjury.core import models as core_models
+
+    seen: list[dict] = []
+
+    def fake_test_connection(kind, config, **kwargs):
+        seen.append(dict(config))
+        return {"ok": True, "status": "connected", "message": "ok", "http_status": 200, "latency_ms": 3}
+
+    monkeypatch.setattr(core_models, "test_connection", fake_test_connection)
+    monkeypatch.setattr(server_app, "spawn_plan_run", lambda *a, **k: None)
+    a = _Browser(public_env)
+    a.get("/")
+    key = "sk-USER-KEY-1234567890abcdef"
+
+    # Untrusted/non-https endpoints are rejected before any probe (V-02).
+    for bad in (
+        {"api_key": key, "model": "deepseek-chat", "base_url": "http://127.0.0.1:9"},
+        {"api_key": key, "model": "deepseek-chat", "base_url": "https://evil.example/v1"},
+        {"api_key": key, "model": "deepseek-chat", "endpoint": "http://169.254.169.254/latest"},
+        {"api_key": key, "model": "deepseek-chat", "base_url": "https://api.deepseek.com/anthropic?x=1"},
+    ):
+        status, data = a.post("/api/models/test", {"kind": "deepseek", "config": bad})
+        assert status == 400 and data["code"] == "model_endpoint_not_allowed"
+    assert seen == []
+    status, data = a.post("/api/models/test", {"kind": "deepseek", "config": {"api_key": key, "model": "deepseek-chat"}})
+    assert status == 200 and data["status"] == "connected"
+    status, data = a.post(
+        "/api/models/test",
+        {"kind": "jev", "config": {"api_key": "jev-key", "model": "jev-latest", "endpoint": "https://api.typesafe.ai/v1/systemone"}},
+    )
+    assert status == 200
+    # Plans carrying a custom base_url are rejected in public mode as well.
+    plan = _public_plan_dict()
+    status, data = a.post(
+        "/api/runs",
+        {"plan": plan, "model_config": {"deepseek": {"api_key": key, "model": "deepseek-chat", "base_url": "http://127.0.0.1:9"}}},
+    )
+    assert status == 400 and data["code"] == "model_endpoint_not_allowed"
+
+
+def test_public_limits_self_target_rate_and_cleanup(public_env, monkeypatch) -> None:
+    monkeypatch.setattr(server_app, "_validate_public_target", lambda url: urlsplit(url).hostname == "example.com")
+    monkeypatch.setattr(server_app, "spawn_plan_run", lambda *a, **k: None)
+    monkeypatch.setattr(server_app, "spawn_retest_run", lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "tapjury.core.planner", _fake_planner(Plan.from_dict(_public_plan_dict())))
+    a = _Browser(public_env)
+    a.get("/")
+    mc = {"deepseek": {"api_key": "sk-USER-KEY-1234567890abcdef"}}
+
+    # Self target (the public TapJury host) is rejected to prevent recursive self-tests.
+    monkeypatch.setattr(server_app, "_validate_public_target", lambda url: True)
+    status, data = a.post("/api/analyze", {"url": "https://tap.example.com/", "model_config": mc})
+    assert status == 400 and data["code"] == "target_not_allowed"
+    monkeypatch.setattr(server_app, "_validate_public_target", lambda url: urlsplit(url).hostname == "example.com")
+
+    # Analyze rate limit (bucket "analyze").
+    public_env.config.public_rate_limit = 1
+    status, data = a.post("/api/analyze", {"url": "https://example.com/", "model_config": mc})
+    assert status == 200
+    status, data = a.post("/api/analyze", {"url": "https://example.com/", "model_config": mc})
+    assert status == 429 and data["code"] == "rate_limited"
+    public_env.config.public_rate_limit = 20
+
+    # Plan caps: too many users / cases.
+    big_users = _public_plan_dict()
+    big_users["users"] = [
+        {"user_id": f"U{i}", "name": f"用户{i}", "persona": "谨慎"} for i in range(1, 7)
+    ]
+    big_users["cases"] = [dict(big_users["cases"][0], case_id="N-01", user_id="U1")]
+    status, data = a.post("/api/runs", {"plan": big_users, "model_config": mc})
+    assert status == 400 and data["code"] == "plan_too_large"
+    big_cases = _public_plan_dict()
+    big_cases["cases"] = [
+        dict(big_cases["cases"][0], case_id=f"N-{i:02d}") for i in range(1, 8)
+    ]
+    status, data = a.post("/api/runs", {"plan": big_cases, "model_config": mc})
+    assert status == 400 and data["code"] == "plan_too_large"
+
+    # Concurrency cap: only one active public run at a time.
+    status, data = a.post("/api/runs", {"plan": _public_plan_dict(), "model_config": mc})
+    assert status == 202
+    run_id = data["run_id"]
+    status, data = a.post("/api/runs", {"plan": _public_plan_dict(), "model_config": mc})
+    assert status == 429 and data["code"] == "too_many_runs"
+    public_env.server.clear_pending(run_id)
+
+    # TTL cleanup removes expired run/analysis artifacts and keeps fresh ones.
+    old_run = public_env.runs_dir / "r-20200101T000000Z-dead"
+    _write_json(
+        old_run / "run.json",
+        {"schema_version": 1, "run_id": old_run.name, "started_at": "2020-01-01T00:00:00Z", "finished_at": "2020-01-01T00:01:00Z", "status": "completed", "cases_planned": ["N-01"]},
+    )
+    old_time = time.time() - 48 * 3600
+    os.utime(old_run, (old_time, old_time))
+    fresh_run = public_env.runs_dir / "r-20990101T000000Z-live"
+    _write_json(fresh_run / "run.json", {"schema_version": 1, "run_id": fresh_run.name, "status": "running", "cases_planned": ["N-01"]})
+    removed = public_env.server.cleanup_expired()
+    assert removed == 1 and not old_run.exists() and fresh_run.exists()
+    _write_json(fresh_run / "run.json", {"schema_version": 1, "run_id": fresh_run.name, "finished_at": "2026-12-22T11:00:00Z", "status": "completed", "cases_planned": ["N-01"]})
+
+    # Retest requires the original plan to carry require_public_ips.
+    orig = public_env.runs_dir / "r-20261222T110000Z-aaaa"
+    _write_json(orig / "run.json", {"schema_version": 1, "run_id": orig.name, "finished_at": "2026-12-22T11:01:00Z", "status": "completed", "cases_planned": ["N-01"]})
+    _write_json(orig / "report.json", {"schema_version": 1, "run_id": orig.name, "counts": {"must_total": 1}, "issues": [], "ux_findings": [], "comparison": []})
+    legacy_plan = _public_plan_dict()
+    _write_json(orig / "plan.json", legacy_plan)
+    public_env.server.record_owner(orig.name, a.cookie.split("=", 1)[1].split(".", 1)[0])
+    status, data = a.post(f"/api/runs/{orig.name}/retest", {"case_id": "N-01", "target_version": "C", "model_config": mc})
+    assert status == 403 and data["code"] == "remote_not_allowed"
+    hardened = _public_plan_dict()
+    hardened["safety"]["require_public_ips"] = True
+    _write_json(orig / "plan.json", hardened)
+    status, data = a.post(f"/api/runs/{orig.name}/retest", {"case_id": "N-01", "target_version": "C", "model_config": mc})
+    assert status == 202 and data["run_id"]
