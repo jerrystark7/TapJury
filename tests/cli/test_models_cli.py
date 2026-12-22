@@ -31,6 +31,7 @@ from cli_fakes import (
     write_plan,
 )
 from tapjury import __version__, cli
+from tapjury.core.models import ModelConfig
 
 SECRET = "sk-test-fake-deepseek-000000000000000000000001"
 SECRET_2 = "sk-test-fake-deepseek-000000000000000000000002"
@@ -68,6 +69,45 @@ def _install_fake_reports(
     monkeypatch.setattr(cli, "_call_build_run_report", recorder.build_run_report)
     monkeypatch.setattr(cli, "_call_build_retest_report", recorder.build_retest_report)
     return recorder
+
+
+class _FakeJevDecision:
+    """Minimal Jev decision for patched-selector tests (非实机证据 / fake)."""
+
+    def __init__(self) -> None:
+        self.action = {"type": "done", "summary": "Jev 选择完成"}
+        self.operation = "DONE"
+        self.choice = "DONE"
+        self.confidence = 1.0
+        self.model = "jev-latest"
+        self.latency_ms = 5
+
+
+def _install_fake_jev_selector(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Replace tapjury.web.jev.JevActionSelector so no real Jev call is made."""
+    created: list[Any] = []
+
+    class PatchedJevSelector:
+        def __init__(self, config: Any = None, *, text_provider: Any = None) -> None:
+            self.config = config
+            self.text_provider = text_provider
+            self.calls = 0
+            created.append(self)
+
+        def select_action(
+            self,
+            observation: Any,
+            goal: Any,
+            history: Any = None,
+            options: Any = None,
+        ) -> _FakeJevDecision:
+            self.calls += 1
+            return _FakeJevDecision()
+
+    monkeypatch.setattr(
+        "tapjury.web.jev.JevActionSelector", PatchedJevSelector, raising=False
+    )
+    return created
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +171,19 @@ class _ProviderStubHandler(http.server.BaseHTTPRequestHandler):
         if scenario == "connected":
             return self._send(200, {"content": [{"type": "text", "text": "pong"}]})
         if scenario == "okjev":
-            return self._send(200, {"choices": [{"message": {"content": "pong"}}]})
+            return self._send(
+                200,
+                {
+                    "model": "jev-latest",
+                    "answers": {
+                        "operation": {
+                            "choice": "DONE",
+                            "probabilities": {"DONE": 1.0, "BLOCKED": 0.0},
+                            "confidence": 1.0,
+                        }
+                    },
+                },
+            )
         if scenario == "auth":
             return self._send(401, {"error": {"message": f"rejected credential {auth}"}})
         if scenario == "balance":
@@ -1008,6 +1060,399 @@ def test_retest_non_live_injects_model_config(
     assert model_config.api_key == SECRET
     assert model_config.model == "deepseek-chat"
     _assert_no_secret(captured.out + captured.err, SECRET)
+
+
+# ---------------------------------------------------------------------------
+# T-035-fix: non-live run/retest forward Jev model config to run_plan
+# ---------------------------------------------------------------------------
+
+def _both_provider_config() -> dict[str, Any]:
+    return {
+        "deepseek": {
+            "api_key": SECRET,
+            "model": "deepseek-reasoner",
+            "base_url": "http://127.0.0.1:9/anthropic",
+            "timeout": 12,
+        },
+        "jev": {
+            "api_key": JEV_SECRET,
+            "model": "jev-latest",
+            "endpoint": "http://127.0.0.1:9/v1/systemone",
+            "timeout": 9,
+        },
+    }
+
+
+def _assert_jev_wrapper(passed: Any) -> None:
+    assert isinstance(passed, dict)
+    assert set(passed) == {"deepseek", "jev"}
+    deepseek_cfg = passed["deepseek"]
+    jev_cfg = passed["jev"]
+    assert isinstance(deepseek_cfg, ModelConfig)
+    assert deepseek_cfg.provider == "deepseek"
+    assert deepseek_cfg.model == "deepseek-reasoner"
+    assert deepseek_cfg.api_key == SECRET
+    assert deepseek_cfg.base_url == "http://127.0.0.1:9/anthropic"
+    assert deepseek_cfg.timeout == 12
+    assert isinstance(jev_cfg, ModelConfig)
+    assert jev_cfg.provider == "jev"
+    assert jev_cfg.model == "jev-latest"
+    assert jev_cfg.api_key == JEV_SECRET
+    assert jev_cfg.endpoint == "http://127.0.0.1:9/v1/systemone"
+    assert jev_cfg.timeout == 9
+
+
+def _assert_no_secret_in_run_dir(run_dir: Path, *secrets: str) -> None:
+    for path in run_dir.rglob("*"):
+        if path.is_file():
+            _assert_no_secret(
+                path.read_text(encoding="utf-8", errors="replace"), *secrets
+            )
+
+
+def test_run_non_live_forwards_jev_model_config_to_run_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    harness.use(llm=scripted_llm(judge=pass_judge))
+    _install_fake_reports(monkeypatch)
+    selectors = _install_fake_jev_selector(monkeypatch)
+    config = _write_config(tmp_path, _both_provider_config(), name="run-both.json")
+    runs_dir = tmp_path / "runs"
+
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-jev",
+            "--model-config-file",
+            str(config),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    passed = harness.calls[0]["kwargs"]["model_config"]
+    _assert_jev_wrapper(passed)
+    assert len(selectors) == 1
+    assert selectors[0].calls == 1
+    assert selectors[0].config.api_key == JEV_SECRET
+    assert selectors[0].config.endpoint == "http://127.0.0.1:9/v1/systemone"
+    assert selectors[0].config.model == "jev-latest"
+    assert callable(selectors[0].text_provider)
+    run_dir = runs_dir / "r-jev"
+    run_meta = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["model_mode"] == "deepseek+jev"
+    _assert_no_secret(captured.out + captured.err + caplog.text, SECRET, JEV_SECRET)
+    _assert_no_secret_in_run_dir(run_dir, SECRET, JEV_SECRET)
+    assert config.is_file() and (config.stat().st_mode & 0o777) == 0o600
+
+
+def test_non_live_ephemeral_env_forwards_jev_and_deletes_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    harness.use(llm=scripted_llm(judge=pass_judge))
+    _install_fake_reports(monkeypatch)
+    selectors = _install_fake_jev_selector(monkeypatch)
+    runs_dir = tmp_path / "runs"
+
+    # Server-spawned child path for `run`.
+    env_run = _write_config(
+        tmp_path, _both_provider_config(), name="server-run-both.json"
+    )
+    _set_ephemeral_env(monkeypatch, env_run)
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-server-jev",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    _assert_jev_wrapper(harness.calls[-1]["kwargs"]["model_config"])
+    assert len(selectors) == 1
+    assert selectors[0].config.api_key == JEV_SECRET
+    assert not env_run.exists()
+    run_meta = json.loads(
+        (runs_dir / "r-server-jev" / "run.json").read_text(encoding="utf-8")
+    )
+    assert run_meta["model_mode"] == "deepseek+jev"
+    _assert_no_secret(captured.out + captured.err, SECRET, JEV_SECRET)
+    _assert_no_secret_in_run_dir(runs_dir / "r-server-jev", SECRET, JEV_SECRET)
+
+    # Same server-spawned child path for `retest`.
+    env_retest = _write_config(
+        tmp_path, _both_provider_config(), name="server-retest-both.json"
+    )
+    _set_ephemeral_env(monkeypatch, env_retest)
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(runs_dir / "r-server-jev"),
+            "--case",
+            "N-01",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-server-jev-retest",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    _assert_jev_wrapper(harness.calls[-1]["kwargs"]["model_config"])
+    assert len(selectors) == 2
+    assert selectors[1].config.api_key == JEV_SECRET
+    assert not env_retest.exists()
+    retest_meta = json.loads(
+        (runs_dir / "r-server-jev-retest" / "run.json").read_text(encoding="utf-8")
+    )
+    assert retest_meta["model_mode"] == "deepseek+jev"
+    _assert_no_secret(captured.out + captured.err, SECRET, JEV_SECRET)
+    _assert_no_secret_in_run_dir(
+        runs_dir / "r-server-jev-retest", SECRET, JEV_SECRET
+    )
+
+
+def test_retest_non_live_forwards_jev_model_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    harness.use(llm=scripted_llm(judge=pass_judge))
+    _install_fake_reports(monkeypatch)
+    selectors = _install_fake_jev_selector(monkeypatch)
+    runs_dir = tmp_path / "runs"
+    assert (
+        cli.main(
+            [
+                "run",
+                "--plan",
+                str(plan),
+                "--runs-dir",
+                str(runs_dir),
+                "--run-id",
+                "r-orig",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    config = _write_config(
+        tmp_path, _both_provider_config(), name="retest-both.json"
+    )
+
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(runs_dir / "r-orig"),
+            "--case",
+            "N-01",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-retest-jev",
+            "--model-config-file",
+            str(config),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    passed = harness.calls[-1]["kwargs"]["model_config"]
+    _assert_jev_wrapper(passed)
+    assert len(selectors) == 1
+    assert selectors[0].config.api_key == JEV_SECRET
+    run_meta = json.loads(
+        (runs_dir / "r-retest-jev" / "run.json").read_text(encoding="utf-8")
+    )
+    assert run_meta["model_mode"] == "deepseek+jev"
+    _assert_no_secret(captured.out + captured.err, SECRET, JEV_SECRET)
+    _assert_no_secret_in_run_dir(runs_dir / "r-retest-jev", SECRET, JEV_SECRET)
+
+
+@pytest.mark.parametrize("shape", ["wrapper", "flat"])
+def test_jev_only_model_config_rejected_exit_3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shape: str,
+) -> None:
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    harness.use(llm=scripted_llm(judge=pass_judge))
+    _install_fake_reports(monkeypatch)
+    selectors = _install_fake_jev_selector(monkeypatch)
+    runs_dir = tmp_path / "runs"
+    jev_entry = {
+        "api_key": JEV_SECRET,
+        "model": "jev-latest",
+        "endpoint": "http://127.0.0.1:9/v1/systemone",
+    }
+    payload: dict[str, Any]
+    if shape == "wrapper":
+        payload = {"jev": jev_entry}
+    else:
+        payload = {"provider": "jev", **jev_entry}
+    only_jev = _write_config(
+        tmp_path, payload, name=f"only-jev-{shape}.json"
+    )
+
+    # Non-live run rejects jev-only before calling run_plan.
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-only-jev",
+            "--model-config-file",
+            str(only_jev),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "缺少 deepseek" in captured.err
+    assert "Jev" in captured.err
+    assert harness.calls == []
+    assert selectors == []
+    assert not (runs_dir / "r-only-jev").exists()
+    _assert_no_secret(captured.out + captured.err, JEV_SECRET)
+
+    # Non-live retest rejects jev-only before calling run_plan as well.
+    assert (
+        cli.main(
+            [
+                "run",
+                "--plan",
+                str(plan),
+                "--runs-dir",
+                str(runs_dir),
+                "--run-id",
+                "r-orig",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    calls_before = len(harness.calls)
+    code = cli.main(
+        [
+            "retest",
+            "--run",
+            str(runs_dir / "r-orig"),
+            "--case",
+            "N-01",
+            "--target-version",
+            "C",
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-retest-only-jev",
+            "--model-config-file",
+            str(only_jev),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "缺少 deepseek" in captured.err
+    assert "Jev" in captured.err
+    assert len(harness.calls) == calls_before
+    assert not (runs_dir / "r-retest-only-jev").exists()
+    _assert_no_secret(captured.out + captured.err, JEV_SECRET)
+
+
+@pytest.mark.parametrize("jev_marker", ["absent", "null", "empty"], ids=["no-jev-key", "jev-null", "jev-empty"])
+def test_non_live_without_jev_keeps_single_deepseek_model_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    jev_marker: str,
+) -> None:
+    plan = write_plan(tmp_path, notes_plan_dict(["N-01"]))
+    harness = RunnerHarness(monkeypatch)
+    harness.use(llm=scripted_llm(judge=pass_judge))
+    _install_fake_reports(monkeypatch)
+    selectors = _install_fake_jev_selector(monkeypatch)
+    runs_dir = tmp_path / "runs"
+    deepseek = {"api_key": SECRET, "model": "deepseek-chat"}
+    payload: dict[str, Any] = {"deepseek": deepseek}
+    if jev_marker == "null":
+        payload["jev"] = None
+    elif jev_marker == "empty":
+        payload["jev"] = {}
+    config = _write_config(
+        tmp_path, payload, name=f"deepseek-only-{jev_marker}.json"
+    )
+
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            f"r-ds-{jev_marker}",
+            "--model-config-file",
+            str(config),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    passed = harness.calls[-1]["kwargs"]["model_config"]
+    assert isinstance(passed, ModelConfig)
+    assert passed.provider == "deepseek"
+    assert passed.model == "deepseek-chat"
+    assert passed.api_key == SECRET
+    assert selectors == []
+    run_meta = json.loads(
+        (runs_dir / f"r-ds-{jev_marker}" / "run.json").read_text(encoding="utf-8")
+    )
+    assert run_meta["model_mode"] == "deepseek"
+    _assert_no_secret(captured.out + captured.err, SECRET)
+
+    # No config at all still omits the model_config kwarg entirely.
+    code = cli.main(
+        [
+            "run",
+            "--plan",
+            str(plan),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            f"r-none-{jev_marker}",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert "model_config" not in harness.calls[-1]["kwargs"]
+    assert selectors == []
 
 
 def test_run_error_message_redacts_loaded_secret(
