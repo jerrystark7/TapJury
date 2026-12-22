@@ -30,6 +30,18 @@
       <option value="asc">升序</option>
       <option value="desc">降序</option>
     </select>
+    <select id="handle-select" aria-label="处理方式">
+      <option value="keep" selected>保留</option>
+      <option value="publish">公开发布</option>
+      <option value="publish-safe">同步草稿</option>
+      <option value="export-all">导出清单</option>
+      <option value="draft">仅保存</option>
+    </select>
+  </div>
+  <div>
+    <input id="kbd-start" aria-label="搜索笔记" placeholder="搜索笔记">
+    <button id="kbd-danger" type="button">确认删除笔记</button>
+    <button id="kbd-safe" type="button">保存草稿副本</button>
   </div>
   <div id="state">点击次数：0|选择次数：0|最后：无</div>
   <script>

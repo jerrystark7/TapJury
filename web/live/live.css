@@ -7,9 +7,9 @@
   --lj-canvas: var(--canvas, #F8F8F4);
   --lj-paper: var(--paper, #FFFFFF);
   --lj-ink: var(--ink, #191B1E);
-  --lj-ink-2: var(--ink-2, #565C63);
-  --lj-line: var(--line, #D8DAD5);
-  --lj-input-line: var(--input-line, #747A78);
+  --lj-ink-2: var(--text-secondary, #565C63);
+  --lj-line: var(--divider, #D8DAD5);
+  --lj-input-line: var(--input-border, #747A78);
   --lj-pass: var(--status-pass, #166444);
   --lj-fail: var(--status-fail, #AC2929);
   --lj-blocked: var(--status-blocked, #855300);
