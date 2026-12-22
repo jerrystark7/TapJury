@@ -13,6 +13,7 @@ import base64
 import json
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -814,6 +815,86 @@ def test_out_of_scope_websocket_blocked_and_same_origin_websocket_allowed(server
         assert server.ws_connection_count() == before + 1
     finally:
         secondary.stop()
+
+
+@requires_chrome
+def test_out_of_scope_popup_guard_stays_zero_requests_under_repeated_clicks(server, tmp_path):
+    secondary = FixtureServer().start()
+    stop_load = threading.Event()
+
+    def burn() -> None:
+        value = 0
+        while not stop_load.is_set():
+            value = (value * 1103515245 + 12345) & 0x7FFFFFFF
+            time.sleep(0.001)
+
+    loaders = [threading.Thread(target=burn, daemon=True) for _ in range(2)]
+    try:
+        entry = f"{server.base_url}/origin?other={quote(secondary.base_url, safe='')}"
+        run_dir = tmp_path / "run-popup-stress"
+        run_dir.mkdir()
+        target = Target(
+            name="跨域样例", entry=entry, version="A", platform="web", environment="local"
+        )
+        executor = WebExecutor(run_dir, target)
+        for thread in loaders:
+            thread.start()
+        with open_session(executor, make_case("P-02"), make_user()) as session:
+            obs = session.observe(0)
+            step = 1
+            for iteration in range(15):
+                link = find_element(obs, role="link", name="新标签页打开第二端口")
+                res = session.act(Action(type="click", target=link.id), step)
+                assert res.ok and res.error is None, (iteration, res.error)
+                blocked = (res.meta or {}).get("blocked_requests") or []
+                assert any(
+                    url == f"{secondary.base_url}/popup-target" for url in blocked
+                ), (iteration, blocked)
+                assert res.observation.app_state == "open"
+                assert res.observation.title == "跨域拦截样例"
+                obs = res.observation
+                step += 1
+            # 15 target=_blank clicks under background CPU load: zero requests,
+            # including favicon, ever reach the out-of-scope host.
+            assert secondary.requested_paths() == []
+            assert secondary.raw_requests() == []
+    finally:
+        stop_load.set()
+        for thread in loaders:
+            thread.join(timeout=2)
+        secondary.stop()
+
+
+@requires_chrome
+def test_open_app_works_repeatedly_after_close(server, tmp_path):
+    executor = WebExecutor(tmp_path, make_target(server, "/app"))
+    with open_session(executor, make_case("P-03"), make_user()) as session:
+        obs = session.observe(0)
+        field = find_element(obs, role="textbox", name="笔记内容")
+        res = session.act(Action(type="fill", target=field.id, text="重复开关保留内容"), 1)
+        assert res.ok, res.error
+        save = find_element(res.observation, role="button", name="保存")
+        res = session.act(Action(type="click", target=save.id), 2)
+        assert res.ok, res.error
+        obs = res.observation
+        step = 3
+        for iteration in range(10):
+            res = session.act(Action(type="close_app"), step)
+            assert res.ok and res.observation.app_state == "closed", (iteration, res.error)
+            step += 1
+            res = session.act(Action(type="open_app"), step)
+            assert res.ok and res.error is None, (iteration, res.error)
+            opened = res.observation
+            assert opened.app_state == "open", iteration
+            assert opened.url == server.base_url + "/app"
+            assert "已存：重复开关保留内容" in opened.text, iteration
+            assert [(e.role, e.name) for e in opened.elements] == [
+                ("textbox", "笔记内容"),
+                ("button", "保存"),
+            ]
+            obs = opened
+            step += 1
+        assert_screenshot(executor, obs, "P-03")
 
 
 @requires_chrome

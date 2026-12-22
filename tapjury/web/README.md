@@ -139,19 +139,23 @@
     filter=page)`；新 page target 在**暂停态**收到 `attachedToTarget`
     （`waitingForDebugger=true`），处理器立即 `Target.closeTarget`——弹窗在
     发出首个请求前就被关闭（含 favicon 在内 0 请求，不依赖事件投递与网络
-    谁先跑），已通过 4 路并发 × 5 次压力复跑。`open_app` 创建自己的新页面时
-    短暂关闭再恢复浏览器级 autoAttach（已有页面重连事件
-    `waitingForDebugger=false` 被忽略）。若触发点击/激活键的元素是 `target`
-    非 `_self/_parent/_top` 的链接且新页面确实被创建，则把链接 `href` 中越界
-    的 http(s) URL 记入该动作 `blocked_requests`；允许 origin 的弹窗同样在
-    暂停态被关闭且不报错、不加载内容（AI 用户会话只驱动主页面）。
-    `window.open` / 表单 `target=_blank` 打开的弹窗同样在创建时关闭（零请求），
-    但因无链接 `href` 提示，越界 URL 可能不出现在 `blocked_requests` 中
-    （已在断言范围外）。
+    谁先跑）。压力验证：连续 15 次点击越界 `target=_blank`（叠加 2 个后台线程
+    CPU 负载）目的端收到的请求总数 0 且每次 `blocked_requests` 均记录；4 路并发
+    × 5 次重复运行 20/20 通过；`open_app` 连续 10 次 `close_app→open_app` 正常。
+    扁平化浏览器级 auto-attach 的暂停会话无法通过 Playwright CDP 单独恢复
+    （已实测），因此 `open_app` 创建自有页面时短暂关闭再恢复浏览器级
+    autoAttach（已有页面重连事件 `waitingForDebugger=false` 被忽略），页面正常
+    打开与观察。若触发点击/激活键的元素是 `target` 非 `_self/_parent/_top` 的
+    链接且新页面确实被创建，则把链接 `href` 中越界的 http(s) URL 记入该动作
+    `blocked_requests`；允许 origin 的弹窗同样在暂停态被关闭且不报错、不加载
+    内容（AI 用户会话只驱动主页面）。`window.open` / 表单 `target=_blank` 打开
+    的弹窗同样在创建时关闭（零请求），但因无链接 `href` 提示，越界 URL 可能不
+    出现在 `blocked_requests` 中（已在断言范围外）。
   - **已知边界**：`service_workers="block"` 为目的页功能取舍（禁用 Service
-    Worker）；弹窗创建即关闭，不渲染允许 origin 的弹窗内容；跨站子 target 的
-    嵌套子 target（OOPIF 内再嵌入的新进程 iframe）与独立 web worker 未单独
-    测试。
+    Worker）；弹窗创建即关闭，不渲染允许 origin 的弹窗内容；`open_app` 创建
+    自有页面的短暂 autoAttach 关闭窗口内，如主页面恰在此时自行弹窗则不经暂停
+    关闭（毫秒级窗口，当前场景未触发）；跨站子 target 的嵌套子 target（OOPIF
+    内再嵌入的新进程 iframe）与独立 web worker 未单独测试。
   - 顶层导航（含重定向链末跳）被拦：动作返回 `ok=False,
     error="blocked out-of-scope navigation: <脱敏 URL>"` + 新 step 观察与截图；
   - 子资源/iframe/`fetch` 重定向被拦：`app_state` 不变；脱敏后的 URL
@@ -174,7 +178,7 @@ uv run pytest tests/web -q                                 # 默认有界面真�
 TAPJURY_HEADLESS=1 uv run pytest tests/web -q              # 真实 Chrome 无头
 ```
 
-- `tests/web/test_web_executor.py`：19 个 `requires_chrome` 实机冒烟驱动真实
+- `tests/web/test_web_executor.py`：21 个 `requires_chrome` 实机冒烟驱动真实
   Chrome 访问本地 fixture 页面（无 Mock/dry-run）——观察文本/元素/截图、点击/
   填写/选择/按键、链接跳转、关闭-重开保留 `localStorage`、seed 流程、过期目标、
   两个并发会话隔离、8000 字截断与 1280x800 视口、停止与非法动作、入口不可达
@@ -182,9 +186,11 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q              # 真实 Chrome 无�
   NumpadEnter/Space/Shift+Enter/Control+Enter 聚焦危险控件与聚焦值）、几何
   `viewport`/`hit`/`meta` 真值、越界子资源/链接/重定向/fetch 302/多跳重定向
   链拦截、`allowed_origins` 放行、越界 WebSocket 拦截与同源 WebSocket 放行、
-  `target=_blank` 越界/允许弹窗创建即关闭且目的端 0 请求、跨站 iframe/OOPIF
-  内越界图片拦截且允许 iframe 正常渲染；其余为纯单元测试（含 CDP 请求守卫对
-  ftp/file/chrome-extension/ws/wss 与 about/data/blob 的判定、修饰键识别）。
+  `target=_blank` 越界/允许弹窗创建即关闭且目的端 0 请求、后台负载下连续 15 次
+  越界弹窗点击目的端 0 请求且每次记录、`close_app→open_app` 连续 10 次正常、
+  跨站 iframe/OOPIF 内越界图片拦截且允许 iframe 正常渲染；其余为纯单元测试
+  （含 CDP 请求守卫对 ftp/file/chrome-extension/ws/wss 与 about/data/blob 的
+  判定、修饰键识别）。
 - `tests/web/test_live_page.py`：12 个真实 Chrome 实况页测试 + 2 个静态/helper
   单元测试（本地 `live_stub_server.py` 提供脚本化真实事件、SSE、停止端点与
   真实 PNG 截图）：3 must + 1 explore 仅 3 窗（U4 不成窗）、同用户 2 个 must
