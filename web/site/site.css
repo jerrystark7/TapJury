@@ -1134,6 +1134,12 @@ body.site-page {
   padding: 24px;
 }
 
+/* Keep the plan preview heading clear of the sticky top bar when scrolled into view. */
+#plan-preview,
+#plan-title {
+  scroll-margin-top: 80px;
+}
+
 .panel[hidden] {
   display: none;
 }
@@ -1923,6 +1929,10 @@ code {
   .v2-header .header-inner {
     min-height: 68px;
   }
+  #plan-preview,
+  #plan-title {
+    scroll-margin-top: 88px;
+  }
   .v2-stage {
     padding-top: 32px;
   }
@@ -1988,6 +1998,10 @@ code {
   .v2-page {
     --hero-title-size: 36px;
     --hero-title-line: 44px;
+  }
+  #plan-preview,
+  #plan-title {
+    scroll-margin-top: 72px;
   }
   .v2-container,
   .container {
