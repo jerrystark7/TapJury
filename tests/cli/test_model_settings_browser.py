@@ -1119,6 +1119,142 @@ def test_insecure_context_only_browses_samples_and_rejects_credentials(
         assert_no_secret_leaks(page, logs)
 
 
+CREDENTIAL_REQUIRED_PHRASES = (
+    "本页不保存到浏览器存储",
+    "交给服务端",
+    "临时存放",
+    "运行结束后清理",
+    "可能产生模型费用",
+)
+
+
+def test_credential_disclosure_copy_and_1440_layout(
+    chrome_browser: Any, stub
+) -> None:
+    _state, base = stub
+    with open_page(chrome_browser, base + "/harness", width=1440, height=900) as (page, logs):
+        open_panel(page)
+        panel = page.locator("#tj-model-settings-panel")
+        panel_text = panel.text_content() or ""
+        for stale in (
+            "凭据仅保留在本次页面内存",
+            "仅保留在本次页面内存",
+            "仅本次页面会话有效",
+        ):
+            assert stale not in panel_text
+
+        deepseek_hint = page.locator("#tj-model-settings-deepseek-hint")
+        expect(deepseek_hint).to_be_visible()
+        hint_text = deepseek_hint.text_content() or ""
+        for phrase in CREDENTIAL_REQUIRED_PHRASES:
+            assert phrase in hint_text, f"DeepSeek hint missing {phrase!r}: {hint_text!r}"
+
+        notice = page.locator("#tj-model-settings-credential-notice")
+        expect(notice).to_be_visible()
+        notice_text = notice.text_content() or ""
+        for phrase in CREDENTIAL_REQUIRED_PHRASES:
+            assert phrase in notice_text, f"bottom notice missing {phrase!r}: {notice_text!r}"
+        assert "仅属主可读临时文件" in notice_text
+        assert notice.get_attribute("data-deployment") == "local"
+
+        # 1440 wide: the last explanation line above the footer is fully visible
+        # inside the scrollable body viewport, not clipped by the footer.
+        layout = page.evaluate(
+            """() => {
+              const body = document.getElementById('tj-model-settings-body');
+              const notice = document.getElementById('tj-model-settings-credential-notice');
+              const footer = document.querySelector('#tj-model-settings-panel .tj-ms-footer');
+              const panel = document.getElementById('tj-model-settings-panel');
+              const br = body.getBoundingClientRect();
+              const nr = notice.getBoundingClientRect();
+              const fr = footer.getBoundingClientRect();
+              const pr = panel.getBoundingClientRect();
+              return {
+                overflowY: getComputedStyle(body).overflowY,
+                bodyTop: br.top, bodyBottom: br.bottom,
+                noticeTop: nr.top, noticeBottom: nr.bottom,
+                noticeScrollWidth: notice.scrollWidth,
+                noticeClientWidth: notice.clientWidth,
+                noticeScrollHeight: notice.scrollHeight,
+                noticeClientHeight: notice.clientHeight,
+                footerTop: fr.top, footerBottom: fr.bottom,
+                panelBottom: pr.bottom,
+                bodyScrollHeight: body.scrollHeight,
+                bodyClientHeight: body.clientHeight,
+                bodyScrollTop: body.scrollTop,
+              };
+            }"""
+        )
+        assert layout["overflowY"] == "auto"
+        assert layout["noticeScrollWidth"] <= layout["noticeClientWidth"], layout
+        assert layout["noticeScrollHeight"] <= layout["noticeClientHeight"], layout
+        assert layout["noticeTop"] >= layout["bodyTop"] - 1, layout
+        assert layout["noticeBottom"] <= layout["bodyBottom"] + 1, layout
+        assert layout["noticeBottom"] <= layout["footerTop"] + 1, layout
+        assert layout["noticeBottom"] <= layout["panelBottom"], layout
+
+        # Jev row carries the same truthful scope when enabled.
+        page.check("#tj-model-settings-jev-enabled")
+        jev_hint = page.locator("#tj-model-settings-jev-hint")
+        expect(jev_hint).to_be_visible()
+        jev_text = jev_hint.text_content() or ""
+        for phrase in CREDENTIAL_REQUIRED_PHRASES:
+            assert phrase in jev_text, f"Jev hint missing {phrase!r}: {jev_text!r}"
+        assert "Jev" in jev_text
+
+        # With Jev expanded the body may scroll, but the notice stays fully
+        # displayable at the end of the scrollable region (no clipping).
+        page.evaluate("document.getElementById('tj-model-settings-body').scrollTop = 1e9")
+        scrolled = page.evaluate(
+            """() => {
+              const body = document.getElementById('tj-model-settings-body');
+              const notice = document.getElementById('tj-model-settings-credential-notice');
+              const footer = document.querySelector('#tj-model-settings-panel .tj-ms-footer');
+              const br = body.getBoundingClientRect();
+              const nr = notice.getBoundingClientRect();
+              const fr = footer.getBoundingClientRect();
+              return {
+                bodyTop: br.top, bodyBottom: br.bottom,
+                noticeTop: nr.top, noticeBottom: nr.bottom,
+                footerTop: fr.top,
+              };
+            }"""
+        )
+        assert scrolled["noticeTop"] >= scrolled["bodyTop"] - 1, scrolled
+        assert scrolled["noticeBottom"] <= scrolled["bodyBottom"] + 1, scrolled
+        assert scrolled["noticeBottom"] <= scrolled["footerTop"] + 1, scrolled
+        assert logs["pageerror"] == []
+
+
+def test_credential_disclosure_public_deployment_wording(
+    chrome_browser: Any, stub
+) -> None:
+    state, base = stub
+    state.health_payload = {
+        "ok": True,
+        "version": "0.1.0",
+        "runs_dir": None,
+        "public": True,
+        "public_mode": True,
+        "max_concurrency": 2,
+    }
+    with open_page(chrome_browser, base + "/harness") as (page, logs):
+        open_panel(page)
+        expect(page.locator("#tj-model-settings-executor-detail")).to_contain_text(
+            "隔离 Chrome · 云端"
+        )
+        notice = page.locator("#tj-model-settings-credential-notice")
+        notice_text = notice.text_content() or ""
+        assert "当前为公网部署模式" in notice_text
+        for phrase in CREDENTIAL_REQUIRED_PHRASES:
+            assert phrase in notice_text, f"public notice missing {phrase!r}: {notice_text!r}"
+        assert notice.get_attribute("data-deployment") == "public"
+        panel_text = page.locator("#tj-model-settings-panel").text_content() or ""
+        assert "留在本机" not in panel_text
+        assert "仅保留在本次页面内存" not in panel_text
+        assert logs["pageerror"] == []
+
+
 def test_mobile_390_fullscreen_focus_trap_and_long_model_wrap(
     chrome_browser: Any, stub
 ) -> None:

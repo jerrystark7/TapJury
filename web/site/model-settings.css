@@ -55,7 +55,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3, 12px);
-  padding: var(--space-6, 24px) var(--space-6, 24px) var(--space-4, 16px);
+  padding: var(--space-3, 12px) var(--space-6, 24px) var(--space-2, 8px);
   border-bottom: var(--border-width, 1px) solid var(--divider, #d8dad5);
 }
 
@@ -113,11 +113,11 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--space-2, 8px) var(--space-6, 24px) var(--space-6, 24px);
+  padding: var(--space-2, 8px) var(--space-6, 24px) var(--space-2, 8px);
 }
 
 #tj-model-settings-root .tj-ms-row {
-  padding: var(--space-5, 20px) 0;
+  padding: var(--space-3, 12px) 0;
   border-top: var(--border-width, 1px) solid var(--divider, #d8dad5);
 }
 
@@ -131,7 +131,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2, 8px);
-  margin-bottom: var(--space-2, 8px);
+  margin-bottom: var(--space-1, 4px);
 }
 
 #tj-model-settings-root .tj-ms-row-title {
@@ -190,7 +190,7 @@
 #tj-model-settings-root .tj-ms-mode,
 #tj-model-settings-root .tj-ms-hint,
 #tj-model-settings-root .tj-ms-help {
-  margin: 0 0 var(--space-3, 12px);
+  margin: 0 0 var(--space-2, 8px);
   color: var(--text-secondary, #565c63);
   font-size: var(--font-size-control, 14px);
   line-height: var(--line-height-control, 20px);
@@ -202,11 +202,21 @@
   font-weight: var(--font-weight-semibold, 600);
 }
 
+#tj-model-settings-root .tj-ms-credential-notice {
+  margin: var(--space-2, 8px) 0 0;
+  padding: var(--space-2, 8px) 0 0;
+  border-top: var(--border-width, 1px) solid var(--divider, #d8dad5);
+  color: var(--text-secondary, #565c63);
+  font-size: var(--font-size-window-name, 13px);
+  line-height: var(--line-height-window-name, 18px);
+  overflow-wrap: anywhere;
+}
+
 #tj-model-settings-root .tj-ms-form {
   display: flex;
   flex-direction: column;
   gap: var(--space-2, 8px);
-  margin: var(--space-3, 12px) 0;
+  margin: var(--space-2, 8px) 0;
 }
 
 #tj-model-settings-root .tj-ms-subfield {
@@ -254,7 +264,7 @@
   align-items: center;
   gap: var(--space-3, 12px);
   min-height: var(--control-height, 48px);
-  margin: var(--space-2, 8px) 0;
+  margin: var(--space-1, 4px) 0;
   font-size: var(--font-size-body, 16px);
   line-height: var(--line-height-body, 24px);
   font-weight: var(--font-weight-semibold, 600);
@@ -274,7 +284,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2, 8px);
-  margin-top: var(--space-2, 8px);
+  margin-top: var(--space-1, 4px);
 }
 
 #tj-model-settings-root .tj-ms-btn {
@@ -398,7 +408,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3, 12px);
-  padding: var(--space-4, 16px) var(--space-6, 24px) var(--space-6, 24px);
+  padding: var(--space-4, 16px) var(--space-6, 24px) var(--space-4, 16px);
   border-top: var(--border-width, 1px) solid var(--divider, #d8dad5);
   background: var(--paper, #ffffff);
 }

@@ -348,7 +348,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "serve",
         help="启动本地 Web 服务（实况页、报告页与 /api/*）",
         description=(
-            "启动 TapJury 本地 Web 服务：默认仅绑定 127.0.0.1，提供官网、实况页、报告页与本地 API。"
+            "启动 TapJury Web 服务：默认仅绑定 127.0.0.1 并以本地模式运行（单用户、仅回环目标），"
+            "提供官网、实况页、报告页与本地 API；--public 为公网部署模式，必须置于可信 HTTPS 反代之后。"
         ),
     )
     serve_p.add_argument(
@@ -380,6 +381,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_LIVE_REPLAY_DIR),
         metavar="DIR",
         help="回放快照目录（默认仓库内 samples/replay-demo；传空字符串禁用）",
+    )
+    serve_p.add_argument(
+        "--public",
+        action="store_true",
+        help=(
+            "公网部署模式：会话隔离/仅用户自带凭据/公网目标校验；"
+            "必须置于可信 HTTPS 反代之后"
+        ),
     )
 
     return parser
@@ -2111,6 +2120,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         runs_dir=args.runs_dir,
         allow_remote=bool(args.allow_remote),
         replay_dir=replay_arg,
+        public_mode=bool(args.public),
     )
 
 
