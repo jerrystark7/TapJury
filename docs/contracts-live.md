@@ -40,6 +40,7 @@ T-012 · 负责人 TJLead · 2026-12-22 · 需求源 `~/Documents/TapJury-Orca/0
   - `run_finished`：`{"status":"completed|stopped|error"}`。
 - 发射者：TJCore runner（线程安全 `LiveJournal`，全局 seq 原子递增、每 case 顺序保持）。正常结束、停止控制、模型不可用、执行器错误均必须依次发出 `run_started` → 各 case 的 `case_started/.../verdict`（含 NOT_RUN/BLOCKED）→ `run_finished`。
 - 旧运行（无 `live/events.jsonl`，如 `smoke2-buggy`）：不合成事件；实况页显示“该运行没有实时事件记录（步骤快照）”，报告页正常工作。
+- `LiveJournal(run_dir, run_id, redact_literals=…)` 可选内置脱敏（对 `data` 中所有字符串执行 `redact_text`）；恢复写入时会修复被截断的尾行；关闭后再 `emit` 抛 `RuntimeError`；`read_events(run_dir, since)` 对非法 `since` 按 0 处理（T-009R N-06/N-07）。
 
 ## 4. 本地 Web 服务 `tapjury serve`（`tapjury/server/**`，TJLead）
 
