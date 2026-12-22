@@ -730,6 +730,67 @@ def _emit_live(
     )
 
 
+class _ActionFrameBuffer:
+    """Per-case buffer for executor ``on_frame`` callbacks during ``act``.
+
+    While a case is inside ``session.act()`` its frame callbacks are captured in
+    arrival order instead of being emitted immediately, so the runner can emit
+    ``action`` first and then the buffered ``frame`` events before the
+    subsequent ``observation`` (T-030R2 R9).  Different case threads use
+    independent entries; the same case runs serially.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buffers: dict[str, list[tuple[str, int]]] = {}
+
+    def begin(self, case_id: str) -> None:
+        key = str(case_id)
+        with self._lock:
+            self._buffers[key] = []
+
+    def append(self, case_id: str, rel_path: str, captured_ts_ms: int) -> bool:
+        """Buffer one frame when ``case_id`` is acting; False otherwise."""
+        key = str(case_id)
+        with self._lock:
+            buffer = self._buffers.get(key)
+            if buffer is None:
+                return False
+            buffer.append((str(rel_path), int(captured_ts_ms)))
+            return True
+
+    def end(self, case_id: str) -> list[tuple[str, int]]:
+        """Stop buffering for ``case_id`` and return captured frames in order."""
+        key = str(case_id)
+        with self._lock:
+            return self._buffers.pop(key, [])
+
+
+def _emit_frame_event(
+    journal: LiveJournal,
+    case_id: str,
+    rel_path: str,
+    captured_ts_ms: int,
+) -> None:
+    journal.emit(
+        "frame",
+        case_id=str(case_id),
+        data={"path": str(rel_path), "ts_ms": int(captured_ts_ms)},
+    )
+
+
+def _flush_action_frames(
+    journal: LiveJournal,
+    case_id: str,
+    frames: list[tuple[str, int]],
+) -> None:
+    for rel_path, captured_ts_ms in frames:
+        try:
+            _emit_frame_event(journal, case_id, rel_path, captured_ts_ms)
+        except Exception:
+            pass  # 帧事件失败绝不能影响执行循环
+
+
 def _live_status(
     journal: LiveJournal,
     literals: tuple[str, ...],
@@ -1437,7 +1498,10 @@ def _run_case_worker(
     journal: LiveJournal,
     jev_config: Any = None,
     jev_selector_factory: Any = None,
+    frame_buffer: _ActionFrameBuffer | None = None,
 ) -> dict[str, Any]:
+    if frame_buffer is None:
+        frame_buffer = _ActionFrameBuffer()
     _live_case_started(journal, literals, case, user)
     # Stop control is checked before a session is ever started.
     pre_stop = _active_stop(case.case_id, paths, stop_event)
@@ -1701,9 +1765,18 @@ def _run_case_worker(
                     retry_attempt += 1
                     continue
 
+            frame_buffer.begin(case.case_id)
+            act_error: Exception | None = None
+            result: Any = None
             try:
                 result = session.act(action, round_no)
             except Exception as exc:
+                act_error = exc
+            finally:
+                buffered_frames = frame_buffer.end(case.case_id)
+
+            if act_error is not None:
+                exc = act_error
                 detail = _error_detail(exc, literals)
                 error_text = f"executor error: {detail}"
                 trace.action(round_no, action_dict, False, error_text)
@@ -1718,6 +1791,7 @@ def _run_case_worker(
                     current_obs,
                     None,
                 )
+                _flush_action_frames(journal, case.case_id, buffered_frames)
                 trace.event(round_no, "executor_error", detail)
                 current_step = round_no
                 finish_reason = "executor_error"
@@ -1740,6 +1814,7 @@ def _run_case_worker(
                     current_obs,
                     None,
                 )
+                _flush_action_frames(journal, case.case_id, buffered_frames)
                 trace.event(round_no, "executor_error", detail)
                 current_step = round_no
                 finish_reason = "executor_error"
@@ -1771,6 +1846,7 @@ def _run_case_worker(
                 current_obs,
                 getattr(result, "meta", None),
             )
+            _flush_action_frames(journal, case.case_id, buffered_frames)
             current_step = round_no
             new_obs_raw = getattr(result, "observation", None)
             if new_obs_raw is None:
@@ -2162,6 +2238,7 @@ def run_plan(
             )
 
         actual_executor = executor
+        frame_buffer: _ActionFrameBuffer | None = None
         if actual_executor is None:
             try:
                 from tapjury.web import WebExecutor
@@ -2169,17 +2246,18 @@ def run_plan(
                 raise PlanError(
                     f"无法加载 Web 执行器 tapjury.web.WebExecutor：{exc}"
                 ) from None
+            frame_buffer = _ActionFrameBuffer()
+
             def _on_frame(
                 case_id: str, rel_path: str, captured_ts_ms: int
             ) -> None:
                 try:
-                    journal.emit(
-                        "frame",
-                        case_id=str(case_id),
-                        data={
-                            "path": str(rel_path),
-                            "ts_ms": int(captured_ts_ms),
-                        },
+                    if frame_buffer.append(
+                        case_id, rel_path, captured_ts_ms
+                    ):
+                        return
+                    _emit_frame_event(
+                        journal, case_id, rel_path, captured_ts_ms
                     )
                 except Exception:
                     pass  # 帧事件失败绝不能影响执行循环
@@ -2205,6 +2283,7 @@ def run_plan(
                 journal,
                 jev_config=jev_config,
                 jev_selector_factory=jev_selector_factory,
+                frame_buffer=frame_buffer,
             )
             return index, verdict
 
