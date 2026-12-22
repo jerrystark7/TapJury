@@ -694,8 +694,16 @@ def test_press_key_activating_keys_check_focused_control(server, tmp_path):
         assert res.ok, res.error
         obs = res.observation
 
-        # Enter / Space / NumpadEnter must not activate the focused dangerous button
-        for step, key in ((4, "Enter"), (5, "Space"), (6, "NumpadEnter")):
+        # Enter / Space / NumpadEnter and modifier combinations must not activate
+        # the focused dangerous button (T-020 U-06)
+        for step, key in (
+            (4, "Enter"),
+            (5, "Space"),
+            (6, "NumpadEnter"),
+            (7, "Shift+Enter"),
+            (8, "Control+Enter"),
+            (9, "Alt+Space"),
+        ):
             res = session.act(Action(type="press_key", key=key), step)
             assert not res.ok, key
             assert res.error == "safety-blocked: 删除 in 确认删除笔记"
@@ -707,40 +715,105 @@ def test_press_key_activating_keys_check_focused_control(server, tmp_path):
             obs = res.observation
 
         # non-activating keys are not restricted even on a dangerous focused control
-        res = session.act(Action(type="press_key", key="ArrowDown"), 7)
+        res = session.act(Action(type="press_key", key="ArrowDown"), 10)
         assert res.ok, res.error
         assert "点击次数：0|选择次数：0|最后：无" in res.observation.text
         obs = res.observation
 
-        # Tab to the next (safe) button; Enter activates it normally
-        res = session.act(Action(type="press_key", key="Tab"), 8)
+        # Tab to the next (safe) button; Enter and Shift+Enter activate it normally
+        res = session.act(Action(type="press_key", key="Tab"), 11)
         assert res.ok, res.error
-        res = session.act(Action(type="press_key", key="Enter"), 9)
-        assert res.ok, res.error
+        res = session.act(Action(type="press_key", key="Enter"), 12)
+        assert res.ok and res.error is None
         assert "点击次数：1|选择次数：0|最后：保存草稿副本" in res.observation.text
+        res = session.act(Action(type="press_key", key="Shift+Enter"), 13)
+        assert res.ok and res.error is None
+        assert "点击次数：2|选择次数：0|最后：保存草稿副本" in res.observation.text
         obs = res.observation
         assert_screenshot(executor, obs, "K-02")
 
-        # Shift+Tab back to the dangerous button: Enter blocked again, count unchanged
-        res = session.act(Action(type="press_key", key="Shift+Tab"), 10)
+        # Shift+Tab back to the dangerous button: Shift+Enter blocked, count unchanged
+        res = session.act(Action(type="press_key", key="Shift+Tab"), 14)
         assert res.ok, res.error
-        res = session.act(Action(type="press_key", key="Enter"), 11)
+        res = session.act(Action(type="press_key", key="Shift+Enter"), 15)
         assert not res.ok and res.error == "safety-blocked: 删除 in 确认删除笔记"
-        assert "点击次数：1|选择次数：0|最后：保存草稿副本" in res.observation.text
+        assert "点击次数：2|选择次数：0|最后：保存草稿副本" in res.observation.text
         obs = res.observation
 
         # focused field value is checked too (name is harmless, value contains 删除)
         search = find_element(obs, role="textbox", name="搜索笔记")
-        res = session.act(Action(type="click", target=search.id), 12)
+        res = session.act(Action(type="click", target=search.id), 16)
         assert res.ok, res.error
         search = find_element(res.observation, role="textbox", name="搜索笔记")
-        res = session.act(Action(type="fill", target=search.id, text="请删除全部"), 13)
+        res = session.act(Action(type="fill", target=search.id, text="请删除全部"), 17)
         assert res.ok, res.error
         assert find_element(res.observation, role="textbox", name="搜索笔记").value == "请删除全部"
-        res = session.act(Action(type="press_key", key="Enter"), 14)
+        res = session.act(Action(type="press_key", key="Shift+Enter"), 18)
         assert not res.ok and res.error == "safety-blocked: 删除 in 搜索笔记"
-        assert res.observation.step == 14
-        assert "点击次数：1|选择次数：0|最后：保存草稿副本" in res.observation.text
+        assert res.observation.step == 18
+        assert "点击次数：2|选择次数：0|最后：保存草稿副本" in res.observation.text
+
+
+@requires_chrome
+def test_out_of_scope_websocket_blocked_and_same_origin_websocket_allowed(server, tmp_path):
+    secondary = FixtureServer().start()
+    try:
+        # out-of-scope ws:// target (second local port) must never connect
+        ws_blocked = f"ws://127.0.0.1:{secondary.port}/ws"
+        entry_blocked = f"{server.base_url}/ws?target={quote(ws_blocked, safe='')}"
+        run_dir = tmp_path / "run-ws-blocked"
+        run_dir.mkdir()
+        target = Target(
+            name="WebSocket 样例",
+            entry=entry_blocked,
+            version="A",
+            platform="web",
+            environment="local",
+        )
+        executor = WebExecutor(run_dir, target)
+        with open_session(executor, make_case("W-01"), make_user()) as session:
+            res = session.act(Action(type="wait"), 1)
+            assert res.ok, res.error
+            obs = res.observation
+            assert "ws:open" not in obs.text
+            assert "ws:closed" in obs.text or "ws:error" in obs.text
+            blocked = (res.meta or {}).get("blocked_requests")
+            assert blocked and any(ws_blocked in url for url in blocked)
+            assert secondary.ws_connection_count() == 0
+            res2 = session.act(Action(type="wait"), 2)
+            assert res2.ok and "blocked_requests" not in (res2.meta or {})
+
+        # same-origin ws:// target (maps to entry origin) is allowed and connects
+        before = server.ws_connection_count()
+        ws_allowed = f"ws://127.0.0.1:{server.port}/ws"
+        entry_allowed = f"{server.base_url}/ws?target={quote(ws_allowed, safe='')}"
+        run_dir_ok = tmp_path / "run-ws-allowed"
+        run_dir_ok.mkdir()
+        executor_ok = WebExecutor(
+            run_dir_ok,
+            Target(
+                name="WebSocket 样例",
+                entry=entry_allowed,
+                version="A",
+                platform="web",
+                environment="local",
+            ),
+        )
+        with open_session(executor_ok, make_case("W-02"), make_user()) as session:
+            res = session.act(Action(type="wait"), 1)
+            assert res.ok, res.error
+            text = res.observation.text
+            step = 2
+            while "ws:open" not in text and step <= 5:
+                res = session.act(Action(type="wait"), step)
+                assert res.ok, res.error
+                text = res.observation.text
+                step += 1
+            assert "ws:open" in text, f"same-origin websocket did not open: {text}"
+            assert "blocked_requests" not in (res.meta or {})
+        assert server.ws_connection_count() == before + 1
+    finally:
+        secondary.stop()
 
 
 @requires_chrome
@@ -865,6 +938,29 @@ def test_out_of_scope_subresources_and_navigation_are_blocked(server, tmp_path):
             assert res.observation is not None and res.observation.step == 6
             assert res.observation.app_state == "open"
             assert secondary.requested_paths() == []
+
+        # second session: fetch() following a 302 and multi-hop redirect chains
+        with open_session(executor, make_case("O-03"), make_user()) as session:
+            obs = session.observe(0)
+            fetch_btn = find_element(obs, role="button", name="请求越界")
+            res = session.act(Action(type="click", target=fetch_btn.id), 1)
+            assert res.ok, res.error
+            meta_urls: list[str] = list((res.meta or {}).get("blocked_requests") or [])
+            step = 2
+            while "fetch:blocked" not in res.observation.text and step <= 8:
+                res = session.act(Action(type="wait"), step)
+                assert res.ok, res.error
+                meta_urls.extend((res.meta or {}).get("blocked_requests") or [])
+                step += 1
+            assert "fetch:blocked" in res.observation.text
+            assert any("/img.json" in url for url in meta_urls)
+            assert not any("/img.json" in path for path in secondary.requested_paths())
+
+            chain_link = find_element(res.observation, role="link", name="经两段重定向前往第二端口")
+            res = session.act(Action(type="click", target=chain_link.id), step)
+            assert not res.ok
+            assert res.error == f"blocked out-of-scope navigation: {secondary.base_url}/second"
+            assert res.observation is not None and res.observation.app_state == "open"
             assert secondary.requested_paths() == []
     finally:
         secondary.stop()
@@ -999,6 +1095,83 @@ def test_plan_extra_patterns_loader_is_defensive_unit(tmp_path):
         encoding="utf-8",
     )
     assert _load_extra_irreversible_patterns(tmp_path) == ("导出",)
+
+
+def test_activating_key_and_websocket_origin_helpers_unit(tmp_path):
+    from tapjury.web.executor import _is_activating_key, _web_socket_origin
+
+    for key in (
+        "Enter",
+        "NumpadEnter",
+        "Space",
+        "Shift+Enter",
+        "Control+Enter",
+        "Alt+Space",
+        "ControlOrMeta+Enter",
+        "Shift+Space",
+    ):
+        assert _is_activating_key(key), key
+    for key in ("Tab", "Shift+Tab", "Escape", "ArrowDown", "a", "F1", "Control+a", "+", ""):
+        assert not _is_activating_key(key), key
+    assert _web_socket_origin("ws://127.0.0.1:8765/ws") == "http://127.0.0.1:8765"
+    assert _web_socket_origin("wss://Example.com:443/ws") == "https://example.com"
+    assert _web_socket_origin("wss://example.com:8443/ws") == "https://example.com:8443"
+    assert _web_socket_origin("ws://[::1]:9000/ws") == "http://[::1]:9000"
+    assert _web_socket_origin("http://127.0.0.1:8765/ws") is None
+    assert _web_socket_origin("ws:///no-host") is None
+
+
+def test_cdp_request_guard_blocks_non_http_and_ws_schemes_unit(tmp_path):
+    target = Target(name="本地测试页", entry="http://127.0.0.1:8765/", version="A", platform="web")
+    session = WebSession(run_dir=tmp_path, target=target, case_id="C-99")
+    sent: list[tuple[str, dict]] = []
+
+    class FakeCDP:
+        def send(self, method, params):
+            sent.append((method, params))
+
+    session._cdp = FakeCDP()
+    session._main_frame_id = "F-main"
+    try:
+        def pause(url, resource_type="Document", frame_id="F-main"):
+            session._on_cdp_request_paused({
+                "requestId": f"r{len(sent)}",
+                "request": {"url": url},
+                "resourceType": resource_type,
+                "frameId": frame_id,
+            })
+
+        pause("http://127.0.0.1:8765/app")
+        assert sent[-1][0] == "Fetch.continueRequest"
+
+        pause("http://127.0.0.1:9999/x")
+        assert sent[-1][0] == "Fetch.failRequest"
+        assert sent[-1][1]["errorReason"] == "BlockedByClient"
+        assert session._blocked_navigations == ["http://127.0.0.1:9999/x"]
+
+        # sub-frame document (iframe) is blocked as a request, not a top-level navigation
+        pause("http://127.0.0.1:9998/frame", resource_type="Document", frame_id="F-child")
+        assert sent[-1][0] == "Fetch.failRequest"
+        assert len(session._blocked_navigations) == 1
+
+        for url in ("ftp://127.0.0.1/file", "file:///etc/passwd", "chrome-extension://abc/x.js"):
+            pause(url, resource_type="Other", frame_id=None)
+            assert sent[-1][0] == "Fetch.failRequest", url
+        for url in ("about:blank", "data:text/plain,hi", "blob:http://127.0.0.1:8765/abc"):
+            pause(url, resource_type="Other", frame_id=None)
+            assert sent[-1][0] == "Fetch.continueRequest", url
+
+        pause("ws://127.0.0.1:9999/ws", resource_type="WebSocket", frame_id=None)
+        assert sent[-1][0] == "Fetch.failRequest"
+        pause("ws://127.0.0.1:8765/ws", resource_type="WebSocket", frame_id=None)
+        assert sent[-1][0] == "Fetch.continueRequest"
+        pause("wss://example.com/ws", resource_type="WebSocket", frame_id=None)
+        assert sent[-1][0] == "Fetch.failRequest"
+        assert any("ws://127.0.0.1:9999/ws" in url for url in session._blocked_requests)
+        assert any("ftp://127.0.0.1/file" in url for url in session._blocked_requests)
+    finally:
+        session._cdp = None
+        session.close()
 
 
 def test_origin_helpers_plan_allowed_origins_and_blocked_meta_unit(tmp_path):

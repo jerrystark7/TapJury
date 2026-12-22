@@ -8,8 +8,10 @@
   <h1>跨域拦截样例</h1>
   <p id="img-status">图片状态：等待</p>
   <button id="safe-btn" type="button">刷新状态</button>
+  <button id="fetch-btn" type="button">请求越界</button>
   <a id="out-link" href="#">前往第二端口</a>
   <a id="redirect-link" href="#">经重定向前往第二端口</a>
+  <a id="chain-link" href="#">经两段重定向前往第二端口</a>
   <script>
     const params = new URLSearchParams(location.search);
     const other = (params.get('other') || '').replace(/\/$/, '');
@@ -22,7 +24,16 @@
       img.src = other + '/pixel.png' + (token ? '?token=' + encodeURIComponent(token) : '');
       document.getElementById('out-link').href = other + '/second';
       document.getElementById('redirect-link').href = '/redirect?to=' + encodeURIComponent(other + '/second');
+      const inner = '/redirect?to=' + encodeURIComponent(other + '/second');
+      document.getElementById('chain-link').href = '/redirect?to=' + encodeURIComponent(inner);
     }
+    document.getElementById('fetch-btn').addEventListener('click', () => {
+      if (!other) return;
+      status.textContent = 'fetch:requesting';
+      fetch('/redirect?to=' + encodeURIComponent(other + '/img.json'))
+        .then((r) => { status.textContent = 'fetch:loaded:' + r.status; })
+        .catch(() => { status.textContent = 'fetch:blocked'; });
+    });
     let clicks = 0;
     document.getElementById('safe-btn').addEventListener('click', () => {
       clicks += 1;
