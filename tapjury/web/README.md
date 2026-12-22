@@ -134,16 +134,20 @@
     `Runtime.runIfWaitingForDebugger`，子 target 内到未允许 origin 的请求同样
     在发出前 `Fetch.failRequest("BlockedByClient")` 并记入 `blocked_requests`
     （不记作顶层导航）。
-  - **弹窗 / `target=_blank`（R-01）**：浏览器级 CDP 会话启用
-    `Target.setAutoAttach(waitForDebuggerOnStart=False, flatten=True,
-    filter=page)`；检测到新的 page target 时立即 `Target.closeTarget`（在首个
-    请求发出前关闭，避免任何网络请求含 favicon），`open_app` 自建页面通过标志
-    豁免。若触发点击的元素是 `target` 非 `_self/_parent/_top` 的链接且新页面
-    确实被创建，则把链接 `href` 中越界的 http(s) URL 记入该动作
-    `blocked_requests`；允许 origin 的弹窗同样被关闭且不报错、不加载内容
-    （AI 用户会话只驱动主页面）。`window.open` / 表单 `target=_blank` 打开的
-    弹窗同样在创建时关闭（无网络请求），但因无链接 `href` 提示，越界 URL 可能
-    不出现在 `blocked_requests` 中（已在断言范围外）。
+  - **弹窗 / `target=_blank`（R-01，T-015-fix5 消除竞态）**：浏览器级 CDP 会话
+    启用 `Target.setAutoAttach(waitForDebuggerOnStart=True, flatten=True,
+    filter=page)`；新 page target 在**暂停态**收到 `attachedToTarget`
+    （`waitingForDebugger=true`），处理器立即 `Target.closeTarget`——弹窗在
+    发出首个请求前就被关闭（含 favicon 在内 0 请求，不依赖事件投递与网络
+    谁先跑），已通过 4 路并发 × 5 次压力复跑。`open_app` 创建自己的新页面时
+    短暂关闭再恢复浏览器级 autoAttach（已有页面重连事件
+    `waitingForDebugger=false` 被忽略）。若触发点击/激活键的元素是 `target`
+    非 `_self/_parent/_top` 的链接且新页面确实被创建，则把链接 `href` 中越界
+    的 http(s) URL 记入该动作 `blocked_requests`；允许 origin 的弹窗同样在
+    暂停态被关闭且不报错、不加载内容（AI 用户会话只驱动主页面）。
+    `window.open` / 表单 `target=_blank` 打开的弹窗同样在创建时关闭（零请求），
+    但因无链接 `href` 提示，越界 URL 可能不出现在 `blocked_requests` 中
+    （已在断言范围外）。
   - **已知边界**：`service_workers="block"` 为目的页功能取舍（禁用 Service
     Worker）；弹窗创建即关闭，不渲染允许 origin 的弹窗内容；跨站子 target 的
     嵌套子 target（OOPIF 内再嵌入的新进程 iframe）与独立 web worker 未单独
