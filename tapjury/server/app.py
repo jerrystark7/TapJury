@@ -1716,26 +1716,28 @@ def _capabilities() -> dict[str, Any]:
             return caps
     except Exception:
         pass
-    return {
-        "desktop": {
+    fallback: dict[str, Any] = {}
+    for name, via, reason in (
+        ("desktop", "freefall", "桌面执行器能力状态尚未提供"),
+        ("android", "appium", "Android 真机执行器尚未接入"),
+        ("ios", "appium", "iOS 真机执行器尚未接入"),
+    ):
+        fallback[name] = {
             "status": "not_verified",
-            "via": "freefall",
-            "reason": "桌面执行器能力状态尚未提供",
+            "via": via,
+            "reason": reason,
             "recovery": "等待 tapjury.device.capabilities 就绪",
-        },
-        "android": {
-            "status": "not_verified",
-            "via": "appium",
-            "reason": "Android 真机执行器尚未接入",
-            "recovery": "需要真实设备与 Appium 环境",
-        },
-        "ios": {
-            "status": "not_verified",
-            "via": "appium",
-            "reason": "iOS 真机执行器尚未接入",
-            "recovery": "需要真实设备与 Appium 环境",
-        },
+            "missing": ["设备能力状态不可用"],
+            "next_step": "重新检查执行器能力状态",
+            "details": reason,
+            "verified": False,
+        }
+    fallback["local_executor"] = {
+        "required": True,
+        "note": "访客的 localhost、桌面 App 与真机只经访客本人连接的本地 TapJury 执行器运行；云服务不代访客访问本机目标",
+        "detect": "local serve /api/health public=false → 本地执行器；public=true → 云端执行器",
     }
+    return fallback
 
 
 # ---------------------------------------------------------------------------

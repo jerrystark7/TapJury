@@ -513,7 +513,9 @@ def test_report_endpoint_and_capabilities(env) -> None:
     status, data = _json(env, "GET", "/api/apps/capabilities")
     assert status == 200
     for key in ("desktop", "android", "ios"):
-        assert {"status", "via", "reason", "recovery"} <= set(data[key])
+        assert {"status", "via", "reason", "recovery", "missing", "next_step", "details", "verified"} <= set(data[key])
+        assert data[key]["verified"] is False
+    assert data["local_executor"]["required"] is True
 
 
 def test_serve_main_rejects_non_loopback_host() -> None:
