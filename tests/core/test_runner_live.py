@@ -28,6 +28,7 @@ from fakes import (
 from tapjury.core import run_plan
 from tapjury.shared.executor import ActionResult
 from tapjury.shared.live import LIVE_EVENT_TYPES, read_events
+from tapjury.shared.redact import redact_text
 
 
 def multi_plan(case_ids: list[str], *, explore: list[str] | None = None) -> dict:
@@ -769,3 +770,224 @@ def test_run_started_color_index_wraps_mod_5(tmp_path: Path) -> None:
 
 def generic_done_operator(info) -> str:
     return operator_reply("完成", {"type": "done", "summary": "完成"})
+
+
+def live_click_with_meta(
+    tmp_path: Path,
+    run_id: str,
+    meta: Any,
+    plan_data: dict | None = None,
+):
+    """非实机证据：假执行器在 click 时返回指定 meta，读取 live action.data。"""
+    if plan_data is None:
+        plan_data = multi_plan(["N-01"])
+    replies = [
+        operator_reply("点击保存", {"type": "click", "target": "e2"}),
+        operator_reply("完成", {"type": "done", "summary": "完成"}),
+    ]
+
+    def operator(info) -> str:
+        return replies[info.index - 1]
+
+    def meta_hook(session, action, step):
+        if action.type == "click":
+            return meta
+        return None
+
+    executor = FakeExecutor(meta_hook=meta_hook)
+    llm = ScriptedLLM(operator=operator, judge=pass_judge_at(0))
+    outcome = run_plan(
+        write_plan(tmp_path, plan_data, name=f"{run_id}-plan.json"),
+        tmp_path / "runs",
+        run_id=run_id,
+        executor=executor,
+        llm=llm,
+    )
+    assert outcome.exit_code == 0
+    events = read_events(outcome.run_dir)
+    actions = [e for e in case_events(events, "N-01") if e["type"] == "action"]
+    assert actions and actions[0]["data"]["type"] == "click"
+    return outcome, actions[0]["data"]
+
+
+def test_live_action_passes_moves_blocked_requests_and_timing_meta(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：meta 的 moves/blocked_requests/t_ms/duration_ms 精确透传并脱敏。"""
+    plan_data = multi_plan(["N-01"])
+    plan_data["safety"]["redact"] = ["SECRET_LITERAL"]
+    moves = [
+        [640.0, 400.0, 0],
+        [512.5, 303.25, 40],
+        [100, 50, 120],
+    ]
+    raw_blocked = [
+        "http://127.0.0.1:9/SECRET_LITERAL?x=1",
+        "/Users/alice/private",
+        "联系 bob@example.com",
+    ]
+    meta = {
+        "hit": {"x": 100, "y": 50},
+        "element_box": {"x": 80, "y": 30, "width": 40, "height": 40},
+        "moves": moves,
+        "blocked_requests": raw_blocked,
+        "t_ms": 1234,
+        "duration_ms": 120,
+    }
+    outcome, click = live_click_with_meta(
+        tmp_path, "r-live-motion-meta", meta, plan_data
+    )
+    assert click["moves"] == moves
+    assert click["hit"] == {"x": 100, "y": 50}
+    assert click["element_box"] == meta["element_box"]
+    assert click["t_ms"] == 1234
+    assert click["duration_ms"] == 120
+    expected_blocked = [redact_text(item, ("SECRET_LITERAL",)) for item in raw_blocked]
+    assert click["blocked_requests"] == expected_blocked
+    assert click["blocked_requests"] == [
+        "http://127.0.0.1:9/[redacted]?x=1",
+        "~/private",
+        "联系 [redacted-email]",
+    ]
+    assert click["description"] == "点击「保存」"
+    assert click["target"] == {"id": "e2", "role": "button", "name": "保存"}
+    assert click["ok"] is True
+    rendered = json.dumps(click, ensure_ascii=False)
+    for secret in ("SECRET_LITERAL", "/Users/alice", "bob@example.com"):
+        assert secret not in rendered
+    raw_live = live_text(outcome.run_dir)
+    for secret in ("SECRET_LITERAL", "/Users/alice", "bob@example.com"):
+        assert secret not in raw_live
+    # trace.jsonl action events keep the old shape (contract v3 §2 only
+    # requires live action.data passthrough).
+    trace_actions = [
+        e
+        for e in (
+            json.loads(line)
+            for line in (
+                outcome.run_dir / "sessions" / "N-01" / "trace.jsonl"
+            ).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+        if e.get("kind") == "action"
+    ]
+    assert trace_actions and all("moves" not in e for e in trace_actions)
+
+
+def test_live_action_accepts_two_value_moves_without_blocked_requests(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：2 项移动采样可透传；无 blocked_requests 时不写该字段。"""
+    moves = [[10, 20], [30, 40]]
+    meta = {"hit": {"x": 30, "y": 40}, "moves": moves}
+    _outcome, click = live_click_with_meta(tmp_path, "r-live-motion-2tuple", meta)
+    assert click["moves"] == moves
+    assert "blocked_requests" not in click
+    assert "t_ms" not in click and "duration_ms" not in click
+
+
+def test_live_action_accepts_max_moves_and_caps_blocked_requests(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：moves 上限 64 合法；blocked_requests 截取前 5 项保序。"""
+    moves = [[float(index), float(index + 1), index * 10] for index in range(64)]
+    raw_blocked = [f"http://127.0.0.1:9/x{index}" for index in range(7)]
+    meta = {"hit": {"x": 63, "y": 64}, "moves": moves, "blocked_requests": raw_blocked}
+    _outcome, click = live_click_with_meta(tmp_path, "r-live-motion-cap", meta)
+    assert click["moves"] == moves
+    assert click["blocked_requests"] == raw_blocked[:5]
+
+
+@pytest.mark.parametrize(
+    "bad_moves",
+    [
+        None,
+        "not-a-list",
+        {"0": [1, 2, 0]},
+        [["1", 2, 0]],
+        [[1, "two", 0]],
+        [[1, 2, float("nan")]],
+        [[1, float("inf"), 3]],
+        [[1, 2, float("-inf")]],
+        [[True, 2, 0]],
+        [[1]],
+        [[1, 2, 3, 4]],
+        [[1, 2, 0], [3, "bad", 1]],
+        [[1, 2, 0], [3, 4, 2], [5, 6, 1]],
+        [[index, index, index] for index in range(65)],
+    ],
+)
+def test_invalid_moves_drop_only_the_field_and_keep_action_event(
+    tmp_path: Path, bad_moves
+) -> None:
+    """非实机证据：非法 moves 整体丢弃，其他 meta 字段与事件照常发出。"""
+    meta = {
+        "hit": {"x": 1, "y": 2},
+        "moves": bad_moves,
+        "blocked_requests": ["http://127.0.0.1:9/x"],
+        "t_ms": 10,
+        "duration_ms": 20,
+    }
+    _outcome, click = live_click_with_meta(tmp_path, "r-live-motion-bad", meta)
+    assert "moves" not in click
+    assert click["hit"] == {"x": 1, "y": 2}
+    assert click["blocked_requests"] == ["http://127.0.0.1:9/x"]
+    assert click["t_ms"] == 10
+    assert click["duration_ms"] == 20
+    assert click["description"] == "点击「保存」"
+    assert click["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("timing", "expected"),
+    [
+        ({"t_ms": "123", "duration_ms": None}, {}),
+        ({"t_ms": True, "duration_ms": float("nan")}, {}),
+        ({"t_ms": float("inf"), "duration_ms": -5}, {}),
+        ({"t_ms": -1, "duration_ms": "bad"}, {}),
+        ({"t_ms": 0, "duration_ms": 0}, {"t_ms": 0, "duration_ms": 0}),
+        ({"t_ms": 10, "duration_ms": "bad"}, {"t_ms": 10}),
+        ({"t_ms": 12.5, "duration_ms": 30.5}, {"t_ms": 12.5, "duration_ms": 30.5}),
+    ],
+)
+def test_invalid_timing_meta_is_dropped_per_field(
+    tmp_path: Path, timing: dict, expected: dict
+) -> None:
+    """非实机证据：t_ms/duration_ms 数值校验，非法逐字段丢弃。"""
+    meta = {"hit": {"x": 1, "y": 2}, **timing}
+    _outcome, click = live_click_with_meta(tmp_path, "r-live-motion-ms", meta)
+    for key in ("t_ms", "duration_ms"):
+        if key in expected:
+            assert click[key] == expected[key]
+        else:
+            assert key not in click
+
+
+@pytest.mark.parametrize(
+    "bad_blocked",
+    [
+        "http://127.0.0.1:9/x",
+        {"url": "http://127.0.0.1:9/x"},
+        ["http://127.0.0.1:9/x", 123],
+        ["ok", None],
+    ],
+)
+def test_invalid_blocked_requests_are_dropped(
+    tmp_path: Path, bad_blocked
+) -> None:
+    """非实机证据：非字符串列表的 blocked_requests 被丢弃，不报错。"""
+    meta = {"hit": {"x": 1, "y": 2}, "blocked_requests": bad_blocked}
+    _outcome, click = live_click_with_meta(tmp_path, "r-live-motion-blocked", meta)
+    assert "blocked_requests" not in click
+    assert click["hit"] == {"x": 1, "y": 2}
+    assert click["ok"] is True
+
+
+def test_live_action_without_motion_meta_keeps_old_shape(tmp_path: Path) -> None:
+    """非实机证据：无移动 meta 时保持旧 action.data 字段，不伪造新字段。"""
+    meta = {"hit": {"x": 5, "y": 6}}
+    _outcome, click = live_click_with_meta(tmp_path, "r-live-motion-old", meta)
+    for key in ("moves", "blocked_requests", "t_ms", "duration_ms"):
+        assert key not in click
+    assert click["hit"] == {"x": 5, "y": 6}
+    assert click["focus"] is None and click["scroll"] is None
