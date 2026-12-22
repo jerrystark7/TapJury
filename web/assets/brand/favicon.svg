@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-labelledby="tj-favicon-title">
+  <title id="tj-favicon-title">TapJury</title>
+  <style>
+    .fav-a { fill: #191B1E; }
+    .fav-b { fill: #2455C3; }
+    @media (prefers-color-scheme: dark) {
+      .fav-a { fill: #F8F8F4; }
+      .fav-b { fill: #8FB3FF; }
+    }
+  </style>
+  <path class="fav-a" fill="#191B1E" d="M12 18 L12 9.2 L9.8 11.4 L8.15 7 L6.5 7.55 L8.425 11.95 L4.85 11.95 Z"/>
+  <path class="fav-b" fill="#2455C3" d="M16 20.5 L16 29.3 L18.2 27.1 L19.85 31.5 L21.5 30.95 L19.575 26.55 L23.15 26.55 Z"/>
+</svg>

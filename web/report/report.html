@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>报告 · TapJury</title>
+  <meta name="description" content="TapJury 交互式报告：先看结论、覆盖与优先修复项，再点开到真实证据、时间线与单项复测。">
+  <link rel="icon" href="/assets/brand/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/tokens.css">
+  <link rel="stylesheet" href="/report/report.css">
+  <script src="/report/report.js" defer></script>
+</head>
+<body class="report-page">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="report-header">
+    <div class="report-container header-inner">
+      <a class="brand-link" href="/" aria-label="TapJury 首页">
+        <img src="/assets/brand/logo.svg" alt="TapJury" width="128" height="32">
+      </a>
+      <nav class="report-breadcrumb" aria-label="当前位置">
+        <span>TapJury</span>
+        <span aria-hidden="true">/</span>
+        <span id="crumb-product">正在读取…</span>
+        <span aria-hidden="true">/</span>
+        <span class="mono" id="crumb-run-id"></span>
+      </nav>
+      <div class="header-actions">
+        <a id="live-link" class="secondary-button" href="#">看本轮回放</a>
+        <details id="download-menu" class="download-menu">
+          <summary class="secondary-button">下载 ▾</summary>
+          <div class="download-list">
+            <a id="download-md" href="#" download>下载 report.md</a>
+            <a id="download-json" href="#" download>下载 report.json</a>
+          </div>
+        </details>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="report-container">
+    <div id="loading-state" class="state-box" role="status" aria-live="polite">正在读取报告…</div>
+    <div id="error-state" class="state-box error-box" role="alert" hidden></div>
+
+    <div id="report-content" hidden>
+      <section id="report-hero" class="report-hero" aria-labelledby="report-conclusion">
+        <p class="eyebrow" id="report-eyebrow"></p>
+        <h1 id="report-conclusion" class="report-conclusion">报告</h1>
+        <p id="report-narrative" class="report-narrative"></p>
+        <p id="report-impact" class="report-impact"></p>
+        <div id="report-badges" class="badge-row"></div>
+        <div class="hero-actions">
+          <a id="top-key-evidence-link" class="primary-button" href="#key-frames" hidden>看两张证据</a>
+          <a id="top-replay-link" class="secondary-button" href="#live-link">看本轮回放</a>
+          <a id="top-reject-link" class="text-button" href="#needs-retest" hidden>查看需要补测</a>
+        </div>
+      </section>
+
+      <section id="coverage" class="report-section" aria-labelledby="coverage-title">
+        <div class="section-head">
+          <h2 id="coverage-title">覆盖与结果</h2>
+          <span id="coverage-denominator-note" class="muted"></span>
+        </div>
+        <div id="coverage-summary" class="coverage-summary"></div>
+        <div id="segmented-bar" class="segmented-bar" aria-hidden="true"></div>
+        <div id="result-filters" class="result-filters" role="group" aria-label="按结果筛选任务"></div>
+        <div id="counts-row" class="counts-row"></div>
+        <p id="platform-note" class="platform-note"></p>
+        <details id="coverage-details" class="coverage-details">
+          <summary>展开功能覆盖与参与用户</summary>
+          <div id="coverage-details-body"></div>
+        </details>
+      </section>
+
+      <section id="issues-section" class="report-section" aria-labelledby="issues-title">
+        <div class="section-head">
+          <h2 id="issues-title">优化清单</h2>
+          <div class="issue-filter-controls">
+            <div id="issue-filters" class="chip-row" role="group" aria-label="按优先级筛选问题"></div>
+            <label class="inline-label" for="issue-status-filter">复测状态</label>
+            <select id="issue-status-filter" aria-label="按复测状态筛选问题">
+              <option value="">全部状态</option>
+              <option value="open">待复测</option>
+              <option value="still_failing">仍失败</option>
+              <option value="verified_resolved">已验证解决</option>
+              <option value="unverified">修复效果未确认</option>
+            </select>
+          </div>
+        </div>
+        <div id="issue-list" class="issue-list"></div>
+        <p id="issue-empty" class="empty-note" hidden></p>
+      </section>
+
+      <section id="key-frames" class="report-section" aria-labelledby="key-frames-title" hidden>
+        <div class="section-head">
+          <h2 id="key-frames-title">关键证据：保存时与重开后</h2>
+          <span class="muted">同一运行 · 真实截图 · 不补造画面</span>
+        </div>
+        <p class="section-note">按同一身份、同一任务、同一份资料中的“最后修改 → 保存反馈 → 关闭 → 重开”配对真实步骤；缺少画面时显示“证据不可用”，不生成虚构帧。</p>
+        <div id="key-frames-list"></div>
+      </section>
+
+      <section id="ux-section" class="report-section" aria-labelledby="ux-title">
+        <h2 id="ux-title">体验观察</h2>
+        <p class="section-note">单列观察事实，不计入确认缺陷，不改变任何逐项结果。</p>
+        <div id="ux-list" class="ux-list"></div>
+        <p id="ux-empty" class="empty-note" hidden>本轮未记录体验观察。</p>
+      </section>
+
+      <section id="needs-retest" class="report-section" aria-labelledby="needs-title">
+        <h2 id="needs-title">需要补测</h2>
+        <div id="needs-retest-body"></div>
+      </section>
+
+      <section id="explore-section" class="report-section" aria-labelledby="explore-title">
+        <h2 id="explore-title">探索与待确认</h2>
+        <div id="explore-body"></div>
+      </section>
+
+      <section id="tasks-section" class="report-section" aria-labelledby="tasks-title">
+        <div class="section-head">
+          <h2 id="tasks-title">全部任务与轨迹</h2>
+          <span id="task-filter-status" class="muted" role="status"></span>
+        </div>
+        <p class="section-note">每项必测只计一次，重试不重复计数，探索不计入必测分母。旧轨迹缺少坐标或连续帧时按步骤快照显示，不补造指针位置。</p>
+        <div id="case-list" class="case-list"></div>
+      </section>
+
+      <section id="comparison-section" class="report-section" aria-labelledby="comparison-title" hidden>
+        <h2 id="comparison-title">复测对比</h2>
+        <div id="comparison-body"></div>
+      </section>
+
+      <section id="retests-section" class="report-section" aria-labelledby="retests-title">
+        <h2 id="retests-title">复测历史</h2>
+        <div id="retests-body"></div>
+      </section>
+
+      <section id="evidence-section" class="report-section" aria-labelledby="evidence-title">
+        <h2 id="evidence-title">证据索引</h2>
+        <p class="section-note">证据路径相对本轮运行目录；缺失或损坏的画面显示“证据不可用”，不提供未脱敏原件。</p>
+        <div id="evidence-gap" class="evidence-gap" hidden></div>
+        <div id="evidence-list" class="evidence-list"></div>
+      </section>
+
+      <section id="details-section" class="report-section" aria-labelledby="details-title">
+        <h2 id="details-title">范围、环境与停止记录</h2>
+        <div id="details-body"></div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="retest-dialog" class="retest-dialog" aria-labelledby="retest-dialog-title">
+    <form id="retest-form" novalidate>
+      <h2 id="retest-dialog-title">复测这一项</h2>
+      <p id="retest-context" class="muted"></p>
+      <div class="form-field">
+        <label for="retest-case">关联失败任务</label>
+        <select id="retest-case"></select>
+      </div>
+      <p id="retest-selected-summary" class="field-help"></p>
+      <div class="form-field">
+        <label for="retest-version">新版本标签</label>
+        <input id="retest-version" name="target_version" type="text" required autocomplete="off" placeholder="例如 C">
+      </div>
+      <div class="form-field">
+        <label for="retest-entry">入口（可选）</label>
+        <input id="retest-entry" name="entry" type="url" autocomplete="off" placeholder="默认沿用原入口">
+      </div>
+      <p class="field-help">复测沿用原 case_id、原用户、自然目标与等价测试起点，只更换目标版本；不修改原运行目录。</p>
+      <p id="retest-status" class="status-line" role="status" aria-live="polite"></p>
+      <div id="retest-error" class="error-box" role="alert" hidden></div>
+      <div class="dialog-actions">
+        <button id="retest-submit" class="primary-button" type="submit">确认复测</button>
+        <button id="retest-cancel" class="secondary-button" type="button">取消</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
