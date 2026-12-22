@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨域拦截样例</title>
+</head>
+<body>
+  <h1>跨域拦截样例</h1>
+  <p id="img-status">图片状态：等待</p>
+  <button id="safe-btn" type="button">刷新状态</button>
+  <a id="out-link" href="#">前往第二端口</a>
+  <a id="redirect-link" href="#">经重定向前往第二端口</a>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const other = (params.get('other') || '').replace(/\/$/, '');
+    const token = params.get('token') || '';
+    const status = document.getElementById('img-status');
+    const img = new Image();
+    img.onload = () => { status.textContent = '图片状态：已加载'; };
+    img.onerror = () => { status.textContent = '图片状态：被拦截'; };
+    if (other) {
+      img.src = other + '/pixel.png' + (token ? '?token=' + encodeURIComponent(token) : '');
+      document.getElementById('out-link').href = other + '/second';
+      document.getElementById('redirect-link').href = '/redirect?to=' + encodeURIComponent(other + '/second');
+    }
+    let clicks = 0;
+    document.getElementById('safe-btn').addEventListener('click', () => {
+      clicks += 1;
+      status.textContent = '点击次数：' + clicks;
+    });
+  </script>
+</body>
+</html>

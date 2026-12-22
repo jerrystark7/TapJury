@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>TapJury 实况</title>
+<link rel="icon" href="/assets/brand/favicon.svg">
+<link rel="stylesheet" href="/assets/tokens.css">
+<link rel="stylesheet" href="/live/assets/live.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到实况内容</a>
+<div class="app">
+  <header class="top">
+    <div class="top-row">
+      <a class="brand" href="/" aria-label="TapJury 首页">
+        <img class="brand-mark" src="/assets/brand/logo-mark.svg" alt="" width="24" height="24">
+        <span class="brand-word">TapJury</span>
+      </a>
+      <span class="top-sep" aria-hidden="true">/</span>
+      <h1 class="top-title">
+        <span>实况</span>
+        <span class="top-dot" aria-hidden="true">·</span>
+        <span id="product-label" class="top-product">加载中…</span>
+      </h1>
+      <span id="replay-badge" class="badge badge-replay" hidden>回放</span>
+      <span id="stream-chip" class="chip chip-connecting" role="status" aria-live="polite">连接中…</span>
+      <span class="spacer" aria-hidden="true"></span>
+      <span id="elapsed" class="mono elapsed" aria-label="实际耗时">00:00</span>
+      <button id="btn-plan" class="btn btn-ghost" type="button">本轮计划</button>
+      <span id="run-id" class="mono run-id" title="运行编号"></span>
+    </div>
+    <div class="top-stats" role="group" aria-label="运行统计">
+      <span class="stat" id="stat-active">活跃 0</span>
+      <span class="stat" id="stat-queued">排队 0</span>
+      <span class="stat" id="stat-verified">正在规划</span>
+      <span class="stat" id="stat-issues">已发现问题 0</span>
+      <span class="stat" id="stat-blocked">阻塞 0</span>
+      <span class="spacer" aria-hidden="true"></span>
+      <a id="report-link" class="btn btn-primary btn-small" href="#" hidden>查看报告</a>
+      <button id="btn-motion" class="btn btn-ghost btn-small" type="button" aria-pressed="false">减弱动效：关</button>
+    </div>
+  </header>
+
+  <main id="main" class="main" tabindex="-1">
+    <section id="state-panel" class="state-panel" role="status" aria-live="polite" hidden>
+      <h2 id="state-title" class="state-title"></h2>
+      <p id="state-detail" class="state-detail"></p>
+      <div id="state-actions" class="state-actions"></div>
+    </section>
+    <div id="live-grid" class="live-grid" data-layout="0" aria-label="AI 用户真实浏览器窗口"></div>
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+  </main>
+
+  <div id="mobile-strip" class="mobile-strip" aria-label="用户缩略条" hidden></div>
+
+  <footer class="bottom-bar" aria-label="实况控制栏">
+    <div class="bar-group bar-users">
+      <button id="btn-overview" class="btn btn-ghost" type="button" disabled>总览</button>
+      <div id="user-switch" class="user-switch" role="group" aria-label="切换用户"></div>
+    </div>
+    <div class="bar-group bar-live live-only">
+      <button id="btn-focus" class="btn btn-ghost" type="button" disabled>聚焦</button>
+      <button id="btn-trace" class="btn btn-ghost" type="button" disabled>轨迹</button>
+      <button id="btn-stop-user" class="btn btn-danger" type="button" disabled>停止此人</button>
+      <button id="btn-stop-all" class="btn btn-danger-solid" type="button" disabled>停止全部</button>
+    </div>
+    <div class="bar-group bar-replay replay-only" hidden>
+      <button id="btn-replay-toggle" class="btn btn-ghost" type="button">暂停</button>
+      <input id="replay-slider" class="replay-slider" type="range" min="0" max="0" step="1" value="0" aria-label="回放进度">
+      <span id="replay-progress" class="mono replay-progress">0 / 0</span>
+      <label class="speed-label" for="replay-speed">倍速
+        <select id="replay-speed" class="select" aria-label="回放倍速">
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option>
+          <option value="2">2×</option>
+          <option value="4">4×</option>
+        </select>
+      </label>
+    </div>
+  </footer>
+</div>
+
+<dialog id="plan-dialog" class="dialog" aria-labelledby="plan-title">
+  <div class="dialog-head">
+    <h2 id="plan-title" class="dialog-title">本轮计划</h2>
+    <button class="btn btn-ghost" type="button" data-close-dialog>关闭</button>
+  </div>
+  <div id="plan-body" class="dialog-body"></div>
+</dialog>
+
+<div id="trace-scrim" class="scrim" hidden></div>
+<aside id="trace-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="trace-title" hidden>
+  <div class="drawer-head">
+    <h2 id="trace-title" class="drawer-title">操作轨迹</h2>
+    <button id="btn-trace-close" class="btn btn-ghost" type="button">返回实时</button>
+  </div>
+  <div id="trace-body" class="drawer-body"></div>
+</aside>
+
+<script src="/live/assets/live.js"></script>
+</body>
+</html>

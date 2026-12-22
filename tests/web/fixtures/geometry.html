@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>几何采集样例</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  #geom-btn {
+    position: absolute; left: 100px; top: 120px; width: 160px; height: 48px;
+    padding: 0; border: 0; box-sizing: border-box;
+  }
+  #geom-input {
+    position: absolute; left: 100px; top: 220px; width: 240px; height: 40px;
+    padding: 0; border: 0; box-sizing: border-box;
+  }
+  #geom-select {
+    position: absolute; left: 100px; top: 320px; width: 180px; height: 36px;
+    padding: 0; border: 0; box-sizing: border-box; appearance: none; -webkit-appearance: none;
+  }
+  #geom-state { position: absolute; left: 100px; top: 400px; }
+</style>
+</head>
+<body>
+  <button id="geom-btn" type="button">几何按钮</button>
+  <input id="geom-input" aria-label="几何输入">
+  <select id="geom-select" aria-label="几何选择">
+    <option value="one">选项一</option>
+    <option value="two">选项二</option>
+  </select>
+  <div id="geom-state">状态：初始</div>
+  <script>
+    const state = document.getElementById('geom-state');
+    const input = document.getElementById('geom-input');
+    document.getElementById('geom-btn').addEventListener('click', () => {
+      state.textContent = '状态：已点击几何按钮';
+    });
+    input.addEventListener('input', () => {
+      state.textContent = '状态：已输入 ' + input.value;
+    });
+    document.getElementById('geom-select').addEventListener('change', (ev) => {
+      state.textContent = '状态：已选择 ' + ev.target.value;
+    });
+  </script>
+</body>
+</html>

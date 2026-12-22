@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import quote
 
 import pytest
 
@@ -525,6 +526,9 @@ def test_irreversible_click_and_select_are_blocked_without_execution(server, tmp
             res = session.act(Action(type="click", target=button.id), step)
             assert not res.ok, f"{name} should be blocked"
             assert res.error == expected
+            assert res.meta is not None and res.meta.get("element_box") is not None
+            assert res.meta["element_box"]["width"] > 0 and res.meta["element_box"]["height"] > 0
+            assert "hit" not in res.meta
             blocked = res.observation
             assert blocked is not None and blocked.step == step and blocked.app_state == "open"
             assert "点击次数：0|选择次数：0|最后：无" in blocked.text
@@ -618,6 +622,184 @@ def test_extra_irreversible_patterns_loaded_from_plan_json(server, tmp_path):
         assert not res.ok and res.error == "safety-blocked: 支付 in 立即支付"
 
 
+@requires_chrome
+def test_geometry_meta_viewport_boxes_and_failed_actions(server, tmp_path):
+    executor = WebExecutor(tmp_path, make_target(server, "/geometry"))
+    with open_session(executor, make_case("G-01"), make_user()) as session:
+        obs = session.observe(0)
+        assert obs.viewport == {"width": 1280, "height": 800}
+        assert [(e.role, e.name) for e in obs.elements] == [
+            ("button", "几何按钮"),
+            ("textbox", "几何输入"),
+            ("combobox", "几何选择"),
+        ]
+
+        button = find_element(obs, role="button", name="几何按钮")
+        res = session.act(Action(type="click", target=button.id), 1)
+        assert res.ok, res.error
+        assert res.meta["hit"] == pytest.approx({"x": 180.0, "y": 144.0})
+        assert res.meta["element_box"] == pytest.approx(
+            {"x": 100.0, "y": 120.0, "width": 160.0, "height": 48.0}
+        )
+        assert "状态：已点击几何按钮" in res.observation.text
+        obs = res.observation
+
+        field = find_element(obs, role="textbox", name="几何输入")
+        res = session.act(Action(type="fill", target=field.id, text="几何文本"), 2)
+        assert res.ok, res.error
+        assert res.meta["focus"] == pytest.approx({"x": 220.0, "y": 240.0})
+        assert res.meta["element_box"] == pytest.approx(
+            {"x": 100.0, "y": 220.0, "width": 240.0, "height": 40.0}
+        )
+        assert "hit" not in res.meta
+        assert "状态：已输入 几何文本" in res.observation.text
+        obs = res.observation
+
+        select_el = find_element(obs, role="combobox", name="几何选择")
+        res = session.act(Action(type="select", target=select_el.id, value="two"), 3)
+        assert res.ok, res.error
+        assert res.meta["hit"] == pytest.approx({"x": 190.0, "y": 338.0})
+        assert res.meta["element_box"] == pytest.approx(
+            {"x": 100.0, "y": 320.0, "width": 180.0, "height": 36.0}
+        )
+        assert "focus" not in res.meta
+        obs = res.observation
+
+        res = session.act(Action(type="click", target="e99"), 4)
+        assert not res.ok and (res.error or "").startswith("stale target:")
+        assert res.meta is not None and res.meta.get("element_box") is None
+        assert "hit" not in res.meta and "focus" not in res.meta
+
+        res = session.act(Action(type="wait"), 5)
+        assert res.ok and res.meta == {}
+
+        res = session.act(Action(type="close_app"), 6)
+        assert res.ok and res.observation.app_state == "closed"
+        assert res.observation.viewport is None and res.meta == {}
+
+
+@requires_chrome
+def test_out_of_scope_subresources_and_navigation_are_blocked(server, tmp_path):
+    secondary = FixtureServer().start()
+    try:
+        token = "SECRET-XYZ"
+        entry = (
+            f"{server.base_url}/origin?other={quote(secondary.base_url, safe='')}&token={token}"
+        )
+        run_dir = tmp_path / "run-blocked"
+        run_dir.mkdir()
+        (run_dir / "plan.json").write_text(
+            json.dumps({"safety": {"redact": [token]}}), encoding="utf-8"
+        )
+        target = Target(
+            name="跨域样例", entry=entry, version="A", platform="web", environment="local"
+        )
+        executor = WebExecutor(run_dir, target)
+        with open_session(executor, make_case("O-01"), make_user()) as session:
+            obs = session.observe(0)
+            assert obs.app_state == "open"
+            assert "图片状态：被拦截" in obs.text
+            assert secondary.requested_paths() == []
+
+            res = session.act(Action(type="wait"), 1)
+            assert res.ok, res.error
+            blocked = (res.meta or {}).get("blocked_requests")
+            assert blocked and 1 <= len(blocked) <= 5
+            assert any("/pixel.png" in url for url in blocked)
+            assert all(token not in url for url in blocked)
+            assert any("[redacted]" in url for url in blocked)
+            assert res.observation.app_state == "open"
+            assert "图片状态：被拦截" in res.observation.text
+
+            res = session.act(Action(type="wait"), 2)
+            assert res.ok and res.meta == {}
+
+            obs = res.observation
+            safe_btn = find_element(obs, role="button", name="刷新状态")
+            res = session.act(Action(type="click", target=safe_btn.id), 3)
+            assert res.ok, res.error
+            assert "点击次数：1" in res.observation.text
+            assert "blocked_requests" not in (res.meta or {})
+
+            obs = res.observation
+            out_link = find_element(obs, role="link", name="前往第二端口")
+            res = session.act(Action(type="click", target=out_link.id), 4)
+            assert not res.ok
+            assert res.error == f"blocked out-of-scope navigation: {secondary.base_url}/second"
+            assert res.observation is not None and res.observation.step == 4
+            assert res.observation.app_state == "open"
+            assert "/second" not in secondary.requested_paths()
+            assert secondary.requested_paths() == []
+            assert_screenshot(executor, res.observation, "O-01")
+
+            res = session.act(Action(type="open_app"), 5)
+            assert res.ok, res.error
+            obs = res.observation
+            assert "图片状态：被拦截" in obs.text
+
+            redirect_link = find_element(obs, role="link", name="经重定向前往第二端口")
+            res = session.act(Action(type="click", target=redirect_link.id), 6)
+            assert not res.ok
+            assert res.error == f"blocked out-of-scope navigation: {secondary.base_url}/second"
+            assert res.observation is not None and res.observation.step == 6
+            assert res.observation.app_state == "open"
+            assert secondary.requested_paths() == []
+            assert secondary.requested_paths() == []
+    finally:
+        secondary.stop()
+
+
+@requires_chrome
+def test_allowed_origins_permits_listed_origin_and_redirects(server, tmp_path):
+    secondary = FixtureServer().start()
+    try:
+        entry = f"{server.base_url}/origin?other={quote(secondary.base_url, safe='')}"
+        run_dir = tmp_path / "run-allowed"
+        run_dir.mkdir()
+        (run_dir / "plan.json").write_text(
+            json.dumps(
+                {"safety": {"allowed_origins": [secondary.base_url + "/"]}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        target = Target(
+            name="跨域样例", entry=entry, version="A", platform="web", environment="local"
+        )
+        executor = WebExecutor(run_dir, target)
+        with open_session(executor, make_case("O-02"), make_user()) as session:
+            obs = session.observe(0)
+            assert obs.app_state == "open"
+            assert "图片状态：已加载" in obs.text
+            assert "/pixel.png" in secondary.requested_paths()
+
+            res = session.act(Action(type="wait"), 1)
+            assert res.ok and res.meta == {}
+
+            obs = res.observation
+            out_link = find_element(obs, role="link", name="前往第二端口")
+            res = session.act(Action(type="click", target=out_link.id), 2)
+            assert res.ok, res.error
+            assert res.observation.url == secondary.base_url + "/second"
+            assert res.observation.title == "第二域页面"
+            assert "来自第二个本地端口的页面" in res.observation.text
+            assert "/second" in secondary.requested_paths()
+
+            res = session.act(Action(type="open_app"), 3)
+            assert res.ok, res.error
+            obs = res.observation
+            assert obs.title == "跨域拦截样例"
+            assert "图片状态：已加载" in obs.text
+
+            redirect_link = find_element(obs, role="link", name="经重定向前往第二端口")
+            res = session.act(Action(type="click", target=redirect_link.id), 4)
+            assert res.ok, res.error
+            assert res.observation.url == secondary.base_url + "/second"
+            assert res.observation.title == "第二域页面"
+    finally:
+        secondary.stop()
+
+
 # ------------------------------------------------------------- pure unit tests (no browser)
 
 
@@ -696,3 +878,54 @@ def test_plan_extra_patterns_loader_is_defensive_unit(tmp_path):
         encoding="utf-8",
     )
     assert _load_extra_irreversible_patterns(tmp_path) == ("导出",)
+
+
+def test_origin_helpers_plan_allowed_origins_and_blocked_meta_unit(tmp_path):
+    from tapjury.web.executor import _is_loopback_origin, _load_allowed_origins, _origin_of
+
+    assert _origin_of("http://127.0.0.1:8765/x?y=1#f") == "http://127.0.0.1:8765"
+    assert _origin_of("HTTP://LOCALHOST:80/") == "http://localhost"
+    assert _origin_of("https://Example.com:443/") == "https://example.com"
+    assert _origin_of("https://example.com:9443/") == "https://example.com:9443"
+    assert _origin_of("http://[::1]:9000/") == "http://[::1]:9000"
+    assert _origin_of("ftp://127.0.0.1/") is None
+    assert _origin_of("http:///no-host") is None
+    assert _is_loopback_origin("http://127.0.0.1:9000")
+    assert _is_loopback_origin("http://localhost:9000")
+    assert _is_loopback_origin("http://[::1]:9000")
+    assert not _is_loopback_origin("https://example.com")
+    assert _load_allowed_origins(tmp_path) == ()
+    (tmp_path / "plan.json").write_text(
+        json.dumps(
+            {
+                "safety": {
+                    "allowed_origins": [
+                        "http://127.0.0.1:9001/",
+                        "  ",
+                        "bad",
+                        5,
+                        "https://example.com",
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _load_allowed_origins(tmp_path) == (
+        "http://127.0.0.1:9001",
+        "https://example.com",
+    )
+
+    target = Target(name="本地测试页", entry="http://127.0.0.1:8765/", version="A", platform="web")
+    session = WebSession(run_dir=tmp_path, target=target, case_id="O-99")
+    try:
+        assert session._allowed_origins == frozenset({"http://127.0.0.1:8765", "http://127.0.0.1:9001", "https://example.com"})
+        for index in range(8):
+            session._blocked_requests.append(f"http://127.0.0.1:9/x{index}")
+        meta = session._blocked_meta({"hit": {"x": 1.0, "y": 2.0}})
+        assert meta["hit"] == {"x": 1.0, "y": 2.0}
+        assert len(meta["blocked_requests"]) == 5
+        assert meta["blocked_requests"][0] == "http://127.0.0.1:9/x0"
+        assert session._blocked_meta() == {}  # already reported, not repeated
+    finally:
+        session.close()

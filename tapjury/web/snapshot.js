@@ -147,6 +147,9 @@
       role: rname,
       name: name(e) || rname,
       value: valueOf(e),
+      // Real CSS-pixel box at observation time (used for live failure geometry;
+      // Element in the shared contract keeps only id/role/name/value).
+      box: {x: r.x, y: r.y, width: r.width, height: r.height},
     });
   }
 

@@ -25,6 +25,30 @@ Upstream review (2026-12-22)
   and is not vendored or used. ``playwright==1.66.1`` is Apache-2.0
   (Microsoft Corporation).
 
+Live geometry and authorized origins (docs/contracts-live.md section 5, T-015)
+--------------------------------------------------------------------------
+* Every open observation carries ``viewport={"width","height"}`` from the real
+  page (innerWidth/innerHeight in CSS pixels); closed observations leave it
+  ``None``.
+* ``ActionResult.meta`` is captured at the real execution position: click ->
+  ``{"hit": {x,y}, "element_box": {x,y,width,height}}`` (hit == the exact
+  coordinates passed to ``page.mouse.click``); fill -> ``{"focus": {x,y},
+  "element_box": ...}`` (field centre); select -> ``{"hit": {x,y},
+  "element_box": ...}`` (validated target centre, the position select_option
+  targets). Stale / safety-blocked / failed targeted actions report
+  ``element_box`` from the latest real observation or ``None`` and never
+  invent a hit point.
+* Authorized origins: allowed = entry origin + ``plan.safety.allowed_origins``
+  (read defensively from ``<run_dir>/plan.json``); non-loopback http(s) targets
+  are blocked unless the plan sets ``allow_remote=true``. ``context.route``
+  aborts disallowed http(s) requests; allowed requests are fetched with
+  redirects disabled so a server-side 3xx Location pointing outside the
+  allowed set is never contacted. about:blank / data: / blob: pass.
+  A blocked top-level navigation returns ``ok=False`` with
+  ``error="blocked out-of-scope navigation: <redacted url>"`` and a fresh
+  observation. Blocked subresources leave ``app_state`` unchanged and are
+  reported once (<=5 redacted URLs) in ``ActionResult.meta["blocked_requests"]``.
+
 Safety boundary (docs/contracts.md section 15.1)
 ------------------------------------------------
 Before ``click`` or ``select`` the latest observed target element's ``name``
@@ -79,7 +103,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from playwright.sync_api import (
     BrowserContext,
@@ -90,8 +114,9 @@ from playwright.sync_api import (
 )
 
 from tapjury.shared.executor import Action, ActionResult, Element, Observation
-from tapjury.shared.models import Case, Target, UserProfile, is_safe_identifier
+from tapjury.shared.models import LOCAL_HOSTS, Case, Target, UserProfile, is_safe_identifier
 from tapjury.shared.paths import RunPaths, utc_now
+from tapjury.shared.redact import redact_text
 from tapjury.shared.safety import match_irreversible
 
 DEFAULT_MACOS_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -151,7 +176,8 @@ _RESOLVE_JS = r"""
       disabled: !!o.disabled || !!o.closest('optgroup[disabled]'),
     }));
   }
-  return {x: x, y: y, tag: e.tagName, editable: editable, readonly: readonly, options: options};
+  const box = {x: r.x, y: r.y, width: r.width, height: r.height};
+  return {x: x, y: y, box: box, tag: e.tagName, editable: editable, readonly: readonly, options: options};
 }
 """
 
@@ -254,27 +280,90 @@ def _is_retryable_snapshot_error(exc: BaseException) -> bool:
     return any(hint in message for hint in _SNAPSHOT_RETRY_HINTS)
 
 
+def _origin_of(url: str) -> str | None:
+    """Return the canonical ``scheme://host[:port]`` origin of an http(s) URL."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return None
+        host = parts.hostname.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    try:
+        return urlsplit(origin).hostname in LOCAL_HOSTS
+    except ValueError:
+        return False
+
+
+def _load_plan_safety(run_dir: Path) -> dict[str, Any]:
+    """Read ``safety`` from ``<run_dir>/plan.json``; missing/broken -> ``{}``."""
+    try:
+        data = json.loads((Path(run_dir) / "plan.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    safety = data.get("safety")
+    return safety if isinstance(safety, dict) else {}
+
+
 def _load_extra_irreversible_patterns(run_dir: Path) -> tuple[str, ...]:
     """Read ``safety.extra_irreversible_patterns`` from ``<run_dir>/plan.json``.
 
     Missing file, malformed JSON or unexpected shapes fall back to an empty
     tuple and never crash the executor (contracts.md section 15.1).
     """
-    try:
-        data = json.loads((Path(run_dir) / "plan.json").read_text(encoding="utf-8"))
-    except Exception:
-        return ()
-    if not isinstance(data, dict):
-        return ()
-    safety = data.get("safety")
-    if not isinstance(safety, dict):
-        return ()
-    patterns = safety.get("extra_irreversible_patterns")
+    patterns = _load_plan_safety(run_dir).get("extra_irreversible_patterns")
     if not isinstance(patterns, list):
         return ()
     return tuple(
         item.strip() for item in patterns if isinstance(item, str) and item.strip()
     )
+
+
+def _load_allowed_origins(run_dir: Path) -> tuple[str, ...]:
+    """Read ``safety.allowed_origins`` (contracts-live.md section 5)."""
+    raw = _load_plan_safety(run_dir).get("allowed_origins")
+    if not isinstance(raw, list):
+        return ()
+    origins: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            origin = _origin_of(item.strip())
+            if origin is not None:
+                origins.append(origin)
+    return tuple(origins)
+
+
+def _load_redact_literals(run_dir: Path) -> tuple[str, ...]:
+    raw = _load_plan_safety(run_dir).get("redact")
+    if not isinstance(raw, list):
+        return ()
+    return tuple(item for item in raw if isinstance(item, str) and item)
+
+
+def _box_dict(raw: Any) -> dict[str, float] | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return {
+            "x": float(raw["x"]),
+            "y": float(raw["y"]),
+            "width": float(raw["width"]),
+            "height": float(raw["height"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _validate_case_id(case_id: Any) -> str:
@@ -295,6 +384,16 @@ class WebSession:
         self._paths = RunPaths(self._run_dir)
         self._target = target
         self._profile_dir = self._paths.browser_profile_dir(self.case_id)
+        entry_origin = _origin_of(self._target.entry)
+        allowed = {entry_origin} if entry_origin else set()
+        allowed.update(_load_allowed_origins(self._run_dir))
+        self._allowed_origins = frozenset(allowed)
+        self._allow_remote = bool(_load_plan_safety(self._run_dir).get("allow_remote", False))
+        self._redact_literals = _load_redact_literals(self._run_dir)
+        self._blocked_requests: list[str] = []
+        self._blocked_navigations: list[str] = []
+        self._reported_blocked = 0
+        self._nav_block_mark = 0
         self._stop_event = threading.Event()
         self._closed = False  # close() was called
         self._app_closed = True  # no open app page yet
@@ -302,6 +401,7 @@ class WebSession:
         self._context: BrowserContext | None = None
         self._playwright: Any = None
         self._observed_elements: dict[str, Element] = {}
+        self._observed_boxes: dict[str, dict[str, float]] = {}
         self._nav_count = 0
 
     # ------------------------------------------------------------------ setup
@@ -334,8 +434,118 @@ class WebSession:
         self._context = context
         context.set_default_timeout(DEFAULT_TIMEOUT_MS)
         context.set_default_navigation_timeout(NAV_TIMEOUT_MS)
+        # Authorized-origin interception (contracts-live.md section 5): every
+        # http(s) request must target entry origin or plan.safety.allowed_origins.
+        context.route("**/*", self._on_route)
         page = context.pages[0] if context.pages else context.new_page()
         return page
+
+    def _is_main_navigation(self, request: Any) -> bool:
+        try:
+            if not request.is_navigation_request():
+                return False
+            frame = request.frame
+            return frame.parent_frame is None
+        except Exception:
+            return False
+
+    def _record_blocked(self, url: str, *, navigation: bool) -> str:
+        redacted = redact_text(url, self._redact_literals)
+        self._blocked_requests.append(redacted)
+        if navigation:
+            self._blocked_navigations.append(redacted)
+        return redacted
+
+    def _on_route(self, route: Any, request: Any) -> None:
+        try:
+            url = str(request.url)
+        except Exception:
+            try:
+                route.continue_()
+            except Exception:
+                pass
+            return
+        lowered = url.lower()
+        if not (lowered.startswith("http://") or lowered.startswith("https://")):
+            # about:blank, data:, blob: and other non-network schemes pass.
+            try:
+                route.continue_()
+            except Exception:
+                pass
+            return
+        origin = _origin_of(url)
+        if (
+            origin is None
+            or origin not in self._allowed_origins
+            or (not self._allow_remote and not _is_loopback_origin(origin))
+        ):
+            self._record_blocked(url, navigation=self._is_main_navigation(request))
+            try:
+                route.abort("blockedbyclient")
+            except Exception:
+                pass
+            return
+        # Chromium's route interception does not call the handler for the
+        # target of a server-side 3xx redirect, so fetch allowed requests with
+        # redirects disabled and inspect Location ourselves. Disallowed
+        # redirect targets are never contacted.
+        try:
+            resource_type = str(request.resource_type)
+        except Exception:
+            resource_type = "other"
+        if resource_type in ("eventsource", "websocket"):
+            try:
+                route.continue_()
+            except Exception:
+                pass
+            return
+        try:
+            response = route.fetch(max_redirects=0)
+        except Exception:
+            try:
+                route.abort("failed")
+            except Exception:
+                pass
+            return
+        try:
+            status = int(response.status)
+        except Exception:
+            status = 0
+        if status in (301, 302, 303, 307, 308):
+            location = response.headers.get("location", "") or ""
+            if not location:
+                try:
+                    route.fulfill(response=response)
+                except Exception:
+                    pass
+                return
+            target = urljoin(url, location)
+            scheme = urlsplit(target).scheme.lower()
+            if scheme in ("data", "blob", "about"):
+                target_allowed = True
+            else:
+                target_origin = _origin_of(target)
+                target_allowed = (
+                    target_origin is not None
+                    and target_origin in self._allowed_origins
+                    and (self._allow_remote or _is_loopback_origin(target_origin))
+                )
+            if not target_allowed:
+                self._record_blocked(target, navigation=self._is_main_navigation(request))
+                try:
+                    route.abort("blockedbyclient")
+                except Exception:
+                    pass
+                return
+            try:
+                route.fulfill(response=response)
+            except Exception:
+                pass
+            return
+        try:
+            route.fulfill(response=response)
+        except Exception:
+            pass
 
     def _start(self, seed: dict[str, Any] | None) -> None:
         try:
@@ -354,6 +564,10 @@ class WebSession:
                 page.goto(self._target.entry, wait_until="load", timeout=NAV_TIMEOUT_MS)
             self._wait_frames(page)
         except PlaywrightError as exc:
+            if self._blocked_navigations:
+                raise WebExecutorError(
+                    f"blocked out-of-scope navigation: {self._blocked_navigations[0]}"
+                ) from None
             raise WebExecutorError(
                 f"cannot open target entry {self._target.entry}: {_short(exc)}"
             ) from None
@@ -362,6 +576,7 @@ class WebSession:
         self._page = page
         self._app_closed = False
         self._observed_elements = {}
+        self._observed_boxes = {}
         self._nav_count = 0
         page.on("framenavigated", self._on_frame_navigated)
 
@@ -437,7 +652,33 @@ class WebSession:
         self._page = None
         self._app_closed = True
         self._observed_elements = {}
+        self._observed_boxes = {}
         self._nav_count = 0
+
+    # ------------------------------------------------------- live geometry meta
+    def _blocked_meta(self, base: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Attach blocked-request URLs not yet reported by an earlier action.
+
+        This includes subresources blocked while the page was loading before
+        the first action, so the first interception always reaches trace/live.
+        """
+        meta: dict[str, Any] = dict(base or {})
+        fresh = self._blocked_requests[self._reported_blocked :]
+        if fresh:
+            unique: list[str] = []
+            for url in fresh:
+                if url not in unique:
+                    unique.append(url)
+            meta["blocked_requests"] = unique[:5]
+            self._reported_blocked = len(self._blocked_requests)
+        return meta
+
+    def _new_blocked_navigations(self) -> list[str]:
+        return list(self._blocked_navigations[self._nav_block_mark :])
+
+    def _observation_box(self, target: str) -> dict[str, float] | None:
+        box = self._observed_boxes.get(target)
+        return dict(box) if box else None
 
     def observe(self, step: int) -> Observation:
         step = int(step)
@@ -455,27 +696,38 @@ class WebSession:
                 return self._closed_observation(step)
             raise WebExecutorError(f"cannot observe page: {_short(exc)}") from None
         elements: list[Element] = []
+        boxes: dict[str, dict[str, float]] = {}
         for index, item in enumerate(data.get("elements") or []):
             if not isinstance(item, dict):
                 continue
             role = str(item.get("role") or "other")
             if role not in ALLOWED_ROLES:
                 role = "other"
+            element_id = str(item.get("id") or f"e{index + 1}")
             elements.append(
                 Element(
-                    id=str(item.get("id") or f"e{index + 1}"),
+                    id=element_id,
                     role=role,
                     name=str(item.get("name") or ""),
                     value=str(item.get("value") or ""),
                 )
             )
+            box = _box_dict(item.get("box"))
+            if box is not None:
+                boxes[element_id] = box
         self._observed_elements = {element.id: element for element in elements}
+        self._observed_boxes = boxes
         url = str(data.get("url") or "")
         if not url:
             try:
                 url = page.url
             except PlaywrightError:
                 url = ""
+        try:
+            vw = int(data.get("w") or VIEWPORT_WIDTH)
+            vh = int(data.get("h") or VIEWPORT_HEIGHT)
+        except (TypeError, ValueError):
+            vw, vh = VIEWPORT_WIDTH, VIEWPORT_HEIGHT
         return Observation(
             step=step,
             url=url,
@@ -485,6 +737,7 @@ class WebSession:
             elements=elements,
             screenshot=shot_rel,
             ts=utc_now(),
+            viewport={"width": vw, "height": vh},
         )
 
     def _safe_observe(self, step: int) -> Observation | None:
@@ -523,10 +776,29 @@ class WebSession:
         info = page.evaluate(_RESOLVE_JS, {"id": target})
         return info if isinstance(info, dict) else None
 
+    def _finish_action(self, step: int, meta_base: dict[str, Any]) -> ActionResult:
+        """Observe the resulting view and apply the blocked-navigation rule."""
+        observation = self.observe(step)
+        meta = self._blocked_meta(meta_base)
+        blocked_navs = self._new_blocked_navigations()
+        if blocked_navs:
+            return ActionResult(
+                ok=False,
+                observation=observation,
+                error=f"blocked out-of-scope navigation: {blocked_navs[0]}",
+                meta=meta,
+            )
+        return ActionResult(ok=True, observation=observation, meta=meta)
+
     def _act_targeted(self, action: Action, step: int) -> ActionResult:
         page = self._page
         if page is None:
-            return ActionResult(ok=False, observation=self._closed_observation(step), error="app is closed")
+            return ActionResult(
+                ok=False,
+                observation=self._closed_observation(step),
+                error="app is closed",
+                meta={},
+            )
         target = action.target or ""
         element = self._observed_elements.get(target)
         if element is None:
@@ -534,7 +806,9 @@ class WebSession:
                 ok=False,
                 observation=self.observe(step),
                 error=f"stale target: {target} is not in the latest observation",
+                meta=self._blocked_meta({"element_box": None}),
             )
+        observation_box = self._observation_box(target)
         if action.type in ("click", "select"):
             # Runtime irreversible-action guard (docs/contracts.md section 15.1):
             # judged only from the latest real observation of this target.
@@ -549,6 +823,7 @@ class WebSession:
                     ok=False,
                     observation=self.observe(step),
                     error=f"safety-blocked: {matched} in {element.name}",
+                    meta=self._blocked_meta({"element_box": observation_box}),
                 )
         try:
             info = self._resolve_target(page, target)
@@ -557,6 +832,7 @@ class WebSession:
                 ok=False,
                 observation=self._safe_observe(step),
                 error=f"stale target: {_short(exc)}",
+                meta=self._blocked_meta({"element_box": observation_box}),
             )
         if info is None or info.get("error"):
             reason = info.get("error") if isinstance(info, dict) else "target could not be resolved"
@@ -564,10 +840,13 @@ class WebSession:
                 ok=False,
                 observation=self.observe(step),
                 error=f"stale target: {reason}",
+                meta=self._blocked_meta({"element_box": observation_box}),
             )
+        box = _box_dict(info.get("box"))
+        x, y = float(info["x"]), float(info["y"])
 
         if action.type == "click":
-            x, y = float(info["x"]), float(info["y"])
+            hit = {"x": x, "y": y}
             try:
                 nav_before = self._nav_count
                 page.mouse.click(x, y)
@@ -577,8 +856,9 @@ class WebSession:
                     ok=False,
                     observation=self._safe_observe(step),
                     error=f"click failed: {_short(exc)}",
+                    meta=self._blocked_meta({"element_box": box}),
                 )
-            return ActionResult(ok=True, observation=self.observe(step))
+            return self._finish_action(step, {"hit": hit, "element_box": box})
 
         if action.type == "fill":
             if info.get("readonly"):
@@ -586,38 +866,42 @@ class WebSession:
                     ok=False,
                     observation=self.observe(step),
                     error=f"target is read-only: {target}",
+                    meta=self._blocked_meta({"element_box": box}),
                 )
             if not info.get("editable"):
                 return ActionResult(
                     ok=False,
                     observation=self.observe(step),
                     error=f"target is not editable: {target} ({info.get('tag')})",
+                    meta=self._blocked_meta({"element_box": box}),
                 )
-            element: ElementHandle | None = None
+            handle_el: ElementHandle | None = None
             try:
-                element = self._node_handle(page, target)
-                if element is None:
+                handle_el = self._node_handle(page, target)
+                if handle_el is None:
                     return ActionResult(
                         ok=False,
                         observation=self.observe(step),
                         error=f"stale target: {target} is no longer attached",
+                        meta=self._blocked_meta({"element_box": observation_box}),
                     )
                 nav_before = self._nav_count
-                element.fill(action.text if action.text is not None else "", timeout=DEFAULT_TIMEOUT_MS)
+                handle_el.fill(action.text if action.text is not None else "", timeout=DEFAULT_TIMEOUT_MS)
                 self._settle(page, nav_before)
             except PlaywrightError as exc:
                 return ActionResult(
                     ok=False,
                     observation=self._safe_observe(step),
                     error=f"fill failed: {_short(exc)}",
+                    meta=self._blocked_meta({"element_box": box}),
                 )
             finally:
-                if element is not None:
+                if handle_el is not None:
                     try:
-                        element.dispose()
+                        handle_el.dispose()
                     except Exception:
                         pass
-            return ActionResult(ok=True, observation=self.observe(step))
+            return self._finish_action(step, {"focus": {"x": x, "y": y}, "element_box": box})
 
         if action.type == "select":
             options = info.get("options")
@@ -626,6 +910,7 @@ class WebSession:
                     ok=False,
                     observation=self.observe(step),
                     error=f"target is not a select element: {target} ({info.get('tag')})",
+                    meta=self._blocked_meta({"element_box": box}),
                 )
             requested = action.value or ""
             enabled = [o for o in options if isinstance(o, dict) and not o.get("disabled")]
@@ -641,43 +926,52 @@ class WebSession:
                     ok=False,
                     observation=self.observe(step),
                     error=f"invalid option value for {target}: {requested!r}; available: {available}",
+                    meta=self._blocked_meta({"element_box": box}),
                 )
-            element = None
+            handle_el = None
             try:
-                element = self._node_handle(page, target)
-                if element is None:
+                handle_el = self._node_handle(page, target)
+                if handle_el is None:
                     return ActionResult(
                         ok=False,
                         observation=self.observe(step),
                         error=f"stale target: {target} is no longer attached",
+                        meta=self._blocked_meta({"element_box": observation_box}),
                     )
                 nav_before = self._nav_count
-                element.select_option(value=str(chosen.get("value")), timeout=DEFAULT_TIMEOUT_MS)
+                handle_el.select_option(value=str(chosen.get("value")), timeout=DEFAULT_TIMEOUT_MS)
                 self._settle(page, nav_before)
             except PlaywrightError as exc:
                 return ActionResult(
                     ok=False,
                     observation=self._safe_observe(step),
                     error=f"select failed: {_short(exc)}",
+                    meta=self._blocked_meta({"element_box": box}),
                 )
             finally:
-                if element is not None:
+                if handle_el is not None:
                     try:
-                        element.dispose()
+                        handle_el.dispose()
                     except Exception:
                         pass
-            return ActionResult(ok=True, observation=self.observe(step))
+            return self._finish_action(step, {"hit": {"x": x, "y": y}, "element_box": box})
 
         return ActionResult(
             ok=False,
             observation=self.observe(step),
             error=f"unsupported targeted action: {action.type}",
+            meta=self._blocked_meta({}),
         )
 
     def _act_press_key(self, action: Action, step: int) -> ActionResult:
         page = self._page
         if page is None:
-            return ActionResult(ok=False, observation=self._closed_observation(step), error="app is closed")
+            return ActionResult(
+                ok=False,
+                observation=self._closed_observation(step),
+                error="app is closed",
+                meta={},
+            )
         key = action.key or ""
         try:
             nav_before = self._nav_count
@@ -688,14 +982,15 @@ class WebSession:
                 ok=False,
                 observation=self._safe_observe(step),
                 error=f"press_key failed: {_short(exc)}",
+                meta=self._blocked_meta({}),
             )
-        return ActionResult(ok=True, observation=self.observe(step))
+        return self._finish_action(step, {})
 
     def _act_wait(self, step: int) -> ActionResult:
         if self._closed or self._app_closed or self._page is None or self._page.is_closed():
             if self._page is not None and self._page.is_closed():
                 self._mark_page_gone()
-            return ActionResult(ok=True, observation=self._closed_observation(step))
+            return ActionResult(ok=True, observation=self._closed_observation(step), meta={})
         page = self._page
         try:
             nav_before = self._nav_count
@@ -706,16 +1001,19 @@ class WebSession:
                 ok=False,
                 observation=self._safe_observe(step),
                 error=f"wait failed: {_short(exc)}",
+                meta=self._blocked_meta({}),
             )
-        return ActionResult(ok=True, observation=self.observe(step))
+        return self._finish_action(step, {})
 
     def _act_close_app(self, step: int) -> ActionResult:
         if self._closed:
-            return ActionResult(ok=False, observation=self._closed_observation(step), error="session is closed")
+            return ActionResult(
+                ok=False, observation=self._closed_observation(step), error="session is closed", meta={}
+            )
         page = self._page
         if page is None or self._app_closed:
             self._mark_page_gone()
-            return ActionResult(ok=True, observation=self._closed_observation(step))
+            return ActionResult(ok=True, observation=self._closed_observation(step), meta=self._blocked_meta({}))
         try:
             page.close()
         except PlaywrightError as exc:
@@ -724,13 +1022,16 @@ class WebSession:
                     ok=False,
                     observation=self._safe_observe(step),
                     error=f"close_app failed: {_short(exc)}",
+                    meta=self._blocked_meta({}),
                 )
         self._mark_page_gone()
-        return ActionResult(ok=True, observation=self._closed_observation(step))
+        return ActionResult(ok=True, observation=self._closed_observation(step), meta=self._blocked_meta({}))
 
     def _act_open_app(self, step: int) -> ActionResult:
         if self._closed:
-            return ActionResult(ok=False, observation=self._closed_observation(step), error="session is closed")
+            return ActionResult(
+                ok=False, observation=self._closed_observation(step), error="session is closed", meta={}
+            )
         # An open_app while the app is already open starts a fresh page/tab for
         # target.entry; the old page is closed first so only one app page lives.
         if self._page is not None:
@@ -742,12 +1043,14 @@ class WebSession:
             self._page = None
         self._app_closed = True
         self._observed_elements = {}
+        self._observed_boxes = {}
         context = self._context
         if context is None:
             return ActionResult(
                 ok=False,
                 observation=self._closed_observation(step),
                 error="open_app failed: no browser context",
+                meta={},
             )
         page: Page | None = None
         try:
@@ -762,30 +1065,45 @@ class WebSession:
                 except PlaywrightError:
                     pass
             self._mark_page_gone()
+            blocked_navs = self._new_blocked_navigations()
+            if blocked_navs:
+                return ActionResult(
+                    ok=False,
+                    observation=self._closed_observation(step),
+                    error=f"blocked out-of-scope navigation: {blocked_navs[0]}",
+                    meta=self._blocked_meta({}),
+                )
             return ActionResult(
                 ok=False,
                 observation=self._closed_observation(step),
                 error=f"open_app failed: {_short(exc)}",
+                meta=self._blocked_meta({}),
             )
-        return ActionResult(ok=True, observation=self.observe(step))
+        return self._finish_action(step, {})
 
     def act(self, action: Action, step: int) -> ActionResult:
         step = int(step)
         if self._closed:
-            return ActionResult(ok=False, observation=self._closed_observation(step), error="session is closed")
+            return ActionResult(
+                ok=False, observation=self._closed_observation(step), error="session is closed", meta={}
+            )
         if self._stop_event.is_set():
-            return ActionResult(ok=False, observation=self._safe_observe(step), error="session stopped")
+            return ActionResult(
+                ok=False, observation=self._safe_observe(step), error="session stopped", meta={}
+            )
         validation = action.validate()
         if validation:
             return ActionResult(
                 ok=False,
                 observation=self._safe_observe(step),
                 error=f"invalid action: {validation}",
+                meta={},
             )
         kind = action.type
+        self._nav_block_mark = len(self._blocked_navigations)
         try:
             if kind in ("done", "blocked"):
-                return ActionResult(ok=True, observation=self.observe(step))
+                return ActionResult(ok=True, observation=self.observe(step), meta=self._blocked_meta({}))
             if kind == "close_app":
                 return self._act_close_app(step)
             if kind == "open_app":
@@ -797,6 +1115,7 @@ class WebSession:
                     ok=False,
                     observation=self._closed_observation(step),
                     error="app is closed: use open_app first",
+                    meta=self._blocked_meta({}),
                 )
             if self._page.is_closed():
                 self._mark_page_gone()
@@ -804,6 +1123,7 @@ class WebSession:
                     ok=False,
                     observation=self._closed_observation(step),
                     error="app is closed: use open_app first",
+                    meta=self._blocked_meta({}),
                 )
             if kind in ("click", "fill", "select"):
                 return self._act_targeted(action, step)
@@ -813,11 +1133,16 @@ class WebSession:
                 ok=False,
                 observation=self._safe_observe(step),
                 error=f"unsupported action: {kind}",
+                meta=self._blocked_meta({}),
             )
         except WebExecutorError as exc:
-            return ActionResult(ok=False, observation=self._safe_observe(step), error=_short(exc))
+            return ActionResult(
+                ok=False, observation=self._safe_observe(step), error=_short(exc), meta=self._blocked_meta({})
+            )
         except PlaywrightError as exc:
-            return ActionResult(ok=False, observation=self._safe_observe(step), error=_short(exc))
+            return ActionResult(
+                ok=False, observation=self._safe_observe(step), error=_short(exc), meta=self._blocked_meta({})
+            )
 
     # --------------------------------------------------------------- lifecycle
     def stop(self) -> None:
@@ -836,6 +1161,7 @@ class WebSession:
         self._playwright = None
         self._app_closed = True
         self._observed_elements = {}
+        self._observed_boxes = {}
         if context is not None:
             try:
                 context.close()
