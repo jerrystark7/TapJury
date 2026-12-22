@@ -125,7 +125,10 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_STEPS,
         metavar="N",
-        help=f"每个 case 的最大步数（默认 {DEFAULT_MAX_STEPS}）",
+        help=(
+            f"每个 case 的最大步数（默认 {DEFAULT_MAX_STEPS}；"
+            "--live 经服务端限制为 1–200）"
+        ),
     )
     run_p.add_argument(
         "--live",
@@ -184,7 +187,10 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_STEPS,
         metavar="N",
-        help=f"每个 case 的最大步数（默认 {DEFAULT_MAX_STEPS}）",
+        help=(
+            f"每个 case 的最大步数（默认 {DEFAULT_MAX_STEPS}；"
+            "--live 经服务端限制为 1–200）"
+        ),
     )
     retest_p.add_argument(
         "--live",
@@ -663,12 +669,55 @@ def _api_failure_detail(status: int, body: dict[str, Any]) -> str:
     return detail
 
 
-def _live_health(base_url: str, *, timeout: float = HEALTH_TIMEOUT) -> bool:
+def _live_health(
+    base_url: str, *, timeout: float = HEALTH_TIMEOUT
+) -> dict[str, Any] | None:
+    """Return the ``/api/health`` body when the service is healthy, else None."""
     try:
         status, body = _http_json("GET", base_url + "/api/health", timeout=timeout)
     except _TransportError:
-        return False
-    return status == 200 and body.get("ok") is True
+        return None
+    if status == 200 and body.get("ok") is True:
+        return body
+    return None
+
+
+def _check_live_runs_dir(
+    base_url: str,
+    health: Any,
+    runs_dir_abs: Path,
+) -> None:
+    """Refuse to reuse a service whose ``runs_dir`` cannot be proven to match.
+
+    U-07: a healthy server on the same port may serve a different runs_dir;
+    reusing it would make the CLI read live events/report paths from the wrong
+    local directory. Missing/unparseable ``runs_dir`` is treated conservatively
+    as a mismatch.
+    """
+    hint = (
+        "请统一 --runs-dir，或设置 TAPJURY_SERVER_URL 指向使用相同 runs_dir 的服务"
+    )
+    raw = health.get("runs_dir") if isinstance(health, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        raise _CliError(
+            f"TapJury 服务（{base_url}）的 /api/health 未返回可比较的 runs_dir，"
+            f"无法确认与本次 --runs-dir（{runs_dir_abs}）一致；"
+            f"已拒绝复用该服务（不会另起第二个服务）。{hint}"
+        )
+    try:
+        server_runs_dir = Path(raw.strip()).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _CliError(
+            f"TapJury 服务（{base_url}）的 /api/health 返回的 runs_dir 无法解析"
+            f"（{raw!r}：{exc}），无法确认与本次 --runs-dir（{runs_dir_abs}）一致；"
+            f"已拒绝复用该服务（不会另起第二个服务）。{hint}"
+        ) from None
+    if server_runs_dir != runs_dir_abs:
+        raise _CliError(
+            f"TapJury 服务（{base_url}）使用的 runs_dir 与本次 --runs-dir 不一致："
+            f"服务端 {server_runs_dir}，本次 {runs_dir_abs}；"
+            f"已拒绝复用该服务（不会另起第二个服务）。{hint}"
+        )
 
 
 def _spawn_live_server(cmd: list[str]) -> subprocess.Popen[Any]:
@@ -745,7 +794,9 @@ def _ensure_live_server(
     allow_remote: bool,
 ) -> Any:
     """Return a spawned server process, or None when an existing server is healthy."""
-    if _live_health(base_url):
+    health = _live_health(base_url)
+    if health:
+        _check_live_runs_dir(base_url, health, runs_dir_abs)
         return None
     parsed = urllib.parse.urlsplit(base_url)
     host = parsed.hostname or ""
@@ -795,7 +846,15 @@ def _ensure_live_server(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        if _live_health(base_url, timeout=min(HEALTH_TIMEOUT, max(0.05, remaining))):
+        health = _live_health(
+            base_url, timeout=min(HEALTH_TIMEOUT, max(0.05, remaining))
+        )
+        if health:
+            try:
+                _check_live_runs_dir(base_url, health, runs_dir_abs)
+            except _CliError:
+                _stop_live_server(proc)
+                raise
             return proc
         time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
     _stop_live_server(proc)
@@ -833,8 +892,8 @@ def _load_plan_for_live(path: Path) -> tuple[dict[str, Any], Plan]:
 
 def _reject_runs_dir_inside_original(original_dir: Path, runs_dir: Path) -> None:
     try:
-        original_resolved = original_dir.resolve()
-        runs_resolved = runs_dir.resolve()
+        original_resolved = original_dir.expanduser().resolve()
+        runs_resolved = runs_dir.expanduser().resolve()
     except OSError as exc:
         raise _CliError(f"无法解析路径：{exc}") from None
     if runs_resolved == original_resolved or runs_resolved.is_relative_to(original_resolved):
@@ -1016,7 +1075,7 @@ def _execute_live_request(
     payload: dict[str, Any],
     as_json: bool,
 ) -> int:
-    runs_dir_abs = runs_dir.resolve()
+    runs_dir_abs = runs_dir.expanduser().resolve()
     proc = _ensure_live_server(base_url, runs_dir_abs, allow_remote=allow_remote)
     stop_event = threading.Event()
     restore = _install_sigint_handler(stop_event)
@@ -1044,7 +1103,7 @@ def _execute_live_request(
         print(f"live_url: {live_url}", file=stream, flush=True)
         print(f"report_url: {report_url}", file=stream, flush=True)
 
-        run_dir = runs_dir / run_id
+        run_dir = runs_dir_abs / run_id
         run_status, _detail = _poll_live_run(
             base_url, run_id, run_dir, stream=stream, stop_event=stop_event
         )
@@ -1102,7 +1161,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             runs_dir=Path(args.runs_dir),
             allow_remote=bool(plan.safety.allow_remote),
             request_path="/api/runs",
-            payload={"plan": plan_doc},
+            payload={"plan": plan_doc, "max_steps": args.max_steps},
             as_json=bool(args.json),
         )
     return _execute_plan_command(
@@ -1176,6 +1235,7 @@ def _cmd_retest_live(
             "case_id": case_id,
             "target_version": target_version,
             "entry": entry,
+            "max_steps": args.max_steps,
         },
         as_json=bool(args.json),
     )
