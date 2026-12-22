@@ -221,6 +221,9 @@
       lastUpdateTs: null,
       inFlight: null,
       pendingObs: null,
+      pendingActivity: null,
+      awaitingActivity: null,
+      pendingArrival: 0,
       pendingFrame: null,
       frameToken: 0,
       view: null,
@@ -266,6 +269,16 @@
     S.hasFrames = false;
     S.stopRequested = new Set();
     S.stopRequestedAll = false;
+    // R10: replay seek/restart clears the derived state; the bottom user
+    // buttons and mobile strip must be cleared with their maps or stale
+    // buttons stay in the DOM and duplicate on the next render.
+    const userSwitch = $('#user-switch');
+    if (userSwitch) userSwitch.textContent = '';
+    const mobileStrip = $('#mobile-strip');
+    if (mobileStrip) {
+      mobileStrip.textContent = '';
+      mobileStrip.hidden = true;
+    }
     stripEls.clear();
     switchEls.clear();
   }
@@ -458,6 +471,34 @@
     return obs && obs.app_state === 'open' && obs.screenshot ? frameSrc(obs) : '';
   }
 
+  // T-030R2 R9: held activity frames / promoted result preloads are only valid
+  // while the in-flight action that produced them still owns the window.
+  function clearPendingActivity(c) {
+    if (!c) return;
+    c.pendingActivity = null;
+    c.awaitingActivity = null;
+    c.activityToken = ++preloadSeq;
+  }
+
+  function activityFrameIsNewer(prevInfo, info) {
+    if (!prevInfo) return true;
+    if (info.seq !== null && prevInfo.seq !== null && info.seq <= prevInfo.seq) return false;
+    if (info.capturedMs <= prevInfo.capturedMs) return false;
+    return true;
+  }
+
+  function nextPendingArrival(c) {
+    c.pendingArrival = (c.pendingArrival || 0) + 1;
+    return c.pendingArrival;
+  }
+
+  function pendingEntryIsNewer(a, b) {
+    const as = a && a.seq !== null && a.seq !== undefined && Number.isFinite(Number(a.seq)) ? Number(a.seq) : null;
+    const bs = b && b.seq !== null && b.seq !== undefined && Number.isFinite(Number(b.seq)) ? Number(b.seq) : null;
+    if (as !== null && bs !== null && as !== bs) return as > bs;
+    return (Number(a && a.arrival) || 0) > (Number(b && b.arrival) || 0);
+  }
+
   // Commit a new observation to window state. The visible <img> is only
   // switched by renderWindow; callers preload first when replacing a frame.
   function commitObservationDisplay(caseId, evTs, obs, opts = {}) {
@@ -476,6 +517,7 @@
       c.visual.moveToken = (c.visual.moveToken || 0) + 1;
       c.inFlight = null;
       c.pendingObs = null;
+      clearPendingActivity(c);
       c.visual.cursor = null;
       c.visual.focus = null;
       c.visual.scroll = null;
@@ -512,13 +554,18 @@
   }
 
   function stashPendingObservation(c, obs, evTs) {
+    const seq = obs && obs.seq !== null && obs.seq !== undefined && Number.isFinite(Number(obs.seq))
+      ? Number(obs.seq)
+      : null;
     if (!c.pendingObs) {
-      c.pendingObs = { obs, evTs: evTs || '' };
+      c.pendingObs = { obs, evTs: evTs || '', seq, arrival: nextPendingArrival(c) };
       return;
     }
     const oldStep = Number.isFinite(Number(c.pendingObs.obs.step)) ? Number(c.pendingObs.obs.step) : -1;
     const newStep = Number.isFinite(Number(obs.step)) ? Number(obs.step) : -1;
-    if (newStep >= oldStep) c.pendingObs = { obs, evTs: evTs || '' };
+    if (newStep >= oldStep) {
+      c.pendingObs = { obs, evTs: evTs || '', seq, arrival: nextPendingArrival(c) };
+    }
   }
 
   function finishObservationPreload(caseId, token, obs, evTs, status) {
@@ -550,6 +597,7 @@
   function queueObservationDisplay(caseId, obs, evTs, opts = {}) {
     const c = S.cases.get(caseId);
     if (!c) return;
+    if (c.pendingActivity || c.awaitingActivity) clearPendingActivity(c);
     if (!c.obs) {
       c.pendingFrame = null;
       c.frameToken = ++preloadSeq;
@@ -694,9 +742,109 @@
     renderAll();
   }
 
+  // T-030R2 R9: hold the newest activity frame captured while an action is
+  // playing. It may be preloaded in the background, but must never replace the
+  // visible pre-action picture until hit/focus feedback has fired once.
+  function stashPendingActivity(caseId, inFlight, ev, info, loc, opts = {}) {
+    const c = S.cases.get(caseId);
+    if (!c) return false;
+    if (c.pendingActivity && !activityFrameIsNewer(c.pendingActivity.info, info)) return false;
+    const inflightStep = inFlight && Number.isFinite(Number(inFlight.step)) ? Number(inFlight.step) : null;
+    const effectiveInfo = info.step === null && inflightStep !== null ? { ...info, step: inflightStep } : info;
+    const token = ++preloadSeq;
+    c.activityToken = token;
+    c.awaitingActivity = null;
+    const entry = {
+      token,
+      info: effectiveInfo,
+      loc,
+      ev,
+      seq: effectiveInfo.seq,
+      arrival: nextPendingArrival(c),
+      state: opts.preloaded ? 'loaded' : 'loading',
+      pre: null,
+      fallbackObs: null,
+    };
+    if (!opts.preloaded) {
+      const pre = new Image();
+      entry.pre = pre;
+      pre.onload = () => {
+        entry.state = 'loaded';
+        if (c.awaitingActivity === entry) {
+          c.awaitingActivity = null;
+          if (c.activityToken === token) {
+            commitFrameDisplay(caseId, entry.info, entry.loc, entry.ev, { preloaded: 'loaded' });
+          } else if (entry.fallbackObs) {
+            const fb = entry.fallbackObs;
+            entry.fallbackObs = null;
+            queueObservationDisplay(caseId, fb.obs, fb.evTs, { animate: true });
+          }
+        }
+      };
+      pre.onerror = () => {
+        entry.state = 'error';
+        if (c.awaitingActivity === entry) {
+          c.awaitingActivity = null;
+          const fb = entry.fallbackObs;
+          entry.fallbackObs = null;
+          if (fb) queueObservationDisplay(caseId, fb.obs, fb.evTs, { animate: true });
+        }
+      };
+      pre.src = loc.src;
+    }
+    c.pendingActivity = entry;
+    return true;
+  }
+
+  function releasePendingActivity(caseId, entry, fallbackObs) {
+    const c = S.cases.get(caseId);
+    if (!c || !entry) return;
+    const token = entry.token;
+    const fallback = fallbackObs || null;
+    const fallbackToObs = () => {
+      if (!fallback) return;
+      queueObservationDisplay(caseId, fallback.obs, fallback.evTs, { animate: true });
+    };
+    if (entry.state === 'loaded') {
+      // Defer one frame so the arrival ripple/focus is already painted and
+      // recorded before the result frame becomes visible (T-030R2 R9).
+      c.awaitingActivity = entry;
+      requestAnimationFrame(() => {
+        if (c.awaitingActivity !== entry) return;
+        c.awaitingActivity = null;
+        if (c.activityToken !== token) {
+          fallbackToObs();
+          return;
+        }
+        commitFrameDisplay(caseId, entry.info, entry.loc, entry.ev, { preloaded: 'loaded' });
+      });
+      return;
+    }
+    if (entry.state === 'error') {
+      fallbackToObs();
+      return;
+    }
+    entry.fallbackObs = fallback;
+    c.awaitingActivity = entry;
+  }
+
   function finishFramePreload(caseId, token, info, loc, ev) {
     const c = S.cases.get(caseId);
     if (!c || c.activityToken !== token) return;
+    if (c.inFlight) {
+      const inflightStep = Number.isFinite(Number(c.inFlight.step)) ? Number(c.inFlight.step) : null;
+      if (info.step !== null && inflightStep !== null && info.step < inflightStep) return;
+      if (info.step !== null && inflightStep !== null && info.step > inflightStep) {
+        const oldFinal = c.inFlight.finalPoint;
+        cancelInFlightAnimation(caseId, { clearPending: true });
+        if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: ev.ts || '' };
+        c.activityToken = ++preloadSeq;
+        commitFrameDisplay(caseId, info, loc, ev, { preloaded: 'loaded' });
+        return;
+      }
+      stashPendingActivity(caseId, c.inFlight, ev, info, loc, { preloaded: true });
+      return;
+    }
     commitFrameDisplay(caseId, info, loc, ev, { preloaded: 'loaded' });
   }
 
@@ -711,11 +859,27 @@
     S.hasFrames = true;
     const info = normalizeFrameEvent(d, ev);
     if (frameIsStale(c, info)) return false;
+    if (info.step !== null && c.lastAction && info.step < stepNum(c.lastAction.step)) return false;
     if (!animate) {
+      c.pendingActivity = null;
+      c.awaitingActivity = null;
       c.activityToken = ++preloadSeq;
       commitFrameDisplay(caseId, info, loc, ev, {});
       return true;
     }
+    if (c.inFlight) {
+      const inflightStep = Number.isFinite(Number(c.inFlight.step)) ? Number(c.inFlight.step) : null;
+      if (info.step !== null && inflightStep !== null && info.step < inflightStep) return false;
+      if (info.step !== null && inflightStep !== null && info.step > inflightStep) {
+        // A frame from a newer step supersedes the stale in-flight animation.
+        const oldFinal = c.inFlight.finalPoint;
+        cancelInFlightAnimation(caseId, { clearPending: true });
+        if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: ev.ts || '' };
+      } else {
+        return stashPendingActivity(caseId, c.inFlight, ev, info, loc);
+      }
+    }
+    if (c.pendingActivity || c.awaitingActivity) clearPendingActivity(c);
     const token = ++preloadSeq;
     c.activityToken = token;
     const pre = new Image();
@@ -855,6 +1019,7 @@
       c.inFlight = null;
     }
     if (opts.clearPending !== false) c.pendingObs = null;
+    clearPendingActivity(c);
     clearOverlayDom(caseId);
     return old;
   }
@@ -961,14 +1126,25 @@
       spawnScrollIndicator(caseId, data.scroll);
     }
     renderWindow(caseId);
-    const pending = c.pendingObs;
+    const pendingObs = c.pendingObs;
+    const pendingAct = c.pendingActivity;
     c.pendingObs = null;
-    if (pending) queueObservationDisplay(caseId, pending.obs, pending.evTs, { animate: true });
+    c.pendingActivity = null;
+    // T-030R2 R9: after the arrival feedback fired once, present the newest
+    // pending result (compare by event seq, then arrival order). Activity
+    // frames and observation snapshots both switch only after preloading.
+    const actWins = !!(pendingAct && (!pendingObs || pendingEntryIsNewer(pendingAct, pendingObs)));
+    if (actWins) {
+      releasePendingActivity(caseId, pendingAct, pendingObs);
+    } else if (pendingObs) {
+      queueObservationDisplay(caseId, pendingObs.obs, pendingObs.evTs, { animate: true });
+    }
   }
 
   function applyActionStatic(c, ev, data, step, opts = {}) {
     const animate = opts.animate !== false;
     const spawn = opts.spawnRipple !== false && animate;
+    clearPendingActivity(c);
     if (opts.invalidatePendingFrame !== false && c.pendingFrame) {
       const pendingStep = stepNum(c.pendingFrame.obs.step);
       if (pendingStep < step) {
@@ -1073,6 +1249,9 @@
       };
       c.inFlight = inFlight;
       c.pendingObs = null;
+      c.pendingActivity = null;
+      c.awaitingActivity = null;
+      c.activityToken = ++preloadSeq;
       c.visual.cursor = { x: moves[0].x, y: moves[0].y, ts: '' };
       renderWindow(caseId);
       if (durationMs <= 0) finishInFlightAnimation(caseId, inFlight);
@@ -1927,6 +2106,10 @@
         switchEls.delete(caseId);
       }
     }
+    // R10: reconcile by case_id so each participant/window keeps exactly one
+    // button (no duplicates after seek/restart, at most one pressed highlight).
+    const keep = new Set();
+    let ref = wrap.firstElementChild;
     for (const caseId of S.windowOrder) {
       const c = S.cases.get(caseId);
       const user = identityForCase(c);
@@ -1951,7 +2134,15 @@
       btn.querySelector('.user-btn-label').textContent = label;
       btn.setAttribute('aria-pressed', String(S.selectedCaseId === caseId));
       btn.setAttribute('aria-label', `查看 ${label} 的窗口`);
-      wrap.appendChild(btn);
+      keep.add(btn);
+      if (ref === btn) {
+        ref = ref.nextElementSibling;
+      } else {
+        wrap.insertBefore(btn, ref);
+      }
+    }
+    for (const child of Array.from(wrap.children)) {
+      if (!keep.has(child)) child.remove();
     }
   }
 
@@ -1972,6 +2163,8 @@
         stripEls.delete(caseId);
       }
     }
+    const keepStrip = new Set();
+    let stripRef = strip.firstElementChild;
     for (const caseId of S.windowOrder) {
       const c = S.cases.get(caseId);
       const user = identityForCase(c);
@@ -2035,7 +2228,15 @@
       const info = windowStateInfo(c);
       btn.querySelector('.thumb-state').textContent = info.stateText;
       btn.setAttribute('aria-pressed', String(selected));
-      strip.appendChild(btn);
+      keepStrip.add(btn);
+      if (stripRef === btn) {
+        stripRef = stripRef.nextElementSibling;
+      } else {
+        strip.insertBefore(btn, stripRef);
+      }
+    }
+    for (const child of Array.from(strip.children)) {
+      if (!keepStrip.has(child)) child.remove();
     }
   }
 

@@ -93,6 +93,19 @@
   不编造任何中间点，旧点击仍在真实 `hit` 处涟漪。旧 `≤120ms 且 ≤32px` 阈值
   插值已删除。`scroll` 仍按真实坐标同步滚动指示。无动作时指针静止，窗内显示
   真实 `status.label`（如“正在判断下一步”）。
+  **活动帧也等待命中（T-030R2 R9）**：T-058 后事件顺序为 `action(moves)` →
+  动作期间采集的 `frame` → `observation`。移动/聚焦动画进行中到达的活动帧
+  不立即替换画面：`applyFrame()` 将最新帧暂存为 `pendingActivity`（按事件
+  `seq`/采集 `ts_ms` 覆盖旧值，可在后台 `new Image()` 预加载但不改可见
+  `<img>`）；到达 `hit`/`focus` 并起一次涟漪/焦点后才在动画完成时比较
+  `pendingObs` 与 `pendingActivity`（按事件 `seq`，缺失时按到达先后取更新者）：
+  活动帧更新时先预加载（无白屏）再切换到该结果帧并 `renderAll`；观察快照更新
+  时走既有 `pendingObs` 预加载切换。结果帧/快照都不会早于涟漪/焦点出现。
+  新 step 的 `action`/`observation`/`frame` 到达时取消旧动画并同时丢弃旧 step
+  的暂存帧（旧结果不叠到新画面），随后显示新 step 的最新可信帧/快照；
+  `finishObservationPreload`/`cancelInFlightAnimation`/切页同样清理
+  `pendingActivity`。`data-frame-ts`/`data-frame-interval-ms`/
+  `data-frame-display-latency-ms`/`data-last-hit-ts` 仍在帧实际显示时写入。
 - **步骤快照 / 活动画面标识（B1，T-049 R2）**：在“实时”/“回放”状态旁常驻
   第二枚 `#snapshot-badge`。运行收到真实 `frame` 事件后显示“活动画面”
   （`badge-activity`）；没有 `frame` 事件的运行/旧回放保留“步骤快照”标识，
@@ -129,7 +142,12 @@
   开关（同时尊重 `prefers-reduced-motion`，保留静态指针与静态命中环）。
 - 底部控制栏：总览、用户切换、聚焦、轨迹（抽屉，带真实时间与真实快照链接，
   直播模式按钮为“返回实时”）、停止此人、停止全部；回放模式只显示播放/暂停、
-  拖动条、进度与倍速（0.5×/1×/2×/4×），不显示停止控件。
+  拖动条、进度与倍速（0.5×/1×/2×/4×），不显示停止控件。**用户按钮去重
+  （T-030R2 R10）**：`resetDerived()` 重建回放/seek 状态时同步清空
+  `#user-switch` 与 `#mobile-strip` 容器及其映射；`renderUserSwitch()` /
+  `renderMobileStrip()` 按 `case_id` 对账并移除未跟踪子节点，保证每名参与者/
+  窗口始终只有一个按钮、至多一个 `aria-pressed="true"` 高亮，拖动、回退、
+  重播与结束后均只保留一组。
 - 键盘：按钮可 Tab 到达，`Escape` 关闭轨迹抽屉/计划弹窗或退出聚焦；焦点
   可见；颜色之外始终有编号、姓名、状态/结果文字与符号。
 
@@ -162,3 +180,11 @@ frame 推进与 seek 不补帧、旧运行保留步骤快照）；R6 聚焦/缩�
 短名；R7 操作结束/未验证缺失；N-17 品牌短名自有属性；执行器真实 Chrome
 `on_frame` 帧文件（FFD8）、去重、节流、上限、`open_app` 重启与回调异常
 隔离。
+
+T-030R2 R9/R10 回归：`test_live_r9_*` 在真实 Chrome 下验证动作动画期间
+多帧活动帧只暂存不提前替换画面、hit 前图片/`data-frame-step` 保持操作前、
+单次涟漪、动画结束后显示最新结果（活动帧或观察快照，按事件 `seq` 取新）、
+时序属性在实际显示时写入、无白屏，以及新 step 取消旧动画时丢弃旧暂存帧并
+显示最新状态；`test_live_r10_replay_seek_keeps_single_user_button_per_window`
+用固定回放样例多次 seek/回退/重播/结束，断言底栏用户按钮恒为 3 个、无重复
+且高亮 ≤1。
