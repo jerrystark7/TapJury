@@ -1,17 +1,44 @@
-// TapJury observation script (TJWeb).
-//
-// Derived from browser-use/jev-ultrafast jev_ultrafast/snapshot.js,
-// pinned at commit 86e0096bf086cc327dccfc365e6cf06af38ac7e6 (2026-11-30).
-// The visibility check, safe-input filter, accessible-name resolution and
-// role inference are ported from that file. TapJury changes:
-//   * one element per node, with observation-local ids e1..eN in DOM order;
-//   * roles normalized to the TapJury contract set
-//     {button, link, textbox, combobox, checkbox, radio, option, menuitem, tab, other};
-//   * visible text capped at 8000 characters;
-//   * live node references kept in window.__tapjuryObs.nodes so the Python
-//     side only ever acts on a node from the latest real observation;
-//   * upstream agent payload (marker/page_key/guards/scroll actions) removed.
-// Read-only: this script never mutates the page.
+/*
+ * TapJury observation script (tapjury/web/snapshot.js).
+ *
+ * Derived from browser-use/jev-ultrafast (https://github.com/browser-use/jev-ultrafast)
+ *   file: jev_ultrafast/snapshot.js
+ *   commit: 86e0096bf086cc327dccfc365e6cf06af38ac7e6 (2026-11-30)
+ * The visibility check, safe-input filter, accessible-name resolution and
+ * role inference are ported from that file. TapJury changes:
+ *   * one element per node, with observation-local ids e1..eN in DOM order;
+ *   * roles normalized to the TapJury contract set
+ *     {button, link, textbox, combobox, checkbox, radio, option, menuitem, tab, other};
+ *   * visible text capped at 8000 characters;
+ *   * live node references kept in window.__tapjuryObs.nodes so the Python
+ *     side only ever acts on a node from the latest real observation;
+ *   * upstream agent payload (marker/page_key/guards/scroll actions) removed.
+ * Read-only: this script never mutates the page.
+ *
+ * Upstream license (MIT) — retained as required:
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 Browser Use
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
 (() => {
   if (!document.body) return null;
 

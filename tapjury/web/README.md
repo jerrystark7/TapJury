@@ -9,6 +9,9 @@
   `86e0096bf086cc327dccfc365e6cf06af38ac7e6`（2026-11-30）核对
   `jev_ultrafast/browser.py`、`jev_ultrafast/snapshot.js`。任务文字中的 SHA
   `86e0096b086…` 少一位，已按实际提交核对。
+  - 许可证：MIT，`Copyright (c) 2026 Browser Use`（2026-12-22 联网核对仓库根
+    `LICENSE`）；派生的 `tapjury/web/snapshot.js` 文件头保留版权与 MIT 许可
+    全文。详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
   - 复用：`snapshot.js` 的可见性判定（`checkVisibility`、`aria-hidden/inert`）、
     安全输入过滤（排除 password/file/hidden）、无障碍名解析顺序、角色推断与
     可见文本遍历；以相同语义移植到 `tapjury/web/snapshot.js`，并按本契约改为
@@ -21,8 +24,11 @@
   与标签页，并需要逐连接 “Allow remote debugging” 弹窗；没有为每个 AI 用户
   创建独立 Chrome profile 的入口，还包含 Browser Use 云端代码。因此不采用其
   daemon，也不把上游依赖引入根配置。
+  - 许可证：MIT，`Copyright (c) 2026 Browser Use`（wheel 内 `LICENSE` 核对；
+    仅核对未采用、未再分发，记录见 `THIRD_PARTY_NOTICES.md`）。
   - 其依赖核对结果（未采用）：`cdp-use==1.4.5`、`fetch-use==0.4.0`、
     `pillow==13.0.0`、`websockets==15.0.1`（`mcp` 为可选 extra）。
+- `playwright==1.66.1`：Apache-2.0（Microsoft Corporation），唯一运行时依赖。
 - 新增依赖：无。仅使用根配置已冻结的 `playwright==1.66.1`。
 
 ## 启动真实 Chrome 的方式
@@ -63,6 +69,23 @@
   UTF-8 JSON)>`（已有查询串用 `&`，保留 `#fragment`），等待加载与应用写入后，
   再打开干净 `entry` 作为第 0 步。
 
+## 安全边界与标识符校验（契约 §15）
+
+- **不可逆动作运行时阻断（§15.1）**：执行 `click` / `select` 前，对最近一次
+  观察中目标元素的 `name` 与 `value` 调用
+  `tapjury.shared.safety.match_irreversible(..., extra_patterns=...)`；
+  `extra_patterns` 读取自 `<run_dir>/plan.json` 的
+  `safety.extra_irreversible_patterns`，文件缺失、JSON 损坏或结构不符时回退为空
+  列表且不崩溃。命中时**不执行 UI 动作**，返回
+  `ActionResult(ok=False, error="safety-blocked: <pattern> in <element name>")`，
+  并按普通失败动作规则附带新 step 的观察与截图。`fill` / `press_key` / `wait` /
+  `open_app` / `close_app` / `done` / `blocked` 不在检查范围；普通目标（如
+  “保存草稿”“新建笔记”）不受影响。
+- **`case_id` 防御校验（§15.2）**：`WebExecutor.start_session` 与
+  `WebSession(...)` 使用 `tapjury.shared.models.is_safe_identifier` 校验
+  `case_id`；不合法（路径分隔符、`..`、空白、首字符非字母数字、超过 64 字符等）
+  抛出 `WebExecutorError`，且在创建任何 browser profile 或目录之前终止。
+
 ## 验证
 
 ```bash
@@ -70,9 +93,11 @@ uv run pytest tests/web -q                                 # 默认有界面真�
 TAPJURY_HEADLESS=1 uv run pytest tests/web -q              # 真实 Chrome 无头
 ```
 
-`tests/web/test_web_executor.py` 中 `requires_chrome` 标记的 10 个测试驱动真实
+`tests/web/test_web_executor.py` 中 `requires_chrome` 标记的 12 个测试驱动真实
 Chrome 访问本地 fixture 页面（无 Mock/dry-run）：观察文本/元素/截图、点击/填写/
 选择/按键、链接跳转、关闭-重开保留 `localStorage`、seed 流程、过期目标、
 两个并发会话隔离、8000 字截断与 1280x800 视口、停止与非法动作、入口不可达
-错误清理。仅当本机缺少真实 Chrome 时才跳过并显示原因。3 个 `*_unit` 测试为
-不启动浏览器的纯单元测试。
+错误清理、不可逆按钮/下拉在真实 Chrome 中被阻断且计数不变、`plan.json`
+`extra_irreversible_patterns` 扩展与损坏回退。仅当本机缺少真实 Chrome 时才跳过
+并显示原因。其余为不启动浏览器的纯单元测试（seed/URL helper、目标校验、
+Chrome 路径错误、`case_id` 安全字符与 `..` 校验、plan 扩展读取防御）。

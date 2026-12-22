@@ -12,6 +12,7 @@ _ROUTES = {
     "/page2": "page2.html",
     "/app": "app.html",
     "/seed": "seed.html",
+    "/safety": "safety.html",
 }
 _LONG_TEXT = "很长的可见文本。" * 1500  # 12000 chars
 
