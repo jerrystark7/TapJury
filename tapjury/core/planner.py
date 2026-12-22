@@ -330,6 +330,7 @@ def _assemble_plan(
     include: Sequence[str],
     exclude: Sequence[str],
     allow_remote: bool,
+    require_public_ips: bool = False,
     plan_id: str,
     literals: tuple[str, ...],
 ) -> Plan:
@@ -439,6 +440,7 @@ def _assemble_plan(
             environment="local",
             allow_irreversible=False,
             allow_remote=allow_remote,
+            require_public_ips=require_public_ips,
         ).to_dict(),
     }
     plan = Plan.from_dict(plan_data)
@@ -455,6 +457,7 @@ def _observe_target(
     literals: tuple[str, ...],
     *,
     allow_remote: bool = False,
+    require_public_ips: bool = False,
 ) -> Observation:
     temp_dir = Path(tempfile.mkdtemp(prefix="tapjury-plan-"))
     session: Any = None
@@ -498,12 +501,15 @@ def _observe_target(
                 raise PlannerBlocked(blocked_reason) from None
         blocked_reason: str | None = None
         try:
+            observe_safety: dict[str, Any] = {
+                "allow_remote": bool(allow_remote),
+                "allowed_origins": [],
+            }
+            if require_public_ips:
+                observe_safety["require_public_ips"] = True
             observe_plan = {
                 "schema_version": SCHEMA_VERSION,
-                "safety": {
-                    "allow_remote": bool(allow_remote),
-                    "allowed_origins": [],
-                },
+                "safety": observe_safety,
             }
             (temp_dir / "plan.json").write_text(
                 json.dumps(observe_plan, ensure_ascii=False, indent=2) + "\n",
@@ -540,6 +546,7 @@ def auto_plan(
     include: list[str] | None = None,
     exclude: list[str] | None = None,
     allow_remote: bool = False,
+    require_public_ips: bool = False,
     llm: Any = None,
     executor_factory: Any = None,
     model_config: ModelConfig | Mapping[str, Any] | None = None,
@@ -559,11 +566,16 @@ def auto_plan(
         for user in AUTO_USERS[:user_count]
     ]
 
+    llm_model_config = model_config
+    if isinstance(model_config, Mapping) and (
+        "deepseek" in model_config or "jev" in model_config
+    ):
+        llm_model_config = model_config.get("deepseek")
     if llm is not None:
         llm_client = llm
     else:
         try:
-            llm_client = make_llm_client(model_config)
+            llm_client = make_llm_client(llm_model_config)
         except (TypeError, ValueError) as exc:
             raise PlannerError(f"模型配置无效：{exc}") from None
     literals = _collect_literals(llm_client)
@@ -576,6 +588,7 @@ def auto_plan(
         executor_factory,
         literals,
         allow_remote=allow_remote,
+        require_public_ips=bool(require_public_ips),
     )
     plan_id = f"auto-{secrets.token_hex(4)}"
     base_content = _build_user_content(
@@ -623,6 +636,7 @@ def auto_plan(
                 include=include_keywords,
                 exclude=exclude_keywords,
                 allow_remote=allow_remote,
+                require_public_ips=bool(require_public_ips),
                 plan_id=plan_id,
                 literals=literals,
             )

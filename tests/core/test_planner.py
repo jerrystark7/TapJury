@@ -626,3 +626,69 @@ def test_auto_plan_rejects_invalid_include_exclude(include, exclude) -> None:
         )
     assert harness.factory_calls == []
     assert not llm.calls
+
+
+def test_auto_plan_require_public_ips_propagates_to_observe_plan_and_safety(
+    tmp_path: Path,
+) -> None:
+    """V-03/V-05：require_public_ips 写入观察临时 plan.json 与产出的 Plan.safety。"""
+    harness = PlannerHarness()
+    llm = ScriptedLLM(operator=lambda info: response([feature()]))
+    plan = auto_plan(
+        "https://example.com/app",
+        allow_remote=True,
+        require_public_ips=True,
+        executor_factory=harness.factory,
+        llm=llm,
+    )
+    assert harness.plan_path_existed == [True]
+    assert harness.plan_at_start == [
+        {
+            "schema_version": 1,
+            "safety": {
+                "allow_remote": True,
+                "allowed_origins": [],
+                "require_public_ips": True,
+            },
+        }
+    ]
+    assert plan.safety.allow_remote is True
+    assert plan.safety.require_public_ips is True
+    assert plan.to_dict()["safety"]["require_public_ips"] is True
+    plan.validate()
+
+
+def test_auto_plan_require_public_ips_requires_allow_remote(tmp_path: Path) -> None:
+    """V-03：require_public_ips=true 但 allow_remote=false 由 Plan.validate 拒绝。"""
+    harness = PlannerHarness()
+    llm = ScriptedLLM(operator=lambda info: response([feature()]))
+    with pytest.raises(PlannerError, match="require_public_ips"):
+        auto_plan(
+            "http://127.0.0.1:8765/",
+            allow_remote=False,
+            require_public_ips=True,
+            executor_factory=harness.factory,
+            llm=llm,
+        )
+    assert harness.plan_at_start[0]["safety"]["require_public_ips"] is True
+
+
+def test_auto_plan_accepts_deepseek_wrapper_model_config(tmp_path: Path) -> None:
+    """兼容服务端/CLI 传入 {deepseek, jev} 包装映射的规划调用。"""
+    harness = PlannerHarness()
+    llm = ScriptedLLM(operator=lambda info: response([feature()]))
+    plan = auto_plan(
+        "http://127.0.0.1:8765/",
+        executor_factory=harness.factory,
+        llm=llm,
+        model_config={
+            "deepseek": {
+                "provider": "deepseek",
+                "model": "deepseek-chat",
+                "api_key": "sk-test-planner-wrapper-000000000001",
+            },
+            "jev": {"provider": "jev", "api_key": "sk-test-jevent-placeholder"},
+        },
+    )
+    assert isinstance(plan, Plan)
+    assert plan.safety.require_public_ips is False

@@ -879,3 +879,148 @@ def test_run_plan_invalid_model_config_is_plan_error_without_secret(
     assert "模型配置无效" in str(excinfo.value)
     assert TOKEN not in str(excinfo.value)
     assert not (tmp_path / "runs" / "r-bad-config").exists()
+
+
+def test_test_connection_jev_delegates_to_web_probe_connection(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """V-05：jev 探测优先延迟调用 tapjury.web.jev.probe_connection 并统一结果形状。"""
+    caplog.set_level(logging.DEBUG)
+    import tapjury.web.jev as jev_module
+
+    calls: list[dict] = []
+
+    def fake_probe(api_key, model="jev-latest", endpoint="", timeout=None):
+        calls.append(
+            {
+                "api_key": api_key,
+                "model": model,
+                "endpoint": endpoint,
+                "timeout": timeout,
+            }
+        )
+        status = "connected" if len(calls) == 1 else "auth_failed"
+        return {
+            "status": status,
+            "message": f"probe ok {TOKEN}" if status == "connected" else f"bad key {TOKEN}",
+            "http_status": 200 if status == "connected" else 401,
+            "latency_ms": 42,
+        }
+
+    monkeypatch.setattr(jev_module, "probe_connection", fake_probe, raising=False)
+
+    def failing_open(request, timeout=None):
+        raise AssertionError("generic probe must not run when web probe is available")
+
+    monkeypatch.setattr("tapjury.core.llm._open_url", failing_open)
+    config = ModelConfig(
+        provider="jev",
+        model="jev-latest",
+        api_key=TOKEN,
+        endpoint="https://api.typesafe.ai/v1/systemone",
+    )
+    connected = probe_connection("jev", config)
+    assert connected == {
+        "ok": True,
+        "status": "connected",
+        "message": "probe ok [redacted-secret]",
+        "http_status": 200,
+        "latency_ms": 42,
+    }
+    auth_failed = probe_connection("jev", config)
+    assert auth_failed["ok"] is False
+    assert auth_failed["status"] == "auth_failed"
+    assert auth_failed["http_status"] == 401
+    assert auth_failed["latency_ms"] == 42
+    assert TOKEN not in auth_failed["message"]
+    assert len(calls) == 2
+    for call in calls:
+        assert call["api_key"] == TOKEN
+        assert call["model"] == "jev-latest"
+        assert call["endpoint"] == "https://api.typesafe.ai/v1/systemone"
+        assert 0 < call["timeout"] <= 10
+    assert TOKEN not in caplog.text
+
+
+def test_test_connection_jev_web_probe_exception_is_normalized_and_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V-05：web 探测异常转换为统一状态且脱敏。"""
+    import tapjury.web.jev as jev_module
+
+    class FakeJevError(Exception):
+        status = "insufficient_balance"
+        http_status = 402
+
+    def failing_probe(api_key, model="jev-latest", endpoint="", timeout=None):
+        raise FakeJevError(f"余额不足 {TOKEN}")
+
+    monkeypatch.setattr(jev_module, "probe_connection", failing_probe, raising=False)
+    config = ModelConfig(
+        provider="jev",
+        model="jev-latest",
+        api_key=TOKEN,
+        endpoint="http://127.0.0.1:9/jev",
+    )
+    result = probe_connection("jev", config)
+    assert result["ok"] is False
+    assert result["status"] == "insufficient_balance"
+    assert result["http_status"] == 402
+    assert TOKEN not in result["message"]
+    assert "[redacted-secret]" in result["message"]
+
+
+def test_test_connection_jev_falls_back_to_generic_probe_when_web_probe_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V-05：tapjury.web.jev 无 probe_connection/ImportError 时回退现有通用探测。"""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "tapjury.web.jev", None)
+    with local_server(
+        lambda path, headers, body: (
+            200,
+            {"content": [{"type": "text", "text": "pong"}]},
+            "application/json",
+            0,
+        )
+    ) as (server, base_url):
+        config = ModelConfig(
+            provider="jev",
+            model="jev-latest",
+            api_key=TOKEN,
+            endpoint=f"{base_url}/jev/act",
+        )
+        result = probe_connection("jev", config)
+    assert result["ok"] is True
+    assert result["status"] == "connected"
+    assert result["http_status"] == 200
+    assert len(server.requests) == 1
+    assert server.requests[0]["path"] == "/jev/act"
+    assert server.requests[0]["headers"]["authorization"] == f"Bearer {TOKEN}"
+
+
+def test_test_connection_rejects_oversized_response_v11(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """V-11：本地 HTTP 替身返回超过 MAX_RESPONSE_BYTES 的响应 → incompatible 且有界读取。"""
+    caplog.set_level(logging.DEBUG)
+    from tapjury.core.models import MAX_RESPONSE_BYTES
+
+    huge = (
+        b'{"content":[{"type":"text","text":"'
+        + (b"x" * (MAX_RESPONSE_BYTES + 128))
+        + b'"}]}'
+    )
+    with local_server(
+        lambda path, headers, body: (200, huge, "application/json", 0)
+    ) as (server, base_url):
+        result = probe_connection("deepseek", deepseek_config(base_url))
+    assert_result_shape(result)
+    assert result["ok"] is False
+    assert result["status"] == "incompatible"
+    assert result["http_status"] == 200
+    assert "过大" in result["message"] or "上限" in result["message"]
+    assert TOKEN not in result["message"]
+    assert TOKEN not in caplog.text
+    assert len(server.requests) == 1
