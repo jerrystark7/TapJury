@@ -57,7 +57,7 @@ JUDGE_SYSTEM_PROMPT = """你是独立的验收判定器。你只能依据给出�
 
 规则：
 1. verdict 只能是 PASS、FAIL 或 BLOCKED。
-2. PASS 和 FAIL 必须为每个必须检查点都在 evidence 中引用至少一条证据：checkpoint 为检查点 id，step 必须是轨迹里存在观察记录的整数步，summary 非空。
+2. PASS 和 FAIL 必须为每个必须检查点都在 evidence 中引用至少一条证据：evidence[].checkpoint 必须逐字使用【必须引用的证据检查点】中列出的精确检查点 id（区分大小写，不得改写、翻译、缩写或用检查点描述代替）；step 必须是轨迹里存在观察记录的整数步；summary 非空。
 3. FAIL 只有在轨迹中直接观察到 fail_when 所述的失败结果（且在会话结束或停止之前已发生）时才成立；禁止用“没有看到通过证据”推断产品失败，操作者自述不作依据。
 4. 缺失步骤、被停止（stopped）、达到步数上限（max_steps）、模型错误、操作者按安全规则 blocked 或安全门 safety_blocked 而未产生失败证据时，一律给 BLOCKED，并在 missing 中说明缺什么。
 5. FAIL 时 issue 必填，包含 category（data_loss|functional|ux）、signature（稳定短语）、title、impact、expected、actual、fix_goal。
@@ -68,6 +68,7 @@ JUDGE_SYSTEM_PROMPT = """你是独立的验收判定器。你只能依据给出�
    不要自行填写 priority；优先级由系统按 category 映射。
 6. 无法可靠判断或证据不足时给 BLOCKED，并在 missing 中说明缺什么（不能为空）。
 7. ux_findings 可记录体验问题，不改变 verdict。
+8. 若证据引用未通过校验，系统会把校验错误、合法检查点 id 列表与完整轨迹退回给你做一次有限重判；请仅依据同一轨迹修正引用，不得新增操作、编造观察或改变已观察到的事实。
 """
 
 REVIEW_JUDGE_SYSTEM_SUFFIX = """
@@ -248,10 +249,22 @@ def render_judge_user_content(
 ) -> str:
     """Render the judge's only input: acceptance, checkpoints, trace, ending."""
     literals = tuple(str(item) for item in redact_literals if str(item))
+    checkpoint_ids = [_r(cp.id, literals) for cp in case.evidence_required]
     checkpoints = "\n".join(
         f"- {_r(cp.id, literals)}: {_r(cp.when, literals)}"
         for cp in case.evidence_required
     )
+    observed_steps = sorted(
+        {
+            event["step"]
+            for event in trace_events
+            if isinstance(event, dict)
+            and event.get("kind") == "observation"
+            and isinstance(event.get("step"), int)
+            and not isinstance(event.get("step"), bool)
+        }
+    )
+    observed_steps_text = "、".join(str(step) for step in observed_steps) or "（无）"
     lines = [
         "【验收判据】",
         f"pass_when: {_r(case.acceptance.pass_when, literals)}",
@@ -259,7 +272,10 @@ def render_judge_user_content(
         f"blocked_when: {_r(case.acceptance.blocked_when, literals)}",
         "",
         "【必须引用的证据检查点】",
+        "evidence[].checkpoint 必须逐字使用下列精确检查点 id（区分大小写；不得改写、翻译、缩写或用检查点描述代替）：",
+        f"合法检查点 id 列表：{'、'.join(checkpoint_ids) or '（无）'}",
         checkpoints or "（无）",
+        f"可引用的整数步（轨迹中存在 observation）：{observed_steps_text}",
         "",
         "【操作者结束状态】",
         f"finish_reason: {_r(finish_reason, literals)}",

@@ -130,6 +130,67 @@ def _normalize_evidence(
     return legal, missing_reasons
 
 
+def evidence_reference_problems(
+    case: Case,
+    data: dict[str, Any],
+    observed_steps: set[int],
+) -> list[str]:
+    """Describe unfinished evidence references for a PASS/FAIL payload.
+
+    Returns an empty list when every ``evidence_required`` checkpoint has at
+    least one legal reference (verbatim id, observed integer step, non-empty
+    summary). This is used to drive the runner's single limited re-judgment;
+    final validation still goes through :func:`finalize_verdict`.
+    """
+    if not isinstance(data, dict):
+        return []
+    raw_verdict = data.get("verdict")
+    verdict = raw_verdict.strip().upper() if isinstance(raw_verdict, str) else ""
+    if verdict not in ("PASS", "FAIL"):
+        return []
+
+    required_ids = [cp.id for cp in case.evidence_required]
+    _legal, missing_by_checkpoint = _normalize_evidence(
+        data.get("evidence"), required_ids, observed_steps
+    )
+    if not missing_by_checkpoint:
+        return []
+
+    problems = [
+        missing_by_checkpoint[cp_id]
+        for cp_id in required_ids
+        if cp_id in missing_by_checkpoint
+    ]
+    required_set = set(required_ids)
+    entries = data.get("evidence")
+    if not isinstance(entries, list):
+        entries = []
+
+    mismatched: list[str] = []
+    non_string = False
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        checkpoint = item.get("checkpoint")
+        if isinstance(checkpoint, str):
+            text = checkpoint.strip()
+            if text and checkpoint not in required_set:
+                if checkpoint not in mismatched:
+                    mismatched.append(checkpoint)
+        elif checkpoint is not None:
+            non_string = True
+    if mismatched:
+        shown = "、".join(repr(item[:80]) for item in mismatched[:5])
+        suffix = " 等" if len(mismatched) > 5 else ""
+        problems.append(
+            f"evidence 中存在未匹配的检查点引用：{shown}{suffix}；"
+            f"合法检查点 id：{'、'.join(required_ids)}"
+        )
+    if non_string:
+        problems.append("evidence 中存在非字符串的 checkpoint")
+    return problems
+
+
 def _normalize_ux_findings(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []

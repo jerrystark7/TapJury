@@ -21,12 +21,18 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from tapjury import __version__
 from tapjury.core.llm import LLMClient, LLMError  # noqa: F401  (LLMError re-exported)
+from tapjury.core.models import ModelConfig, make_llm_client
 from tapjury.core.prompts import build_judge_request, build_operator_request
-from tapjury.core.verdict import blocked_verdict, finalize_verdict, not_run_verdict
+from tapjury.core.verdict import (
+    blocked_verdict,
+    evidence_reference_problems,
+    finalize_verdict,
+    not_run_verdict,
+)
 from tapjury.shared.executor import Action, Element, Observation
 from tapjury.shared.models import (
     SCHEMA_VERSION,
@@ -48,6 +54,7 @@ DEFAULT_MAX_STEPS = 20
 OPERATOR_MAX_TOKENS = 1024
 JUDGE_MAX_TOKENS = 2048
 JUDGE_PARSE_ATTEMPTS = 2  # initial call + one retry on unparseable output
+JUDGE_EVIDENCE_REJUDGE_ATTEMPTS = 1  # one limited re-judgment for invalid evidence refs
 
 
 @dataclass
@@ -740,6 +747,32 @@ def _safe_close(session: Any) -> None:
 REVIEW_FINISH_REASONS = frozenset({"stopped", "blocked"})
 
 
+def _format_rejudge_correction(
+    case: Case,
+    problems: list[str],
+    observed_steps: set[int],
+) -> str:
+    required_ids = [cp.id for cp in case.evidence_required]
+    steps = [str(step) for step in sorted(observed_steps)]
+    lines = [
+        "证据引用校验未通过（同一证据、同一轨迹重判；不新增操作，不臆测轨迹之外的内容）：",
+    ]
+    lines.extend(f"- {problem}" for problem in problems)
+    lines.append(
+        "合法检查点 id 列表（evidence[].checkpoint 必须逐字使用）："
+        + ("、".join(required_ids) or "（无）")
+    )
+    lines.append(
+        "可引用的整数步（轨迹中存在 observation）："
+        + ("、".join(steps) or "（无）")
+    )
+    lines.append(
+        "要求：仅为每个必须检查点引用上述合法 id（逐字一致），step 只能取上述整数步，"
+        "summary 非空；FAIL 仍需完整 issue。请基于同一轨迹重新输出完整 JSON。"
+    )
+    return "\n".join(lines)
+
+
 def _request_judge_verdict(
     case: Case,
     trace_events: list[dict[str, Any]],
@@ -754,7 +787,44 @@ def _request_judge_verdict(
     label = "复核判定" if review else "判定"
     correction: str | None = None
     last_error = ""
-    for _attempt in range(JUDGE_PARSE_ATTEMPTS):
+    parse_attempts_left = JUDGE_PARSE_ATTEMPTS
+    rejudge_left = JUDGE_EVIDENCE_REJUDGE_ATTEMPTS
+    rejudge_pending: dict[str, Any] | None = None
+    in_rejudge = False
+
+    def finalize(data: dict[str, Any]) -> dict[str, Any]:
+        return finalize_verdict(
+            case,
+            data,
+            observed_steps,
+            operator_finished_by=finish_reason,
+            operator_summary=operator_summary,
+            redact_literals=literals,
+        )
+
+    def blocked_unavailable(detail: str) -> dict[str, Any]:
+        reason = f"{label}模型不可用：{detail}"
+        return blocked_verdict(
+            case,
+            reason=reason,
+            missing=[reason],
+            operator_finished_by=finish_reason,
+            operator_summary=operator_summary,
+            redact_literals=literals,
+        )
+
+    def blocked_unparseable(error: str) -> dict[str, Any]:
+        reason = f"{label}模型输出无法解析：{error}"
+        return blocked_verdict(
+            case,
+            reason=reason,
+            missing=[f"{label}输出无法解析：{error}"],
+            operator_finished_by=finish_reason,
+            operator_summary=operator_summary,
+            redact_literals=literals,
+        )
+
+    while True:
         system, messages = build_judge_request(
             case,
             trace_events,
@@ -768,47 +838,58 @@ def _request_judge_verdict(
             raw = llm.complete(system=system, messages=messages, max_tokens=JUDGE_MAX_TOKENS)
         except Exception as exc:
             detail = _error_detail(exc, literals)
-            reason = f"{label}模型不可用：{detail}"
-            return blocked_verdict(
-                case,
-                reason=reason,
-                missing=[reason],
-                operator_finished_by=finish_reason,
-                operator_summary=operator_summary,
-                redact_literals=literals,
-            )
+            if in_rejudge and rejudge_pending is not None:
+                # The limited re-judgment itself failed. Keep strict validation:
+                # the earlier PASS/FAIL still lacks complete legal references
+                # and is downgraded to BLOCKED by finalize_verdict.
+                return finalize(rejudge_pending)
+            return blocked_unavailable(detail)
+
         data, parse_error = _parse_json_object(raw)
-        if data is None:
-            last_error = parse_error or f"{label}输出无法解析"
-            correction = last_error
-            continue
-        raw_verdict = data.get("verdict")
-        if (
-            not isinstance(raw_verdict, str)
-            or raw_verdict.strip().upper() not in {"PASS", "FAIL", "BLOCKED"}
-        ):
-            last_error = "verdict 必须是 PASS、FAIL 或 BLOCKED"
-            correction = last_error
-            continue
+        normalized: str | None = None
+        if data is not None:
+            raw_verdict = data.get("verdict")
+            if (
+                isinstance(raw_verdict, str)
+                and raw_verdict.strip().upper() in {"PASS", "FAIL", "BLOCKED"}
+            ):
+                normalized = raw_verdict.strip().upper()
+
+        if data is None or normalized is None:
+            error = (
+                parse_error
+                if data is None
+                else "verdict 必须是 PASS、FAIL 或 BLOCKED"
+            )
+            last_error = error or f"{label}输出无法解析"
+            if in_rejudge:
+                # At most one re-judgment call: never retry it again. Fall back
+                # to the original payload so finalize_verdict reports exactly
+                # which checkpoint references are missing/invalid.
+                if rejudge_pending is not None:
+                    return finalize(rejudge_pending)
+                return blocked_unparseable(last_error)
+            parse_attempts_left -= 1
+            if parse_attempts_left > 0:
+                correction = last_error
+                continue
+            return blocked_unparseable(last_error)
+
         data = dict(data)
-        data["verdict"] = raw_verdict.strip().upper()
-        return finalize_verdict(
-            case,
-            data,
-            observed_steps,
-            operator_finished_by=finish_reason,
-            operator_summary=operator_summary,
-            redact_literals=literals,
-        )
-    reason = f"{label}模型输出无法解析：{last_error}"
-    return blocked_verdict(
-        case,
-        reason=reason,
-        missing=[f"{label}输出无法解析：{last_error}"],
-        operator_finished_by=finish_reason,
-        operator_summary=operator_summary,
-        redact_literals=literals,
-    )
+        data["verdict"] = normalized
+
+        if normalized in ("PASS", "FAIL"):
+            problems = evidence_reference_problems(case, data, observed_steps)
+            if problems and rejudge_left > 0:
+                rejudge_left -= 1
+                rejudge_pending = data
+                in_rejudge = True
+                correction = _format_rejudge_correction(
+                    case, problems, observed_steps
+                )
+                continue
+            return finalize(data)
+        return finalize(data)
 
 
 def _blocked_after_review(
@@ -1391,6 +1472,7 @@ def run_plan(
     retest_of: dict[str, Any] | None = None,
     case_ids: list[str] | None = None,
     stop_event: threading.Event | None = None,
+    model_config: ModelConfig | Mapping[str, Any] | None = None,
 ) -> RunOutcome:
     """Run a TapJury plan and write all run artifacts (see docs/contracts.md)."""
     plan = Plan.load(plan_path)
@@ -1427,6 +1509,14 @@ def run_plan(
         raise PlanError(
             f"平台 {snapshot.target.platform!r} 尚未支持/未验证；当前仅支持 web"
         )
+
+    if llm is not None:
+        llm_client = llm
+    else:
+        try:
+            llm_client = make_llm_client(model_config)
+        except (TypeError, ValueError) as exc:
+            raise PlanError(f"模型配置无效：{exc}") from None
 
     if run_id is not None:
         if not is_safe_run_id(run_id):
@@ -1500,7 +1590,6 @@ def run_plan(
         ),
     )
 
-    llm_client = llm if llm is not None else LLMClient.from_env()
     literals = _collect_literals(snapshot, llm_client)
     journal = LiveJournal(run_dir, chosen_run_id, redact_literals=literals)
     _emit_run_started(journal, snapshot, literals)

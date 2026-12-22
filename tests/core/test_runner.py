@@ -249,7 +249,12 @@ def test_done_self_report_never_becomes_pass_without_judge_evidence(tmp_path: Pa
     assert verdict["operator"]["finished_by"] == "done"
     assert verdict["operator"]["summary"] == "我完成了"
     assert any("cp_N-01" in item for item in verdict["missing"])
-    assert len(llm.judge_calls()) == 1  # operator done never bypasses the judge
+    # Initial judgment + one limited evidence-reference re-judgment (T-024);
+    # operator done still never bypasses the judge.
+    calls = llm.judge_calls()
+    assert len(calls) == 2
+    assert "证据引用校验未通过" in calls[1].content
+    assert "cp_N-01" in calls[1].content
 
     # Judge says BLOCKED: result stays BLOCKED even with a done self-report.
     llm2 = ScriptedLLM(operator=done_only, judge=generic_blocked_judge)

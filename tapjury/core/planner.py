@@ -24,10 +24,10 @@ import secrets
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
-from tapjury.core.llm import LLMClient
+from tapjury.core.models import ModelConfig, make_llm_client
 from tapjury.shared.executor import Element, Observation
 from tapjury.shared.models import (
     LOCAL_HOSTS,
@@ -542,6 +542,7 @@ def auto_plan(
     allow_remote: bool = False,
     llm: Any = None,
     executor_factory: Any = None,
+    model_config: ModelConfig | Mapping[str, Any] | None = None,
 ) -> Plan:
     """Observe the real page at ``url`` and build a validated plan."""
     normalized_url = _validate_url(url, allow_remote)
@@ -558,7 +559,13 @@ def auto_plan(
         for user in AUTO_USERS[:user_count]
     ]
 
-    llm_client = llm if llm is not None else LLMClient.from_env()
+    if llm is not None:
+        llm_client = llm
+    else:
+        try:
+            llm_client = make_llm_client(model_config)
+        except (TypeError, ValueError) as exc:
+            raise PlannerError(f"模型配置无效：{exc}") from None
     literals = _collect_literals(llm_client)
     unavailable = _llm_unavailable_reason(llm_client, literals)
     if unavailable:
