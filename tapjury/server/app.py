@@ -645,15 +645,19 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         if decoded.startswith("/live/assets/"):
             return self._send_under(web / "live", decoded[len("/live/") :])
         if decoded.startswith("/live/"):
-            run_id = decoded[len("/live/") :].strip("/")
-            if is_safe_run_id(run_id):
+            rest = decoded[len("/live/") :].strip("/")
+            if _serve_static_child(self, web / "live", rest):
+                return
+            if is_safe_run_id(rest):
                 return self._send_file(web / "live" / "live.html")
             return self._not_found()
         if decoded.startswith("/report/assets/"):
             return self._send_under(web / "report", decoded[len("/report/") :])
         if decoded.startswith("/report/"):
-            run_id = decoded[len("/report/") :].strip("/")
-            if is_safe_run_id(run_id):
+            rest = decoded[len("/report/") :].strip("/")
+            if _serve_static_child(self, web / "report", rest):
+                return
+            if is_safe_run_id(rest):
                 return self._send_file(web / "report" / "report.html")
             return self._not_found()
         if decoded.startswith("/runs/"):
@@ -984,6 +988,24 @@ class TapJuryHandler(BaseHTTPRequestHandler):
                 "report_url": f"/report/{new_id}",
             },
         )
+
+
+def _serve_static_child(handler: "TapJuryHandler", base: Path, rel: str) -> bool:
+    """Serve web/<dir>/<file> when rel names an existing static asset.
+
+    Needed because pages reference side-by-side files such as /report/report.js
+    or /live/live.css, which would otherwise collide with /report/<run_id>.
+    """
+    if not rel or not is_safe_run_id(rel):
+        return False
+    suffix = Path(rel).suffix.lower()
+    if suffix not in CONTENT_TYPES or suffix == ".html":
+        return False
+    target = _safe_join(base, rel)
+    if target is None:
+        return False
+    handler._send_file(target)  # noqa: SLF001
+    return True
 
 
 def _capabilities() -> dict[str, Any]:

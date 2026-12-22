@@ -124,6 +124,9 @@ def env(tmp_path: Path):
     (web_dir / "assets" / "brand" / "favicon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
     (web_dir / "live" / "assets" / "live.js").write_text("// live", encoding="utf-8")
     (web_dir / "report" / "assets" / "report.js").write_text("// report", encoding="utf-8")
+    (web_dir / "report" / "report.js").write_text("// side-by-side report js", encoding="utf-8")
+    (web_dir / "report" / "report.css").write_text("/* report css */", encoding="utf-8")
+    (web_dir / "live" / "live.js").write_text("// side-by-side live js", encoding="utf-8")
     (tmp_path / "secret.txt").write_text("top-secret", encoding="utf-8")
 
     runs_dir = tmp_path / "runs"
@@ -216,6 +219,13 @@ def test_static_pages_assets_and_traversal(env) -> None:
     assert status == 200 and b"live" in raw
     status, _headers, raw = _request(env, "GET", "/report/r-20261222T030000Z-aaaa")
     assert status == 200 and b"report" in raw
+    # Side-by-side page assets must not be shadowed by the /report/<run_id> route.
+    status, headers, raw = _request(env, "GET", "/report/report.js")
+    assert status == 200 and "javascript" in headers["Content-Type"] and b"side-by-side report js" in raw
+    status, headers, _raw = _request(env, "GET", "/report/report.css")
+    assert status == 200 and "text/css" in headers["Content-Type"]
+    status, headers, raw = _request(env, "GET", "/live/live.js")
+    assert status == 200 and "javascript" in headers["Content-Type"] and b"side-by-side live js" in raw
     status, headers, _raw = _request(env, "GET", "/assets/tokens.css")
     assert status == 200 and "text/css" in headers["Content-Type"]
     status, headers, _raw = _request(env, "GET", "/favicon.ico")
