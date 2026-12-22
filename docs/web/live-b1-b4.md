@@ -67,8 +67,9 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
 
 - R1 单次涟漪：`ensureWindows()` 仅在新增/乱序时 `insertBefore`，不重挂已有
   `.window`；避免每次 `renderAll` 重启仍在场 `.ripple` 的 CSS 动画。
-- R2 活动画面：`frame` 事件预加载后替换 `.frame-img`，按 `seq`/`ts_ms` 丢弃
-  乱序旧帧，观察快照与活动帧按最新事件切换；`.window`/`.frame-img` 记录
+- R2 活动画面：`frame` 事件预加载后替换 `.frame-img`，按帧间 `seq`/`ts_ms`
+  与 step 丢弃乱序旧帧；T-062 起活动帧为主画面（见下节），非 closed 的
+  `observation` 不再用步骤快照覆盖活动帧；`.window`/`.frame-img` 记录
   `data-frame-ts`、`data-frame-interval-ms`、`data-frame-display-latency-ms`、
   `data-last-hit-ts`；轨迹抽屉显示“活动帧 #n · 采集 +x.xxs · 间隔 Nms”。
 - R6 聚焦右栏：`.win-name-short` 首行完整短名，`.win-name-role` 与任务编号
@@ -81,17 +82,19 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
 
 ## T-030R2 R9/R10 增补
 
-- R9 结果晚于命中：T-058 事件顺序 `action(moves)` → 动作期间 `frame` →
-  `observation`。`applyFrame()` 在 `c.inFlight` 动画期间只把最新帧暂存为
-  `c.pendingActivity`（按 `seq`/采集 `ts_ms` 覆盖，可后台预加载但不替换可见
-  `<img>`）；`finishInFlightAnimation()` 在 `hit`/`focus` 涟漪/焦点触发一次后，
-  按事件 `seq`（缺失时按到达先后）比较 `pendingObs` 与 `pendingActivity`，
-  取更新者预加载后切换（无白屏）并 `renderAll`。新 step 的
-  `action`/`observation`/`frame` 到达、`finishObservationPreload` 的新 step
-  分支与 `cancelInFlightAnimation` 同步清空 `pendingActivity`，丢弃过期旧帧但
-  让最新可信帧/快照继续显示；时序属性在帧实际显示时计算。真实 Chrome 用例
+- R9 结果晚于命中（T-062 更新）：T-058 事件顺序 `action(moves)` → 动作期间
+  `frame` → `observation`。`applyFrame()` 在 `c.inFlight` 动画期间只把最新帧
+  暂存为 `c.pendingActivity`（按 `seq`/采集 `ts_ms` 覆盖，可后台预加载但不
+  替换可见 `<img>`）；`finishInFlightAnimation()` 在 `hit`/`focus` 涟漪/焦点
+  触发一次后，优先取 `pendingActivity`（该动作期间采集的最新活动帧）预加载
+  切换（无白屏）并 `renderAll`，同动作 `pendingObs` 的步数/focus 元数据通过
+  `applyObservationMetadata` 并入；仅当无 `pendingActivity` 时才走
+  `pendingObs` 步骤快照。新 step 的 `action`/`observation`/`frame` 到达、
+  `finishObservationPreload` 的新 step 分支与 `cancelInFlightAnimation` 同步
+  清空 `pendingActivity`，丢弃过期旧帧；时序属性在帧实际显示时计算。真实
+  Chrome 用例
   `test_live_r9_moves_hold_result_frames_until_hit_then_latest_frame_no_blank`、
-  `test_live_r9_observation_during_action_wins_over_held_frames_by_seq`、
+  `test_live_r9_observation_during_action_does_not_displace_activity_frame`、
   `test_live_r9_frame_newer_than_observation_during_action_wins`、
   `test_live_r9_newer_step_discards_stale_held_frames_and_shows_latest`。
 - R10 回放底栏去重：根因是 `resetDerived()` 只清空 `switchEls`/`stripEls`
@@ -101,3 +104,38 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
   子节点；每名用户/窗口唯一按钮、至多一个高亮。真实 Chrome 用例
   `test_live_r10_replay_seek_keeps_single_user_button_per_window` 覆盖多次
   seek（7→79→116→7→结束）与重播。
+
+
+## T-062 增补（F-01：真实 runner 顺序下活动帧为主画面）
+
+- 背景：T-061 真实运行（T-058 顺序 `action → frames → observation`）下，
+  observation 的 `seq` 恒大于同动作缓冲帧；T-059 命中后按 `seq` 比较取新导致
+  总是选 `pendingObs` 快照、丢弃 `pendingActivity`，活动帧仅 4/29 出现且各
+  1 ms；初始帧与 `open_app`/`done` 无移动动作帧被 observation 的高 `seq`
+  判过期或覆盖。
+- 命中后优先活动帧：`finishInFlightAnimation()` 在反馈后若存在
+  `pendingActivity` → `releasePendingActivity` 预加载并在 rAF 提交最新活动
+  帧；`pendingObs` 仅并入元数据（`applyObservationMetadata`），无
+  `pendingActivity` 时才走 `pendingObs` 快照。
+- 活动帧为主画面：`commitObservationDisplay()` 当当前 view 为活动帧且该
+  case 已收到真实帧（`c.hasFrames`/`c.frame`）时，非 `closed` 的
+  `observation` 只更新 `c.obs`/`c.step`/focus/pageKey 元数据与 pending 逻辑，
+  不切换 view；活动帧预加载进行中（`c.framePending`）到达的 open observation
+  同样等待该帧，避免快照闪现；`closed` 仍显示“应用已关闭”占位，`open_app`
+  后等新活动帧或快照；无 frame 的旧运行/回放保持步骤快照行为。
+- 帧过期与初始/无移动动作帧：`frameIsStale()` 删除与 observation view `seq`
+  的比较，只比较帧间 `seq`/采集 `ts_ms` 与 step；真实 frame 无 `step` 时按
+  inFlight/lastAction 推断（`frameStepContext`）；非 inFlight 的 frame 正常预加载
+  并显示，显示持续到被下一真实帧或关闭占位取代。
+- 元数据与证据：`renderWindow()` 的帧视图 `data-frame-step` 跟随最新元数据
+  `c.step`（observation 可更新步数而保留帧）；`data-frame-ts`/
+  `data-frame-interval-ms`/`data-frame-display-latency-ms`/`data-frame-index`/
+  `data-last-hit-ts` 在实际显示时写入；轨迹仍列出所有有效 frame 事件。
+- 用例：新增
+  `test_live_t062_real_runner_order_activity_frames_primary_visible`（真实顺序
+  端到端 + 初始帧 + open_app/done + close 占位 + 40ms DOM 采样占比/持续时长/
+  帧序号/涟漪时序/轨迹）；更新 `test_live_r2_frame_events_*`、
+  `test_live_r2_replay_advances_frames_*` 与 `test_live_r9_*` 中“observation
+  覆盖活动帧”的旧断言为新语义。`TAPJURY_HEADLESS=1 uv run pytest
+  tests/web/test_live_page.py -q` → 42 passed；`tests/web -q` → 149 passed,
+  1 skipped。
