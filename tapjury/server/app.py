@@ -367,9 +367,73 @@ class TapJuryServer(ThreadingHTTPServer):
     def __init__(self, config: ServerConfig) -> None:
         self.config = config
         self._pending: dict[str, dict[str, Any]] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._handle_lock = threading.Lock()
+        self._analysis_runs: dict[str, str] = {}
+        self._pending_stops: dict[str, str | None] = {}
         super().__init__((config.host, config.port), TapJuryHandler)
+
+    # -- idempotent analysis -> run mapping (T-021 F-03) --------------------
+    def find_analysis_run(self, analysis_id: str) -> str | None:
+        with self._lock:
+            run_id = self._analysis_runs.get(analysis_id)
+        if run_id:
+            return run_id
+        stored = _read_json(self.config.analyses_dir / f"{analysis_id}.run.json")
+        if stored and is_safe_run_id(stored.get("run_id")):
+            run_id = str(stored["run_id"])
+            with self._lock:
+                self._analysis_runs[analysis_id] = run_id
+            return run_id
+        return None
+
+    def record_analysis_run(self, analysis_id: str, run_id: str) -> None:
+        with self._lock:
+            self._analysis_runs[analysis_id] = run_id
+        try:
+            _atomic_write_json(
+                self.config.analyses_dir / f"{analysis_id}.run.json",
+                {"analysis_id": analysis_id, "run_id": run_id, "created_at": utc_now()},
+            )
+        except OSError:
+            pass
+
+    # -- queued stop for pending runs (T-021 F-03) --------------------------
+    def request_pending_stop(self, run_id: str, case_id: str | None) -> None:
+        with self._lock:
+            self._pending_stops[run_id] = case_id
+        threading.Thread(
+            target=self._pending_stop_watcher, args=(run_id,), daemon=True
+        ).start()
+
+    def _pending_stop_watcher(self, run_id: str) -> None:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            found = _run_dir_for(self.config, run_id)
+            if found and found[1] == "run":
+                with self._lock:
+                    if run_id not in self._pending_stops:
+                        return
+                    case_id = self._pending_stops.pop(run_id)
+                meta = _read_json(found[0] / "run.json")
+                if _derive_status(meta) in FINAL_STATUSES:
+                    return
+                control = {
+                    "action": "stop_case" if case_id else "stop_all",
+                    "case_id": case_id,
+                    "requested_at": utc_now(),
+                    "source": "web",
+                }
+                try:
+                    _atomic_write_json(found[0] / "control.json", control)
+                except OSError:
+                    pass
+                return
+            if not self.is_pending(run_id):
+                with self._lock:
+                    self._pending_stops.pop(run_id, None)
+                return
+            time.sleep(0.1)
 
     def register_pending(self, run_id: str) -> None:
         with self._lock:
@@ -939,14 +1003,41 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         max_steps, max_steps_error = _validate_max_steps(body)
         if max_steps_error:
             return self._error(400, "invalid_max_steps", max_steps_error)
-        run_id = new_run_id()
+        # Idempotency: resubmitting the same analysis must not start a second run (F-03).
+        clean_analysis_id = analysis_id if isinstance(analysis_id, str) else None
+        with self.server._lock:  # type: ignore[attr-defined]
+            if clean_analysis_id:
+                existing = self.server.find_analysis_run(clean_analysis_id)  # type: ignore[attr-defined]
+                if existing:
+                    found = _run_dir_for(cfg, existing)
+                    if found:
+                        status = _derive_status(_read_json(found[0] / "run.json"))
+                    elif self.server.is_pending(existing):  # type: ignore[attr-defined]
+                        status = "queued"
+                    else:
+                        existing = None
+                    if existing:
+                        return self._send_json(
+                            202,
+                            {
+                                "run_id": existing,
+                                "status": status,
+                                "live_url": f"/live/{existing}",
+                                "report_url": f"/report/{existing}",
+                                "idempotent": True,
+                            },
+                        )
+            run_id = new_run_id()
+            self.server.register_pending(run_id)  # type: ignore[attr-defined]
+            if clean_analysis_id:
+                self.server.record_analysis_run(clean_analysis_id, run_id)  # type: ignore[attr-defined]
         try:
             cfg.analyses_dir.mkdir(parents=True, exist_ok=True)
             plan_path = cfg.analyses_dir / f"{run_id}.plan.json"
             _atomic_write_json(plan_path, plan.to_dict())
         except OSError:
+            self.server.clear_pending(run_id)  # type: ignore[attr-defined]
             return self._error(500, "storage_error", "cannot store plan")
-        self.server.register_pending(run_id)  # type: ignore[attr-defined]
         try:
             spawn_plan_run(cfg, plan_path, run_id, max_steps=max_steps)
         except Exception as exc:
@@ -965,6 +1056,16 @@ class TapJuryHandler(BaseHTTPRequestHandler):
     def _post_stop(self, run_id: str, body: dict[str, Any]) -> None:
         cfg = self.cfg
         found = _run_dir_for(cfg, run_id)
+        if not found and self.server.is_pending(run_id):  # type: ignore[attr-defined]
+            # Queued run that has not written its run dir yet: queue the stop (F-03).
+            case_id = body.get("case_id")
+            if case_id is not None:
+                if not isinstance(case_id, str) or not is_safe_identifier(case_id):
+                    return self._error(400, "invalid_case_id", "case_id is invalid")
+            self.server.request_pending_stop(run_id, case_id)  # type: ignore[attr-defined]
+            return self._send_json(
+                200, {"ok": True, "case_id": case_id, "queued_stop": True}
+            )
         if not found or found[1] != "run":
             return self._error(404, "run_not_found", f"unknown run: {run_id}")
         case_id = body.get("case_id")

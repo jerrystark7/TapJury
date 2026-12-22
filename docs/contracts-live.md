@@ -63,6 +63,7 @@ T-012 · 负责人 TJLead · 2026-12-22 · 需求源 `~/Documents/TapJury-Orca/0
   - `GET /api/runs/<run_id>/retests` → `{"retests":[{run_id,status,comparison:[…原 report.comparison 条目…]}]}`：扫描 runs_dir 中 `run.json.retest_of.run_id == <run_id>` 的运行。
 - 服务端职责边界：不修改运行产物（除 stop 写 `control.json`、handle 写 `handled.json` 并重建 report）；子进程退出码只记录用于列表展示，不作为 API 响应码。
 - **本机请求与授权防护（T-020 U-01/U-02/U-03/U-04/U-10/U-12）**：所有 `POST /api/*` 必须 `Content-Type: application/json`（否则 415 `unsupported_media_type`）；若带 `Origin` 必须是回环来源、若带 `Sec-Fetch-Site` 必须是 `same-origin`/`none`（否则 403 `forbidden_origin`/`forbidden_site`）；服务端未启用 `--allow-remote` 时，`POST /api/runs` 与 `retest` 拒绝 `plan.safety.allow_remote=true`、非回环 entry 或非回环 `allowed_origins`（403 `remote_not_allowed`）。`runs_dir`/`web_dir`/`replay_dir` 在配置时解析为绝对路径，子进程使用同一绝对 `runs_dir`（相对路径以服务进程 cwd 为准）。回放快照只读：`handle` 对 replay 返回 400 `replay_read_only`。已结束运行的 `stop` 不写 `control.json`，返回 `{"ok":true,"case_id":…,"already_finished":true}`。`handle` 串行加锁并在报告重建失败时回滚 `handled.json`。`POST /api/runs` 与 `/retest` 接受可选 `max_steps`（1–200 整数），透传 CLI `--max-steps`。
+- **幂等与排队取消（T-021 F-03）**：`POST /api/runs` 以 `analysis_id` 提交时对同一 `analysis_id` 幂等——已有对应运行（pending 或已落盘）时返回原 `run_id`/链接并带 `"idempotent": true`，不重复启动；映射持久化于 `<analyses_dir>/<analysis_id>.run.json`。对尚未落盘的 pending 运行调用 `POST /api/runs/<id>/stop` 返回 200 `{"ok":true,"case_id":…,"queued_stop":true}`，服务端在该 run 目录出现后立即写入 `control.json`（若出现前已结束则不再写）。
 
 ## 5. 执行器几何采集与授权 origin（`tapjury/web/**`，TJWeb）
 

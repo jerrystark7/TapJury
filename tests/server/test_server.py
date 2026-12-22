@@ -612,3 +612,55 @@ def test_max_steps_passed_to_spawn(env, monkeypatch) -> None:
     for bad in (0, 201, "5", True):
         status, data = _json(env, "POST", "/api/runs", {"plan": sample_plan_dict(), "max_steps": bad})
         assert status == 400 and data["code"] == "invalid_max_steps"
+
+
+def test_post_runs_idempotent_for_same_analysis_id(env, monkeypatch) -> None:
+    spawned: list[str] = []
+
+    def fake_spawn(config, plan_path, run_id, max_steps=None):
+        spawned.append(run_id)
+
+    monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
+    fake = _fake_planner(Plan.from_dict(sample_plan_dict()))
+    monkeypatch.setitem(sys.modules, "tapjury.core.planner", fake)
+    status, analysis = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/"})
+    assert status == 200
+    aid = analysis["analysis_id"]
+    status, first = _json(env, "POST", "/api/runs", {"analysis_id": aid})
+    assert status == 202 and first["run_id"]
+    status, second = _json(env, "POST", "/api/runs", {"analysis_id": aid})
+    assert status == 202
+    assert second["run_id"] == first["run_id"]
+    assert second.get("idempotent") is True
+    assert spawned == [first["run_id"]]
+    # After the run finishes, resubmitting still returns the same run.
+    run_dir = env.runs_dir / first["run_id"]
+    _write_json(
+        run_dir / "run.json",
+        {"schema_version": 1, "run_id": first["run_id"], "started_at": "2026-12-22T09:00:00Z", "finished_at": "2026-12-22T09:00:10Z", "status": "completed", "cases_planned": ["N-01"]},
+    )
+    status, third = _json(env, "POST", "/api/runs", {"analysis_id": aid})
+    assert status == 202 and third["run_id"] == first["run_id"] and third["status"] == "completed"
+    assert spawned == [first["run_id"]]
+
+
+def test_pending_run_stop_is_queued_until_run_dir_appears(env, monkeypatch) -> None:
+    monkeypatch.setattr(server_app, "spawn_plan_run", lambda *a, **k: None)
+    status, data = _json(env, "POST", "/api/runs", {"plan": sample_plan_dict()})
+    assert status == 202
+    run_id = data["run_id"]
+    status, stop = _json(env, "POST", f"/api/runs/{run_id}/stop", {"case_id": None})
+    assert status == 200 and stop.get("queued_stop") is True
+    # The spawned CLI creates its run dir shortly afterwards.
+    run_dir = env.runs_dir / run_id
+    _write_json(
+        run_dir / "run.json",
+        {"schema_version": 1, "run_id": run_id, "started_at": "2026-12-22T09:10:00Z", "finished_at": None, "status": "error", "cases_planned": ["N-01"]},
+    )
+    deadline = time.time() + 4
+    while time.time() < deadline and not (run_dir / "control.json").exists():
+        time.sleep(0.05)
+    control = json.loads((run_dir / "control.json").read_text(encoding="utf-8"))
+    assert control["action"] == "stop_all" and control["source"] == "web"
+    status, stop2 = _json(env, "POST", f"/api/runs/{run_id}/stop", {"case_id": "../x"})
+    assert status == 400
