@@ -56,7 +56,11 @@ Live geometry and authorized origins (docs/contracts-live.md section 5, T-015)
   ``window.open``) are detected with a browser-level
   ``Target.setAutoAttach`` and closed at creation before any request leaves
   the browser; the clicked link's out-of-scope href is recorded in
-  ``blocked_requests`` (T-020R R-01). The executor only drives the main page.
+  ``blocked_requests`` (T-020R R-01). New page targets are held with
+  ``waitForDebuggerOnStart=True`` so the close always happens before the
+  popup's first request (no timing race); ``open_app`` briefly suspends the
+  browser-level auto-attach while creating its own page. The executor only
+  drives the main page.
   A blocked top-level navigation returns ``ok=False`` with
   ``error="blocked out-of-scope navigation: <redacted url>"`` and a fresh
   observation. Blocked subresources leave ``app_state`` unchanged and are
@@ -582,18 +586,32 @@ class WebSession:
         # which also sees every server-side 3xx redirect hop. WebSockets are
         # not seen by Fetch and are governed by route_web_socket (T-020 U-09).
         context.route_web_socket(lambda _url: True, self._on_web_socket)
-        page: Page | None = context.pages[0] if context.pages else None
+        page = context.pages[0] if context.pages else context.new_page()
         self._setup_popup_guard(context)
-        if page is None:
-            self._creating_app_page = True
-            try:
-                page = context.new_page()
-            finally:
-                self._creating_app_page = False
         return page
 
+    def _send_browser_auto_attach(self, enabled: bool) -> None:
+        bcdp = self._browser_cdp
+        if bcdp is None:
+            return
+        params: dict[str, Any] = {
+            "autoAttach": bool(enabled),
+            "waitForDebuggerOnStart": bool(enabled),
+            "flatten": True,
+        }
+        if enabled:
+            try:
+                bcdp.send(
+                    "Target.setAutoAttach",
+                    {**params, "filter": [{"type": "page", "exclude": False}, {"exclude": True}]},
+                )
+                return
+            except Exception:
+                pass
+        bcdp.send("Target.setAutoAttach", params)
+
     def _setup_popup_guard(self, context: BrowserContext) -> None:
-        """Close new popup page targets at creation, before any request is sent."""
+        """Pause new popup page targets before start and close them immediately."""
         try:
             browser = context.browser
             if browser is None:
@@ -612,20 +630,9 @@ class WebSession:
             self._known_page_target_ids = known
             bcdp.on("Target.attachedToTarget", self._on_browser_target_attached)
             self._popup_guard_ready = False
-            auto_attach: dict[str, Any] = {
-                "autoAttach": True,
-                "waitForDebuggerOnStart": False,
-                "flatten": True,
-            }
-            try:
-                bcdp.send(
-                    "Target.setAutoAttach",
-                    {**auto_attach, "filter": [{"type": "page", "exclude": False}, {"exclude": True}]},
-                )
-            except Exception:
-                # Older CDP schemas without TargetFilter: attach broadly; the
-                # handler ignores everything except top-level page targets.
-                bcdp.send("Target.setAutoAttach", auto_attach)
+            # waitForDebuggerOnStart=True guarantees the popup cannot send any
+            # request before this handler closes it (no timing race).
+            self._send_browser_auto_attach(True)
             self._popup_guard_ready = True
         except WebExecutorError:
             raise
@@ -633,26 +640,16 @@ class WebSession:
             raise WebExecutorError(f"cannot enable popup guard: {_short(exc)}") from None
 
     def _on_browser_target_attached(self, params: Any) -> None:
-        """New page target (popup / new tab): record the attempt and close it at once.
-
-        `waitForDebuggerOnStart=False` still delivers `attachedToTarget` before
-        the popup sends its first request; closing here means zero network
-        traffic (including favicon) leaves the browser. Our own `open_app` page
-        is exempt via `_creating_app_page`.
-        """
-        if not isinstance(params, dict):
+        """New paused page target (popup / new tab): record it and close immediately."""
+        if not isinstance(params, dict) or not self._popup_guard_ready:
             return
         target_info = params.get("targetInfo") if isinstance(params.get("targetInfo"), dict) else {}
         if str(target_info.get("type") or "") != "page":
             return
+        if not params.get("waitingForDebugger"):
+            return  # existing pages re-attached after open_app's temporary toggle
         target_id = str(target_info.get("targetId") or "")
-        if self._creating_app_page:
-            if target_id:
-                self._known_page_target_ids.add(target_id)
-            return
-        if not self._popup_guard_ready or not target_id:
-            return
-        if target_id in self._known_page_target_ids:
+        if self._creating_app_page or not target_id or target_id in self._known_page_target_ids:
             return
         self._popup_events.append({"target_id": target_id})
         bcdp = self._browser_cdp
@@ -661,6 +658,18 @@ class WebSession:
                 bcdp.send("Target.closeTarget", {"targetId": target_id})
             except Exception:
                 pass
+
+    def _wait_for_popup_event(self, timeout_s: float = 0.5) -> None:
+        """Pump CDP events briefly so a popup target created by this action is seen."""
+        page = self._page
+        if page is None:
+            return
+        deadline = time.monotonic() + timeout_s
+        while len(self._popup_events) <= self._popup_mark and time.monotonic() < deadline:
+            try:
+                page.wait_for_timeout(10)
+            except PlaywrightError:
+                return
 
     def _ws_origin_allowed(self, url: str) -> bool:
         origin = _web_socket_origin(url)
@@ -1235,10 +1244,13 @@ class WebSession:
 
         if action.type == "click":
             hit = {"x": x, "y": y}
+            popup_hint = _popup_hint_from_info(info)
             try:
                 nav_before = self._nav_count
                 page.mouse.click(x, y)
                 self._settle(page, nav_before)
+                if popup_hint:
+                    self._wait_for_popup_event()
             except PlaywrightError as exc:
                 return ActionResult(
                     ok=False,
@@ -1249,7 +1261,7 @@ class WebSession:
             return self._finish_action(
                 step,
                 {"hit": hit, "element_box": box},
-                popup_hint=_popup_hint_from_info(info),
+                popup_hint=popup_hint,
             )
 
         if action.type == "fill":
@@ -1415,6 +1427,8 @@ class WebSession:
             nav_before = self._nav_count
             page.keyboard.press(key)
             self._settle(page, nav_before)
+            if popup_hint:
+                self._wait_for_popup_event()
         except PlaywrightError as exc:
             return ActionResult(
                 ok=False,
@@ -1493,10 +1507,19 @@ class WebSession:
         page: Page | None = None
         try:
             self._creating_app_page = True
+            self._popup_guard_ready = False
             try:
+                # New page targets are paused by the popup guard; briefly turn
+                # auto-attach off while creating our own app page, then restore.
+                self._send_browser_auto_attach(False)
                 page = context.new_page()
             finally:
                 self._creating_app_page = False
+                try:
+                    self._send_browser_auto_attach(True)
+                except Exception:
+                    pass
+                self._popup_guard_ready = True
             self._attach_page(page)
             page.goto(self._target.entry, wait_until="load", timeout=NAV_TIMEOUT_MS)
             self._wait_frames(page)
