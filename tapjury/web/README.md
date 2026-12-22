@@ -87,7 +87,9 @@
     只读检查当前 `document.activeElement` 的无障碍名/标签、当前 value（password /
     file 不读取 value）与元素框并调用 `match_irreversible`；命中返回
     `safety-blocked: <pattern> in <focused element>` + 新观察，不发送按键。
-    `Tab`、方向键、`Escape` 等其他按键不受限。
+    T-020 U-06：按键字符串按 `+` 分段，末段为 `Enter`/`NumpadEnter`/`Space`
+    即视为激活键（`Shift+Enter`、`Control+Enter`、`Alt+Space` 等同样检查）。
+    `Tab`、`Shift+Tab`、方向键、`Escape` 等其他按键不受限。
   - `fill` / `wait` / `open_app` / `close_app` / `done` / `blocked` 不在检查范围；
     普通目标（如“保存草稿”“新建笔记”“保存草稿副本”）不受影响。
 - **`case_id` 防御校验（§15.2）**：`WebExecutor.start_session` 与
@@ -112,15 +114,24 @@
 - **授权 origin 拦截**：允许集 = entry origin ∪ `<run_dir>/plan.json` 的
   `safety.allowed_origins`（缺失、损坏、非字符串项按空/跳过处理）；非回环
   http(s) 目标除非 plan 显式 `allow_remote=true` 否则一律拦截。
-  `context.route("**/*")` 放行允许 origin 与 `about:blank`、`data:`、`blob:`，
-  拦截其余 http(s)。因 Chromium 路由回调不触达服务端 3xx 的重定向目标，
-  允许的 http(s) 请求以 `route.fetch(max_redirects=0)` 检查 `Location`：
-  越界重定向目标在发出请求前被中止，允许的重定向交回浏览器继续。
-  - 顶层导航被拦：动作返回 `ok=False, error="blocked out-of-scope navigation:
-    <脱敏 URL>"` + 新 step 观察与截图；
-  - 子资源被拦：`app_state` 不变；脱敏后的 URL（≤5 条、同一动作不重复）写入
-    `ActionResult.meta["blocked_requests"]`；页面加载阶段的首个拦截在下一个
-    动作的 `meta` 中上报。
+  - **HTTP(S)（CDP Fetch）**：页面挂载后为该页创建 CDP 会话并
+    `Fetch.enable(requestStage="Request")`，拦截该页的每个请求与**每一跳服务端
+    3xx 重定向**；允许 origin 的请求 `Fetch.continueRequest` 正常放行（不改写
+    响应，保留本机地址空间/LNA 行为），越界 origin 以
+    `Fetch.failRequest("BlockedByClient")` 失败，对端不会收到请求。允许
+    `about:`、`data:`、`blob:`；其他非 http(s) scheme（`ftp:`、`file:`、
+    `chrome-extension:` 等）一律拦截。`service_workers="block"` 关闭 Service
+    Worker，避免其请求绕过页面级拦截。
+  - **WebSocket（`context.route_web_socket`）**：`ws://` 映射 `http://`、
+    `wss://` 映射 `https://` 后套用同一 allow-list 与回环/`allow_remote`
+    规则；允许的连接 `connect_to_server()` 正常建立，越界连接不连接服务端并以
+    code 1008 关闭，脱敏 URL 记入 `blocked_requests`。WebSocket 握手不经 HTTP
+    Fetch，若意外到达也按同一规则处理。
+  - 顶层导航（含重定向链末跳）被拦：动作返回 `ok=False,
+    error="blocked out-of-scope navigation: <脱敏 URL>"` + 新 step 观察与截图；
+  - 子资源/iframe/`fetch` 重定向被拦：`app_state` 不变；脱敏后的 URL
+    （≤5 条、同一动作不重复）写入 `ActionResult.meta["blocked_requests"]`；
+    页面加载阶段的首个拦截在下一个动作的 `meta` 中上报。
 - **实况页前端**：`web/live/{live.html,live.css,live.js}`（原生 HTML/CSS/JS，
   无外链、无构建、无 `Math.random` 伪造动画）。静态路由约定：
   `GET /live/<run_id>` → `live.html`；`GET /live/assets/live.css|live.js` →
@@ -138,13 +149,16 @@ uv run pytest tests/web -q                                 # 默认有界面真�
 TAPJURY_HEADLESS=1 uv run pytest tests/web -q              # 真实 Chrome 无头
 ```
 
-- `tests/web/test_web_executor.py`：17 个 `requires_chrome` 实机冒烟驱动真实
+- `tests/web/test_web_executor.py`：18 个 `requires_chrome` 实机冒烟驱动真实
   Chrome 访问本地 fixture 页面（无 Mock/dry-run）——观察文本/元素/截图、点击/
   填写/选择/按键、链接跳转、关闭-重开保留 `localStorage`、seed 流程、过期目标、
   两个并发会话隔离、8000 字截断与 1280x800 视口、停止与非法动作、入口不可达
   清理、不可逆目标阻断（click/select 目标、select 选项 value/label、Enter/
-  NumpadEnter/Space 聚焦危险控件与聚焦值）、几何 `viewport`/`hit`/`meta` 真值、
-  越界子资源/链接/重定向拦截与 `allowed_origins` 放行；其余为纯单元测试。
+  NumpadEnter/Space/Shift+Enter/Control+Enter 聚焦危险控件与聚焦值）、几何
+  `viewport`/`hit`/`meta` 真值、越界子资源/链接/重定向/fetch 302/多跳重定向
+  链拦截、`allowed_origins` 放行、越界 WebSocket 拦截与同源 WebSocket 放行；
+  其余为纯单元测试（含 CDP 请求守卫对 ftp/file/chrome-extension/ws/wss 与
+  about/data/blob 的判定、修饰键识别）。
 - `tests/web/test_live_page.py`：8 个真实 Chrome 实况页测试 + 2 个静态/helper
   单元测试（本地 `live_stub_server.py` 提供脚本化真实事件、SSE、停止端点与
   真实 PNG 截图）：3 人左大右双小布局、5 人平铺/聚焦/总览、手机主窗+缩略条、

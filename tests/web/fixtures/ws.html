@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WebSocket 样例</title>
+</head>
+<body>
+  <h1>WebSocket 样例</h1>
+  <p id="ws-status">ws:pending</p>
+  <button id="ws-again" type="button">重新连接</button>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const target = params.get('target') || '';
+    const statusEl = document.getElementById('ws-status');
+    let ws = null;
+    let failed = false;
+    function connect() {
+      if (!target) {
+        statusEl.textContent = 'ws:no-target';
+        return;
+      }
+      failed = false;
+      statusEl.textContent = 'ws:connecting';
+      try {
+        ws = new WebSocket(target);
+      } catch (err) {
+        statusEl.textContent = 'ws:error';
+        return;
+      }
+      ws.onopen = () => { statusEl.textContent = 'ws:open'; };
+      ws.onerror = () => { failed = true; statusEl.textContent = 'ws:error'; };
+      ws.onclose = () => {
+        if (statusEl.textContent !== 'ws:open') {
+          statusEl.textContent = failed ? 'ws:closed-after-error' : 'ws:closed';
+        }
+      };
+    }
+    document.getElementById('ws-again').addEventListener('click', connect);
+    connect();
+  </script>
+</body>
+</html>

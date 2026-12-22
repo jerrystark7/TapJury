@@ -40,10 +40,17 @@ Live geometry and authorized origins (docs/contracts-live.md section 5, T-015)
   invent a hit point.
 * Authorized origins: allowed = entry origin + ``plan.safety.allowed_origins``
   (read defensively from ``<run_dir>/plan.json``); non-loopback http(s) targets
-  are blocked unless the plan sets ``allow_remote=true``. ``context.route``
-  aborts disallowed http(s) requests; allowed requests are fetched with
-  redirects disabled so a server-side 3xx Location pointing outside the
-  allowed set is never contacted. about:blank / data: / blob: pass.
+  are blocked unless the plan sets ``allow_remote=true``. Every page attaches
+  a CDP session with ``Fetch.enable`` (request stage); every http(s) request
+  and every server-side 3xx redirect hop is paused there, so disallowed hops
+  are failed with ``BlockedByClient`` before any network contact while allowed
+  requests continue normally (no response body rewriting, so local address
+  space / WebSocket behaviour is preserved). ``about:`` / ``data:`` / ``blob:``
+  pass; other non-http(s) schemes are blocked. WebSockets are enforced with
+  ``context.route_web_socket`` against the same allow-list (allowed connects
+  to the server, disallowed is closed with code 1008 and recorded). Service
+  workers are disabled (``service_workers="block"``) so their requests cannot
+  bypass the page-level guard.
   A blocked top-level navigation returns ``ok=False`` with
   ``error="blocked out-of-scope navigation: <redacted url>"`` and a fresh
   observation. Blocked subresources leave ``app_state`` unchanged and are
@@ -56,9 +63,11 @@ and ``value`` are checked with ``tapjury.shared.safety.match_irreversible``
 (plus ``safety.extra_irreversible_patterns`` read from ``<run_dir>/plan.json``
 when present). For ``select`` the chosen option's ``value`` and visible
 ``label`` are also checked before selecting (T-009R N-01). For activating
-``press_key`` keys (``Enter``, ``NumpadEnter``, ``Space``) the current
+``press_key`` keys (``Enter``, ``NumpadEnter``, ``Space``, including modifier
+combinations such as ``Shift+Enter`` / ``Control+Enter``) the current
 ``document.activeElement``'s accessible name/label and current value are
-checked before the key is sent (T-009R N-02; other keys are unrestricted).
+checked before the key is sent (T-009R N-02, T-020 U-06; other keys such as
+``Tab`` / ``Escape`` / arrows are unrestricted).
 A match is not executed: ``act`` returns ``ok=False`` with
 ``error="safety-blocked: <pattern> in <element name|option label|focused element>"``
 and a fresh observation at the requested step (including its screenshot).
@@ -108,7 +117,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from playwright.sync_api import (
     BrowserContext,
@@ -380,6 +389,34 @@ def _is_loopback_origin(origin: str) -> bool:
         return False
 
 
+def _web_socket_origin(url: str) -> str | None:
+    """Map a ws:// / wss:// URL to the origin of its http(s) counterpart."""
+    try:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        if scheme not in ("ws", "wss") or not parts.hostname:
+            return None
+        mapped = "http" if scheme == "ws" else "https"
+        host = parts.hostname.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        port = parts.port
+    except ValueError:
+        return None
+    default = 80 if mapped == "http" else 443
+    if port is None or port == default:
+        return f"{mapped}://{host}"
+    return f"{mapped}://{host}:{port}"
+
+
+def _is_activating_key(key: str) -> bool:
+    """True for Enter / NumpadEnter / Space, including modifier combinations."""
+    if not isinstance(key, str) or not key:
+        return False
+    last = key.rsplit("+", 1)[-1].strip()
+    return last in _ACTIVATING_KEYS
+
+
 def _load_plan_safety(run_dir: Path) -> dict[str, Any]:
     """Read ``safety`` from ``<run_dir>/plan.json``; missing/broken -> ``{}``."""
     try:
@@ -469,6 +506,9 @@ class WebSession:
         self._blocked_navigations: list[str] = []
         self._reported_blocked = 0
         self._nav_block_mark = 0
+        self._ws_routes: list[Any] = []
+        self._cdp: Any = None
+        self._main_frame_id: str | None = None
         self._stop_event = threading.Event()
         self._closed = False  # close() was called
         self._app_closed = True  # no open app page yet
@@ -493,6 +533,7 @@ class WebSession:
             "locale": "zh-CN",
             "color_scheme": "light",
             "accept_downloads": False,
+            "service_workers": "block",
             "args": _launch_args(),
             "timeout": NAV_TIMEOUT_MS,
         }
@@ -509,20 +550,66 @@ class WebSession:
         self._context = context
         context.set_default_timeout(DEFAULT_TIMEOUT_MS)
         context.set_default_navigation_timeout(NAV_TIMEOUT_MS)
-        # Authorized-origin interception (contracts-live.md section 5): every
-        # http(s) request must target entry origin or plan.safety.allowed_origins.
-        context.route("**/*", self._on_route)
+        # Authorized-origin interception (contracts-live.md section 5): HTTP(S)
+        # requests are paused via the page CDP Fetch domain in _attach_page,
+        # which also sees every server-side 3xx redirect hop. WebSockets are
+        # not seen by Fetch and are governed by route_web_socket (T-020 U-09).
+        context.route_web_socket(lambda _url: True, self._on_web_socket)
         page = context.pages[0] if context.pages else context.new_page()
         return page
 
-    def _is_main_navigation(self, request: Any) -> bool:
+    def _ws_origin_allowed(self, url: str) -> bool:
+        origin = _web_socket_origin(url)
+        return bool(
+            origin is not None
+            and origin in self._allowed_origins
+            and (self._allow_remote or _is_loopback_origin(origin))
+        )
+
+    def _on_web_socket(self, ws_route: Any) -> None:
         try:
-            if not request.is_navigation_request():
+            url = str(ws_route.url)
+        except Exception:
+            url = ""
+        if self._ws_origin_allowed(url):
+            try:
+                server_route = ws_route.connect_to_server()
+                self._ws_routes.append(ws_route)
+                if server_route is not None:
+                    self._ws_routes.append(server_route)
+            except Exception:
+                try:
+                    ws_route.close()
+                except Exception:
+                    pass
+            return
+        self._record_blocked(url or "ws:<unknown>", navigation=False)
+        try:
+            ws_route.close(code=1008, reason="blocked out-of-scope websocket")
+        except Exception:
+            try:
+                ws_route.close()
+            except Exception:
+                pass
+
+    def _http_origin_allowed(self, url: str) -> bool:
+        origin = _origin_of(url)
+        return bool(
+            origin is not None
+            and origin in self._allowed_origins
+            and (self._allow_remote or _is_loopback_origin(origin))
+        )
+
+    def _is_main_frame_request(self, params: dict[str, Any]) -> bool:
+        try:
+            if str(params.get("resourceType") or "") != "Document":
                 return False
-            frame = request.frame
-            return frame.parent_frame is None
+            frame_id = params.get("frameId")
         except Exception:
             return False
+        if self._main_frame_id is not None:
+            return str(frame_id) == self._main_frame_id
+        return True
 
     def _record_blocked(self, url: str, *, navigation: bool) -> str:
         redacted = redact_text(url, self._redact_literals)
@@ -531,96 +618,71 @@ class WebSession:
             self._blocked_navigations.append(redacted)
         return redacted
 
-    def _on_route(self, route: Any, request: Any) -> None:
-        try:
-            url = str(request.url)
-        except Exception:
-            try:
-                route.continue_()
-            except Exception:
-                pass
-            return
-        lowered = url.lower()
-        if not (lowered.startswith("http://") or lowered.startswith("https://")):
-            # about:blank, data:, blob: and other non-network schemes pass.
-            try:
-                route.continue_()
-            except Exception:
-                pass
-            return
-        origin = _origin_of(url)
-        if (
-            origin is None
-            or origin not in self._allowed_origins
-            or (not self._allow_remote and not _is_loopback_origin(origin))
-        ):
-            self._record_blocked(url, navigation=self._is_main_navigation(request))
-            try:
-                route.abort("blockedbyclient")
-            except Exception:
-                pass
-            return
-        # Chromium's route interception does not call the handler for the
-        # target of a server-side 3xx redirect, so fetch allowed requests with
-        # redirects disabled and inspect Location ourselves. Disallowed
-        # redirect targets are never contacted.
-        try:
-            resource_type = str(request.resource_type)
-        except Exception:
-            resource_type = "other"
-        if resource_type in ("eventsource", "websocket"):
-            try:
-                route.continue_()
-            except Exception:
-                pass
+    def _cdp_continue(self, request_id: str) -> None:
+        cdp = self._cdp
+        if cdp is None:
             return
         try:
-            response = route.fetch(max_redirects=0)
-        except Exception:
-            try:
-                route.abort("failed")
-            except Exception:
-                pass
-            return
-        try:
-            status = int(response.status)
-        except Exception:
-            status = 0
-        if status in (301, 302, 303, 307, 308):
-            location = response.headers.get("location", "") or ""
-            if not location:
-                try:
-                    route.fulfill(response=response)
-                except Exception:
-                    pass
-                return
-            target = urljoin(url, location)
-            scheme = urlsplit(target).scheme.lower()
-            if scheme in ("data", "blob", "about"):
-                target_allowed = True
-            else:
-                target_origin = _origin_of(target)
-                target_allowed = (
-                    target_origin is not None
-                    and target_origin in self._allowed_origins
-                    and (self._allow_remote or _is_loopback_origin(target_origin))
-                )
-            if not target_allowed:
-                self._record_blocked(target, navigation=self._is_main_navigation(request))
-                try:
-                    route.abort("blockedbyclient")
-                except Exception:
-                    pass
-                return
-            try:
-                route.fulfill(response=response)
-            except Exception:
-                pass
-            return
-        try:
-            route.fulfill(response=response)
+            cdp.send("Fetch.continueRequest", {"requestId": request_id})
         except Exception:
             pass
+
+    def _cdp_fail(self, request_id: str) -> None:
+        cdp = self._cdp
+        if cdp is None:
+            return
+        try:
+            cdp.send(
+                "Fetch.failRequest",
+                {"requestId": request_id, "errorReason": "BlockedByClient"},
+            )
+        except Exception:
+            pass
+
+    def _on_cdp_request_paused(self, params: Any) -> None:
+        """CDP Fetch guard: every request and every 3xx redirect hop passes here."""
+        if not isinstance(params, dict):
+            return
+        request_id = str(params.get("requestId") or "")
+        if not request_id:
+            return
+        request = params.get("request") if isinstance(params.get("request"), dict) else {}
+        url = str(request.get("url") or "")
+        lowered = url.lower()
+        scheme = lowered.split(":", 1)[0] if ":" in lowered else ""
+        if scheme in ("about", "data", "blob"):
+            self._cdp_continue(request_id)
+            return
+        if scheme in ("ws", "wss"):
+            # WebSockets are normally governed by route_web_socket; keep the
+            # same allow-list here if a handshake ever reaches Fetch.
+            if self._ws_origin_allowed(url):
+                self._cdp_continue(request_id)
+            else:
+                self._record_blocked(url, navigation=False)
+                self._cdp_fail(request_id)
+            return
+        if scheme not in ("http", "https"):
+            # ftp:, file:, chrome-extension:, ... are never part of an
+            # authorized local test target.
+            self._record_blocked(url, navigation=False)
+            self._cdp_fail(request_id)
+            return
+        if self._http_origin_allowed(url):
+            self._cdp_continue(request_id)
+            return
+        self._record_blocked(url, navigation=self._is_main_frame_request(params))
+        self._cdp_fail(request_id)
+
+    def _detach_cdp(self) -> None:
+        cdp = self._cdp
+        self._cdp = None
+        self._main_frame_id = None
+        if cdp is not None:
+            try:
+                cdp.detach()
+            except Exception:
+                pass
 
     def _start(self, seed: dict[str, Any] | None) -> None:
         try:
@@ -648,12 +710,30 @@ class WebSession:
             ) from None
 
     def _attach_page(self, page: Page) -> None:
+        self._detach_cdp()
         self._page = page
         self._app_closed = False
         self._observed_elements = {}
         self._observed_boxes = {}
         self._nav_count = 0
         page.on("framenavigated", self._on_frame_navigated)
+        try:
+            cdp = page.context.new_cdp_session(page)
+            cdp.on("Fetch.requestPaused", self._on_cdp_request_paused)
+            cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+            main_frame_id = None
+            try:
+                tree = cdp.send("Page.getFrameTree")
+                frame = (tree.get("frameTree") or {}).get("frame") or {}
+                main_frame_id = str(frame.get("id")) if frame.get("id") else None
+            except Exception:
+                main_frame_id = None
+            self._cdp = cdp
+            self._main_frame_id = main_frame_id
+        except Exception as exc:
+            raise WebExecutorError(
+                f"cannot enable authorized-origin interception: {_short(exc)}"
+            ) from None
 
     def _on_frame_navigated(self, frame: Any) -> None:
         try:
@@ -724,6 +804,7 @@ class WebSession:
                 time.sleep(0.05)
 
     def _mark_page_gone(self) -> None:
+        self._detach_cdp()
         self._page = None
         self._app_closed = True
         self._observed_elements = {}
@@ -1064,7 +1145,7 @@ class WebSession:
                 meta={},
             )
         key = action.key or ""
-        if key in _ACTIVATING_KEYS:
+        if _is_activating_key(key):
             # N-02: activating keys (Enter / NumpadEnter / Space) must not
             # activate a focused irreversible control (e.g. Tab -> Enter).
             try:
@@ -1177,7 +1258,7 @@ class WebSession:
             self._attach_page(page)
             page.goto(self._target.entry, wait_until="load", timeout=NAV_TIMEOUT_MS)
             self._wait_frames(page)
-        except PlaywrightError as exc:
+        except (PlaywrightError, WebExecutorError) as exc:
             if page is not None:
                 try:
                     page.close()
@@ -1278,9 +1359,11 @@ class WebSession:
         self._context = None
         self._page = None
         self._playwright = None
+        self._detach_cdp()
         self._app_closed = True
         self._observed_elements = {}
         self._observed_boxes = {}
+        self._ws_routes = []
         if context is not None:
             try:
                 context.close()

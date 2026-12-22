@@ -1,6 +1,8 @@
 """Tiny local HTTP fixture server for real-Chrome executor tests (no external network)."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import struct
 import threading
 import zlib
@@ -18,7 +20,9 @@ _ROUTES = {
     "/geometry": "geometry.html",
     "/origin": "origin.html",
     "/second": "second.html",
+    "/ws": "ws.html",
 }
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _LONG_TEXT = "很长的可见文本。" * 1500  # 12000 chars
 
 
@@ -50,6 +54,9 @@ class _Handler(BaseHTTPRequestHandler):
         owner = getattr(self.server, "fixture", None)
         if owner is not None:
             owner.record("GET", self.path)
+        if path == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":
+            self._handle_websocket(owner, path)
+            return
 
         if path == "/redirect":
             target = (query.get("to") or [""])[0]
@@ -78,6 +85,33 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send_bytes((FIXTURES_DIR / name).read_bytes(), "text/html; charset=utf-8")
 
+    def _handle_websocket(self, owner: object, path: str) -> None:
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        accept = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        response = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        try:
+            self.connection.sendall(response.encode("ascii"))
+        except OSError:
+            return
+        self.close_connection = True
+        if owner is not None:
+            owner.record_ws(path)  # type: ignore[attr-defined]
+        try:
+            self.connection.settimeout(10.0)
+            while True:
+                data = self.connection.recv(1024)
+                if not data:
+                    break
+        except OSError:
+            pass
+
     def _send_bytes(self, body: bytes, content_type: str) -> None:
         self.send_response(200)
         self.send_header("Content-Type", content_type)
@@ -99,12 +133,21 @@ class FixtureServer:
         self.port = int(self._server.server_address[1])
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.requests: list[tuple[str, str]] = []
+        self.ws_connections: list[str] = []
         self._requests_lock = threading.Lock()
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     def record(self, method: str, raw_path: str) -> None:
         with self._requests_lock:
             self.requests.append((method, raw_path))
+
+    def record_ws(self, path: str) -> None:
+        with self._requests_lock:
+            self.ws_connections.append(path)
+
+    def ws_connection_count(self) -> int:
+        with self._requests_lock:
+            return len(self.ws_connections)
 
     def requested_paths(self) -> list[str]:
         with self._requests_lock:
