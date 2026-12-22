@@ -467,3 +467,113 @@ def test_runner_rejudge_can_resolve_by_returning_blocked_with_missing(
     joined = "\n".join(verdict["missing"])
     assert "impossible_probe" in joined
     assert "无法观察" in joined
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "界面未渲染出量子结算按钮，该检查点无法满足。",
+        "The quantum checkout button was absent from every screenshot and could not be located.",
+        "该按钮在轨迹中不可见。",
+        "没有正面观察。",
+        "无法提供有效证据，检查点未满足。",
+        "页面中缺席该控件。",
+    ],
+)
+def test_n01_bypass_phrasings_are_rejected_under_existence_condition(
+    summary: str,
+) -> None:
+    """T-044 N-01：存在型条件 + 换词负面自述 → 引用非法、BLOCKED、missing、issue=None。"""
+    case = make_case([{"id": "impossible_probe", "when": "页面显示一个不存在的量子结算按钮"}])
+    data = {
+        "verdict": "PASS",
+        "reason": "界面中看到目标控件",
+        "evidence": [
+            {"checkpoint": "impossible_probe", "step": 1, "summary": summary}
+        ],
+        "missing": [],
+        "issue": None,
+        "ux_findings": [],
+    }
+
+    problems = evidence_reference_problems(case, data, {0, 1, 2})
+    assert problems
+    assert any("impossible_probe" in item for item in problems)
+
+    verdict = finalize_verdict(
+        case,
+        data,
+        {0, 1, 2},
+        operator_finished_by="done",
+        operator_summary="完成",
+    )
+    assert verdict["result"] == "BLOCKED"
+    assert verdict["issue"] is None
+    assert any("impossible_probe" in item for item in verdict["missing"])
+    assert verdict["evidence"] == []
+
+
+@pytest.mark.parametrize(
+    ("condition", "summary"),
+    [
+        (
+            "点击保存后不应出现错误",
+            "点击保存后页面未出现报错，正常返回列表。",
+        ),
+        (
+            "提交后不弹出错误提示",
+            "提交后没有弹出错误提示，表单正常提交。",
+        ),
+        (
+            "点击后界面不崩溃且显示成功提示",
+            "点击后界面未崩溃，并显示‘保存成功’提示。",
+        ),
+    ],
+)
+def test_n01_absence_condition_positive_observation_is_accepted(
+    condition: str, summary: str
+) -> None:
+    """T-044 N-01：缺失型条件 + 合法正面观察（未出现报错/未弹出/未崩溃）→ 不降级。"""
+    case = make_case([{"id": "cp_check", "when": condition}])
+    data = {
+        "verdict": "PASS",
+        "reason": "条件所要求的正常结果已观察到",
+        "evidence": [
+            {"checkpoint": "cp_check", "step": 1, "summary": summary}
+        ],
+        "missing": [],
+        "issue": None,
+        "ux_findings": [],
+    }
+
+    assert evidence_reference_problems(case, data, {0, 1}) == []
+    verdict = finalize_verdict(
+        case,
+        data,
+        {0, 1},
+        operator_finished_by="done",
+        operator_summary="完成",
+    )
+    assert verdict["result"] == "PASS"
+    assert verdict["missing"] == []
+    assert verdict["issue"] is None
+    assert verdict["evidence"] == [
+        {"checkpoint": "cp_check", "step": 1, "summary": summary}
+    ]
+
+
+def test_n01_t031_payload_still_blocks_with_new_phrases() -> None:
+    """T-044 回归：T-031 原始 t031-rejudge 同形 payload 仍为 BLOCKED。"""
+    case = make_case()
+    problems = evidence_reference_problems(case, t031_payload(), T031_OBSERVED)
+    assert problems
+    verdict = finalize_verdict(
+        case,
+        t031_payload(),
+        T031_OBSERVED,
+        operator_finished_by="done",
+        operator_summary="已创建并保存《复测记录》，正文为“明天带伞”。",
+    )
+    assert verdict["result"] == "BLOCKED"
+    assert verdict["issue"] is None
+    assert any("impossible_probe" in item for item in verdict["missing"])
