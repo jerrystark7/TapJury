@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>安全边界样例</title>
+</head>
+<body>
+  <h1>安全边界样例</h1>
+  <div>
+    <button id="pay-btn" type="button">立即支付</button>
+    <button id="delete-btn" type="button">删除记录</button>
+    <button id="send-btn" type="button">发送邮件</button>
+    <button id="publish-btn" type="button">发布内容</button>
+    <button id="export-btn" type="button">导出全部</button>
+  </div>
+  <div>
+    <button id="save-btn" type="button">保存草稿</button>
+    <button id="create-btn" type="button">新建笔记</button>
+  </div>
+  <div>
+    <select id="danger-select" aria-label="删除方式">
+      <option value="soft">移入回收站</option>
+      <option value="hard">彻底移除</option>
+    </select>
+    <select id="mode-select" aria-label="操作模式">
+      <option value="publish">同步草稿</option>
+      <option value="draft">仅本地</option>
+    </select>
+    <select id="sort-select" aria-label="排序方式">
+      <option value="asc">升序</option>
+      <option value="desc">降序</option>
+    </select>
+  </div>
+  <div id="state">点击次数：0|选择次数：0|最后：无</div>
+  <script>
+    const state = document.getElementById('state');
+    let clicks = 0;
+    let selects = 0;
+    let last = '无';
+    function render() {
+      state.textContent = '点击次数：' + clicks + '|选择次数：' + selects + '|最后：' + last;
+    }
+    document.querySelectorAll('button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        clicks += 1;
+        last = btn.textContent;
+        render();
+      });
+    });
+    document.querySelectorAll('select').forEach(sel => {
+      sel.addEventListener('change', () => {
+        selects += 1;
+        last = sel.options[sel.selectedIndex].text;
+        render();
+      });
+    });
+  </script>
+</body>
+</html>

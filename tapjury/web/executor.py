@@ -17,6 +17,22 @@ Upstream review (2026-12-22)
   shares that browser's user profile and tabs. It cannot give every AI user
   an isolated Chrome profile without touching the owner's daily browser, and
   it also contains Browser Use cloud paths, so its daemon is not adopted.
+* Licences (verified online 2026-12-22): ``browser-use/jev-ultrafast`` is MIT
+  ("Copyright (c) 2026 Browser Use"); the reused ``snapshot.js`` notice and
+  full MIT text are kept in ``tapjury/web/snapshot.js`` and
+  ``tapjury/web/THIRD_PARTY_NOTICES.md``. ``browser-harness==0.1.13.1`` is
+  also MIT ("Copyright (c) 2026 Browser Use"); it is recorded for audit only
+  and is not vendored or used. ``playwright==1.66.1`` is Apache-2.0
+  (Microsoft Corporation).
+
+Safety boundary (docs/contracts.md section 15.1)
+------------------------------------------------
+Before ``click`` or ``select`` the latest observed target element's ``name``
+and ``value`` are checked with ``tapjury.shared.safety.match_irreversible``
+(plus ``safety.extra_irreversible_patterns`` read from ``<run_dir>/plan.json``
+when present). A match is not executed: ``act`` returns ``ok=False`` with
+``error="safety-blocked: <pattern> in <element name>"`` and a fresh observation
+at the requested step (including its screenshot).
 
 Implementation choice
 ---------------------
@@ -74,8 +90,9 @@ from playwright.sync_api import (
 )
 
 from tapjury.shared.executor import Action, ActionResult, Element, Observation
-from tapjury.shared.models import Case, Target, UserProfile
+from tapjury.shared.models import Case, Target, UserProfile, is_safe_identifier
 from tapjury.shared.paths import RunPaths, utc_now
+from tapjury.shared.safety import match_irreversible
 
 DEFAULT_MACOS_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 VIEWPORT_WIDTH = 1280
@@ -237,11 +254,43 @@ def _is_retryable_snapshot_error(exc: BaseException) -> bool:
     return any(hint in message for hint in _SNAPSHOT_RETRY_HINTS)
 
 
+def _load_extra_irreversible_patterns(run_dir: Path) -> tuple[str, ...]:
+    """Read ``safety.extra_irreversible_patterns`` from ``<run_dir>/plan.json``.
+
+    Missing file, malformed JSON or unexpected shapes fall back to an empty
+    tuple and never crash the executor (contracts.md section 15.1).
+    """
+    try:
+        data = json.loads((Path(run_dir) / "plan.json").read_text(encoding="utf-8"))
+    except Exception:
+        return ()
+    if not isinstance(data, dict):
+        return ()
+    safety = data.get("safety")
+    if not isinstance(safety, dict):
+        return ()
+    patterns = safety.get("extra_irreversible_patterns")
+    if not isinstance(patterns, list):
+        return ()
+    return tuple(
+        item.strip() for item in patterns if isinstance(item, str) and item.strip()
+    )
+
+
+def _validate_case_id(case_id: Any) -> str:
+    if not is_safe_identifier(case_id):
+        raise WebExecutorError(
+            f"unsafe case_id {case_id!r}: allowed letters, digits, '.', '_', '-', "
+            "must start with a letter or digit, no '..', max 64 chars"
+        )
+    return str(case_id)
+
+
 class WebSession:
     """One AI user's isolated real-Chrome session (implements shared Session)."""
 
     def __init__(self, *, run_dir: Path, target: Target, case_id: str) -> None:
-        self.case_id = str(case_id)
+        self.case_id = _validate_case_id(case_id)
         self._run_dir = Path(run_dir)
         self._paths = RunPaths(self._run_dir)
         self._target = target
@@ -252,7 +301,7 @@ class WebSession:
         self._page: Page | None = None
         self._context: BrowserContext | None = None
         self._playwright: Any = None
-        self._observed_ids: set[str] = set()
+        self._observed_elements: dict[str, Element] = {}
         self._nav_count = 0
 
     # ------------------------------------------------------------------ setup
@@ -312,7 +361,7 @@ class WebSession:
     def _attach_page(self, page: Page) -> None:
         self._page = page
         self._app_closed = False
-        self._observed_ids = set()
+        self._observed_elements = {}
         self._nav_count = 0
         page.on("framenavigated", self._on_frame_navigated)
 
@@ -387,7 +436,7 @@ class WebSession:
     def _mark_page_gone(self) -> None:
         self._page = None
         self._app_closed = True
-        self._observed_ids = set()
+        self._observed_elements = {}
         self._nav_count = 0
 
     def observe(self, step: int) -> Observation:
@@ -420,7 +469,7 @@ class WebSession:
                     value=str(item.get("value") or ""),
                 )
             )
-        self._observed_ids = {element.id for element in elements}
+        self._observed_elements = {element.id: element for element in elements}
         url = str(data.get("url") or "")
         if not url:
             try:
@@ -479,12 +528,28 @@ class WebSession:
         if page is None:
             return ActionResult(ok=False, observation=self._closed_observation(step), error="app is closed")
         target = action.target or ""
-        if target not in self._observed_ids:
+        element = self._observed_elements.get(target)
+        if element is None:
             return ActionResult(
                 ok=False,
                 observation=self.observe(step),
                 error=f"stale target: {target} is not in the latest observation",
             )
+        if action.type in ("click", "select"):
+            # Runtime irreversible-action guard (docs/contracts.md section 15.1):
+            # judged only from the latest real observation of this target.
+            extra_patterns = _load_extra_irreversible_patterns(self._run_dir)
+            matched = match_irreversible(
+                element.name,
+                element.value,
+                extra_patterns=extra_patterns,
+            )
+            if matched is not None:
+                return ActionResult(
+                    ok=False,
+                    observation=self.observe(step),
+                    error=f"safety-blocked: {matched} in {element.name}",
+                )
         try:
             info = self._resolve_target(page, target)
         except PlaywrightError as exc:
@@ -676,7 +741,7 @@ class WebSession:
                 pass
             self._page = None
         self._app_closed = True
-        self._observed_ids = set()
+        self._observed_elements = {}
         context = self._context
         if context is None:
             return ActionResult(
@@ -770,7 +835,7 @@ class WebSession:
         self._page = None
         self._playwright = None
         self._app_closed = True
-        self._observed_ids = set()
+        self._observed_elements = {}
         if context is not None:
             try:
                 context.close()
@@ -805,8 +870,11 @@ class WebExecutor:
         ``<run_dir>/browser/<case_id>/``. When the target uses
         ``seed_scheme="url-query-b64json"`` and the user carries a seed, the
         seed URL is opened first and the clean entry becomes step 0.
+        An unsafe ``case_id`` raises ``WebExecutorError`` before any profile
+        directory or browser resource is created.
         """
-        session = WebSession(run_dir=self.run_dir, target=self.target, case_id=case.case_id)
+        case_id = _validate_case_id(getattr(case, "case_id", None))
+        session = WebSession(run_dir=self.run_dir, target=self.target, case_id=case_id)
         seed = user.seed if self.target.seed_scheme == "url-query-b64json" else None
         try:
             session._start(seed)

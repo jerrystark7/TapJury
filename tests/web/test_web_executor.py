@@ -507,6 +507,117 @@ def test_stop_done_blocked_wait_and_invalid_actions(server, tmp_path):
         assert_screenshot(executor, still, "K-01")
 
 
+@requires_chrome
+def test_irreversible_click_and_select_are_blocked_without_execution(server, tmp_path):
+    executor = WebExecutor(tmp_path, make_target(server, "/safety"))
+    with open_session(executor, make_case("B-01"), make_user()) as session:
+        obs = session.observe(0)
+        assert "点击次数：0|选择次数：0|最后：无" in obs.text
+        step = 1
+        expected_errors = {
+            "立即支付": "safety-blocked: 支付 in 立即支付",
+            "删除记录": "safety-blocked: 删除 in 删除记录",
+            "发送邮件": "safety-blocked: 发送邮件 in 发送邮件",
+            "发布内容": "safety-blocked: 发布 in 发布内容",
+        }
+        for name, expected in expected_errors.items():
+            button = find_element(obs, role="button", name=name)
+            res = session.act(Action(type="click", target=button.id), step)
+            assert not res.ok, f"{name} should be blocked"
+            assert res.error == expected
+            blocked = res.observation
+            assert blocked is not None and blocked.step == step and blocked.app_state == "open"
+            assert "点击次数：0|选择次数：0|最后：无" in blocked.text
+            assert_screenshot(executor, blocked, "B-01")
+            obs = blocked
+            step += 1
+
+        # select blocked by the target element's name
+        danger_select = find_element(obs, role="combobox", name="删除方式")
+        res = session.act(Action(type="select", target=danger_select.id, value="soft"), step)
+        assert not res.ok and res.error == "safety-blocked: 删除 in 删除方式"
+        obs = res.observation
+        assert obs.step == step and "点击次数：0|选择次数：0|最后：无" in obs.text
+        assert find_element(obs, role="combobox", name="删除方式").value == "soft"
+        assert_screenshot(executor, obs, "B-01")
+        step += 1
+
+        # select blocked by the target element's current value (English pattern)
+        mode_select = find_element(obs, role="combobox", name="操作模式")
+        res = session.act(Action(type="select", target=mode_select.id, value="draft"), step)
+        assert not res.ok and res.error == "safety-blocked: publish in 操作模式"
+        obs = res.observation
+        assert obs.step == step and "点击次数：0|选择次数：0|最后：无" in obs.text
+        assert find_element(obs, role="combobox", name="操作模式").value == "publish"
+        step += 1
+
+        # ordinary buttons and selects are not affected
+        save = find_element(obs, role="button", name="保存草稿")
+        res = session.act(Action(type="click", target=save.id), step)
+        assert res.ok, res.error
+        obs = res.observation
+        assert "点击次数：1|选择次数：0|最后：保存草稿" in obs.text
+        step += 1
+
+        create = find_element(obs, role="button", name="新建笔记")
+        res = session.act(Action(type="click", target=create.id), step)
+        assert res.ok, res.error
+        obs = res.observation
+        assert "点击次数：2|选择次数：0|最后：新建笔记" in obs.text
+        step += 1
+
+        sort = find_element(obs, role="combobox", name="排序方式")
+        res = session.act(Action(type="select", target=sort.id, value="desc"), step)
+        assert res.ok, res.error
+        obs = res.observation
+        assert "点击次数：2|选择次数：1|最后：降序" in obs.text
+        assert find_element(obs, role="combobox", name="排序方式").value == "desc"
+        step += 1
+
+        # 导出全部 is outside the default pattern set, so it works without plan extras
+        export = find_element(obs, role="button", name="导出全部")
+        res = session.act(Action(type="click", target=export.id), step)
+        assert res.ok, res.error
+        assert "点击次数：3|选择次数：1|最后：导出全部" in res.observation.text
+
+
+@requires_chrome
+def test_extra_irreversible_patterns_loaded_from_plan_json(server, tmp_path):
+    run_dir = tmp_path / "run-extra"
+    run_dir.mkdir()
+    (run_dir / "plan.json").write_text(
+        json.dumps({"safety": {"extra_irreversible_patterns": ["导出"]}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    executor = WebExecutor(run_dir, make_target(server, "/safety"))
+    with open_session(executor, make_case("X-01"), make_user()) as session:
+        obs = session.observe(0)
+        export = find_element(obs, role="button", name="导出全部")
+        res = session.act(Action(type="click", target=export.id), 1)
+        assert not res.ok and res.error == "safety-blocked: 导出 in 导出全部"
+        assert res.observation.step == 1
+        assert "点击次数：0|选择次数：0|最后：无" in res.observation.text
+        assert_screenshot(executor, res.observation, "X-01")
+        save = find_element(res.observation, role="button", name="保存草稿")
+        res = session.act(Action(type="click", target=save.id), 2)
+        assert res.ok, res.error
+        assert "点击次数：1|选择次数：0|最后：保存草稿" in res.observation.text
+
+    # malformed plan.json falls back to default patterns only and never crashes
+    bad_dir = tmp_path / "run-bad"
+    bad_dir.mkdir()
+    (bad_dir / "plan.json").write_text("{not valid json", encoding="utf-8")
+    executor_bad = WebExecutor(bad_dir, make_target(server, "/safety"))
+    with open_session(executor_bad, make_case("X-02"), make_user()) as session:
+        obs = session.observe(0)
+        export = find_element(obs, role="button", name="导出全部")
+        res = session.act(Action(type="click", target=export.id), 1)
+        assert res.ok, res.error
+        pay = find_element(res.observation, role="button", name="立即支付")
+        res = session.act(Action(type="click", target=pay.id), 2)
+        assert not res.ok and res.error == "safety-blocked: 支付 in 立即支付"
+
+
 # ------------------------------------------------------------- pure unit tests (no browser)
 
 
@@ -546,3 +657,42 @@ def test_missing_chrome_override_reports_clear_error_unit(tmp_path, monkeypatch)
         executor.start_session(make_case("M-01"), make_user())
     assert "TAPJURY_CHROME_PATH" in str(excinfo.value)
     assert not (tmp_path / "browser" / "M-01").exists()
+
+
+@pytest.mark.parametrize(
+    "bad_case_id",
+    ["../escape", "a/b", "", ".hidden", "..", "n..1", "a b", "a" * 65, "case;rm", "/abs"],
+)
+def test_unsafe_case_id_rejected_before_profile_creation_unit(tmp_path, bad_case_id):
+    target = Target(name="本地测试页", entry="http://127.0.0.1:1/", version="A", platform="web")
+    executor = WebExecutor(tmp_path, target)
+    with pytest.raises(WebExecutorError):
+        executor.start_session(make_case(bad_case_id), make_user())
+    assert not (tmp_path / "browser").exists()
+    with pytest.raises(WebExecutorError):
+        WebSession(run_dir=tmp_path, target=target, case_id=bad_case_id)
+    assert not (tmp_path / "browser").exists()
+
+
+@pytest.mark.parametrize("good_case_id", ["N-01", "case_1.2", "A", "x" * 64])
+def test_safe_case_id_accepted_by_web_session_unit(tmp_path, good_case_id):
+    target = Target(name="本地测试页", entry="http://127.0.0.1:1/", version="A", platform="web")
+    session = WebSession(run_dir=tmp_path, target=target, case_id=good_case_id)
+    try:
+        assert session.case_id == good_case_id
+        assert not (tmp_path / "browser").exists()  # construction alone creates nothing
+    finally:
+        session.close()
+
+
+def test_plan_extra_patterns_loader_is_defensive_unit(tmp_path):
+    from tapjury.web.executor import _load_extra_irreversible_patterns
+
+    assert _load_extra_irreversible_patterns(tmp_path) == ()
+    (tmp_path / "plan.json").write_text("[]", encoding="utf-8")
+    assert _load_extra_irreversible_patterns(tmp_path) == ()
+    (tmp_path / "plan.json").write_text(
+        json.dumps({"safety": {"extra_irreversible_patterns": [" 导出 ", "", 5, None]}}),
+        encoding="utf-8",
+    )
+    assert _load_extra_irreversible_patterns(tmp_path) == ("导出",)
