@@ -1,0 +1,501 @@
+from __future__ import annotations
+
+import http.client
+import json
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+from tapjury.server import app as server_app
+from tapjury.server import ServerConfig, create_server, serve_main
+from tapjury.shared.live import LiveJournal
+from tapjury.shared.models import Plan
+
+
+def sample_plan_dict() -> dict:
+    return {
+        "schema_version": 1,
+        "plan_id": "server-demo",
+        "target": {
+            "name": "本地笔记",
+            "entry": "http://127.0.0.1:8765/",
+            "version": "B",
+            "platform": "web",
+            "environment": "local",
+            "seed_scheme": "url-query-b64json",
+        },
+        "users": [
+            {"user_id": "U1", "name": "新手", "persona": "谨慎，先读提示", "seed": {"notes": []}},
+        ],
+        "cases": [
+            {
+                "case_id": "N-01",
+                "title": "创建中文笔记",
+                "feature": "保存与再次阅读",
+                "priority": "P1",
+                "scope": "must",
+                "user_id": "U1",
+                "goal": "留一条中文笔记，再回来读读你写的清单。",
+                "preconditions": "个人测试空间可写",
+                "acceptance": {
+                    "pass_when": "再次进入同一条，标题与正文可读",
+                    "fail_when": "正文被截断、乱码或为空",
+                    "blocked_when": "没有再次阅读的画面",
+                },
+                "evidence_required": [{"id": "reread_view", "when": "再次进入同一条笔记的正文画面"}],
+            }
+        ],
+        "safety": {"environment": "local", "allow_irreversible": False, "redact": []},
+    }
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _make_run(
+    runs_dir: Path,
+    run_id: str,
+    *,
+    status: str = "completed",
+    finished: bool = True,
+    events: int = 3,
+    with_live: bool = True,
+    report: dict | None = None,
+    retest_of: dict | None = None,
+    started_at: str = "2026-12-22T03:00:00Z",
+    with_report: bool = True,
+) -> Path:
+    run_dir = runs_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "plan_id": "server-demo",
+        "tapjury_version": "0.1.0",
+        "product": {"name": "本地笔记", "version": "B", "platform": "web", "entry": "http://127.0.0.1:8765/", "environment": "local"},
+        "started_at": started_at,
+        "finished_at": "2026-12-22T03:01:00Z" if finished else None,
+        "status": status,
+        "stop_reason": None,
+        "retest_of": retest_of,
+        "cases_planned": ["N-01"],
+        "cases_run": ["N-01"],
+    }
+    _write_json(run_dir / "run.json", meta)
+    _write_json(run_dir / "plan.json", sample_plan_dict())
+    (run_dir / "evidence" / "N-01").mkdir(parents=True, exist_ok=True)
+    (run_dir / "evidence" / "N-01" / "step-0000.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    if with_live:
+        journal = LiveJournal(run_dir, run_id)
+        for index in range(events):
+            journal.emit("status" if index else "run_started", case_id=None if index == 0 else "N-01", data={"n": index})
+        journal.close()
+    if with_report:
+        report_data = report or {
+            "schema_version": 1,
+            "run_id": run_id,
+            "counts": {"must_total": 1, "attempted": 1, "conclusive": 1, "pass": 1, "fail": 0, "blocked": 0, "not_run": 0},
+            "issues": [{"id": "I-01", "title": "示例问题"}],
+            "ux_findings": [{"id": "U-01", "title": "示例体验观察"}],
+            "comparison": [],
+        }
+        _write_json(run_dir / "report.json", report_data)
+    return run_dir
+
+
+@pytest.fixture()
+def env(tmp_path: Path):
+    web_dir = tmp_path / "web"
+    (web_dir / "site").mkdir(parents=True)
+    (web_dir / "live" / "assets").mkdir(parents=True)
+    (web_dir / "report" / "assets").mkdir(parents=True)
+    (web_dir / "assets" / "brand").mkdir(parents=True)
+    (web_dir / "site" / "index.html").write_text("<!doctype html><title>TapJury</title>site", encoding="utf-8")
+    (web_dir / "live" / "live.html").write_text("<!doctype html><title>live</title>", encoding="utf-8")
+    (web_dir / "report" / "report.html").write_text("<!doctype html><title>report</title>", encoding="utf-8")
+    (web_dir / "assets" / "tokens.css").write_text(":root{--bg:#F8F8F4}", encoding="utf-8")
+    (web_dir / "assets" / "brand" / "favicon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+    (web_dir / "live" / "assets" / "live.js").write_text("// live", encoding="utf-8")
+    (web_dir / "report" / "assets" / "report.js").write_text("// report", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("top-secret", encoding="utf-8")
+
+    runs_dir = tmp_path / "runs"
+    completed = _make_run(runs_dir, "r-20261222T030000Z-aaaa", started_at="2026-12-22T03:00:00Z")
+    running = _make_run(
+        runs_dir, "r-20261222T040000Z-bbbb", status="error", finished=False, events=1, with_report=False, started_at="2026-12-22T04:00:00Z"
+    )
+    old = _make_run(
+        runs_dir, "r-20261222T010000Z-cccc", with_live=False, started_at="2026-12-22T01:00:00Z", report={"schema_version": 1, "run_id": "r-20261222T010000Z-cccc", "counts": {"must_total": 1}, "issues": [], "ux_findings": [], "comparison": []}
+    )
+    (completed / "browser" / "N-01").mkdir(parents=True)
+    (completed / "browser" / "N-01" / "secret.txt").write_text("profile", encoding="utf-8")
+    replay_dir = tmp_path / "replay"
+    _make_run(replay_dir.parent, "replay-demo", started_at="2026-12-22T02:00:00Z")
+    # move into replay_dir layout: replay dir itself is the run dir
+    replay_dir.mkdir(parents=True, exist_ok=True)
+    src = tmp_path / "replay-demo"
+    for item in src.iterdir():
+        item.rename(replay_dir / item.name)
+    src.rmdir()
+    _write_json(replay_dir / "run.json", {**json.loads((replay_dir / "run.json").read_text()), "run_id": "replay-demo"})
+
+    config = ServerConfig(
+        host="127.0.0.1",
+        port=0,
+        runs_dir=runs_dir,
+        allow_remote=False,
+        replay_dir=replay_dir,
+        web_dir=web_dir,
+    )
+    srv = create_server(config)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        yield types.SimpleNamespace(
+            base=base,
+            config=config,
+            server=srv,
+            completed=completed,
+            running=running,
+            old=old,
+            replay=replay_dir,
+            runs_dir=runs_dir,
+            web_dir=web_dir,
+            tmp=tmp_path,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def _request(env, method: str, path: str, body: dict | None = None, headers: dict[str, str] | None = None):
+    split = urlsplit(env.base)
+    conn = http.client.HTTPConnection(split.hostname, split.port, timeout=15)
+    try:
+        payload = None
+        request_headers = dict(headers or {})
+        if body is not None:
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=payload, headers=request_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, dict(response.getheaders()), raw
+    finally:
+        conn.close()
+
+
+def _json(env, method: str, path: str, body: dict | None = None):
+    status, _headers, raw = _request(env, method, path, body)
+    return status, json.loads(raw.decode("utf-8"))
+
+
+def test_health_and_host_guard(env) -> None:
+    status, data = _json(env, "GET", "/api/health")
+    assert status == 200 and data["ok"] is True
+    assert data["allow_remote"] is False
+    status, _headers, _raw = _request(env, "GET", "/api/health", headers={"Host": "evil.example"})
+    assert status == 403
+    status, _headers, _raw = _request(env, "POST", "/api/runs", {"plan": sample_plan_dict()}, headers={"Host": "evil.example"})
+    assert status == 403
+
+
+def test_static_pages_assets_and_traversal(env) -> None:
+    status, headers, raw = _request(env, "GET", "/")
+    assert status == 200 and b"site" in raw and "text/html" in headers["Content-Type"]
+    status, _headers, raw = _request(env, "GET", "/live/r-20261222T030000Z-aaaa")
+    assert status == 200 and b"live" in raw
+    status, _headers, raw = _request(env, "GET", "/report/r-20261222T030000Z-aaaa")
+    assert status == 200 and b"report" in raw
+    status, headers, _raw = _request(env, "GET", "/assets/tokens.css")
+    assert status == 200 and "text/css" in headers["Content-Type"]
+    status, headers, _raw = _request(env, "GET", "/favicon.ico")
+    assert status == 200 and headers["Content-Type"] == "image/svg+xml"
+    status, _headers, raw = _request(env, "GET", "/live/assets/live.js")
+    assert status == 200 and b"live" in raw
+    for bad in [
+        "/assets/..%2f..%2fsecret.txt",
+        "/assets/%2e%2e/secret.txt",
+        "/live/..%2fsecret",
+        "/report/bad..id",
+        "/assets/missing.css",
+    ]:
+        status, _headers, _raw = _request(env, "GET", bad)
+        assert status == 404, bad
+
+
+def test_runs_listing_and_detail(env) -> None:
+    status, data = _json(env, "GET", "/api/runs")
+    assert status == 200
+    runs = {item["run_id"]: item for item in data["runs"]}
+    assert runs["r-20261222T030000Z-aaaa"]["status"] == "completed"
+    assert runs["r-20261222T030000Z-aaaa"]["source"] == "run"
+    assert runs["r-20261222T030000Z-aaaa"]["has_live"] is True
+    assert runs["r-20261222T030000Z-aaaa"]["must_total"] == 1
+    assert runs["r-20261222T040000Z-bbbb"]["status"] == "running"
+    assert runs["r-20261222T040000Z-bbbb"]["has_report"] is False
+    assert runs["replay-demo"]["source"] == "replay"
+    assert data["runs"][0]["started_at"] >= data["runs"][-1]["started_at"]
+
+    status, detail = _json(env, "GET", "/api/runs/r-20261222T030000Z-aaaa")
+    assert status == 200 and detail["status"] == "completed" and detail["pending"] is False
+    assert detail["live"] == {"available": True, "last_seq": 3}
+    assert detail["report_available"] is True
+    assert detail["counts"]["must_total"] == 1
+    status, detail = _json(env, "GET", "/api/runs/r-20261222T040000Z-bbbb")
+    assert status == 200 and detail["status"] == "running"
+    status, detail = _json(env, "GET", "/api/runs/replay-demo")
+    assert status == 200 and detail["source"] == "replay"
+    status, _data = _json(env, "GET", "/api/runs/unknown-run")
+    assert status == 404
+
+
+def test_run_files_allowlist(env) -> None:
+    status, _headers, raw = _request(env, "GET", "/runs/r-20261222T030000Z-aaaa/report.json")
+    assert status == 200 and json.loads(raw)["run_id"]
+    status, headers, raw = _request(env, "GET", "/runs/r-20261222T030000Z-aaaa/evidence/N-01/step-0000.png")
+    assert status == 200 and headers["Content-Type"] == "image/png" and raw.startswith(b"\x89PNG")
+    status, _headers, _raw = _request(env, "GET", "/runs/r-20261222T030000Z-aaaa/run.json")
+    assert status == 200
+    for bad in [
+        "/runs/r-20261222T030000Z-aaaa/browser/N-01/secret.txt",
+        "/runs/r-20261222T030000Z-aaaa/evidence/..%2f..%2frun.json",
+        "/runs/r-20261222T030000Z-aaaa/missing.txt",
+        "/runs/unknown/run.json",
+    ]:
+        status, _headers, _raw = _request(env, "GET", bad)
+        assert status == 404, bad
+
+
+def test_sse_replays_and_closes(env) -> None:
+    status, headers, raw = _request(env, "GET", "/api/runs/r-20261222T030000Z-aaaa/events?since=0")
+    assert status == 200 and "text/event-stream" in headers["Content-Type"]
+    text = raw.decode("utf-8")
+    assert "id: 1\n" in text and "id: 2\n" in text and "id: 3\n" in text
+    assert "event: live\n" in text
+    assert "event: closed\n" in text and '"last_seq": 3' in text
+    status, _headers, raw = _request(env, "GET", "/api/runs/r-20261222T030000Z-aaaa/events?since=2")
+    text = raw.decode("utf-8")
+    assert "id: 2\n" not in text and "id: 3\n" in text
+    status, _headers, raw = _request(env, "GET", "/api/runs/r-20261222T030000Z-aaaa/events?since=x")
+    assert status == 400
+
+
+def test_sse_unavailable_for_old_run_and_404(env) -> None:
+    status, _headers, raw = _request(env, "GET", "/api/runs/r-20261222T010000Z-cccc/events?since=0")
+    assert status == 200
+    text = raw.decode("utf-8")
+    assert "event: unavailable\n" in text
+    status, _data = _json(env, "GET", "/api/runs/nope/events")
+    assert status == 404
+
+
+def test_post_runs_starts_pending_and_spawns(env, monkeypatch) -> None:
+    spawned: list[tuple[Path, str]] = []
+
+    def fake_spawn(config, plan_path, run_id):
+        spawned.append((Path(plan_path), run_id))
+
+    monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
+    status, data = _json(env, "POST", "/api/runs", {"plan": sample_plan_dict()})
+    assert status == 202
+    run_id = data["run_id"]
+    assert data["status"] == "queued"
+    assert data["live_url"] == f"/live/{run_id}"
+    assert data["report_url"] == f"/report/{run_id}"
+    assert spawned and spawned[0][1] == run_id and spawned[0][0].is_file()
+    status, detail = _json(env, "GET", f"/api/runs/{run_id}")
+    assert status == 200 and detail["status"] == "queued" and detail["pending"] is True
+    status, listing = _json(env, "GET", "/api/runs")
+    assert any(item["run_id"] == run_id and item["status"] == "queued" for item in listing["runs"])
+
+    # Runner starts writing artifacts: detail switches to running, then completed.
+    run_dir = env.runs_dir / run_id
+    _write_json(
+        run_dir / "run.json",
+        {"schema_version": 1, "run_id": run_id, "started_at": "2026-12-22T05:00:00Z", "finished_at": None, "status": "error", "product": {"name": "本地笔记"}, "cases_planned": ["N-01"]},
+    )
+    journal = LiveJournal(run_dir, run_id)
+    journal.emit("run_started", data={"must_total": 1})
+    journal.close()
+    status, detail = _json(env, "GET", f"/api/runs/{run_id}")
+    assert detail["status"] == "running" and detail["pending"] is False
+    assert detail["live"] == {"available": True, "last_seq": 1}
+    _write_json(
+        run_dir / "run.json",
+        {"schema_version": 1, "run_id": run_id, "started_at": "2026-12-22T05:00:00Z", "finished_at": "2026-12-22T05:00:10Z", "status": "completed", "product": {"name": "本地笔记"}, "cases_planned": ["N-01"]},
+    )
+    status, detail = _json(env, "GET", f"/api/runs/{run_id}")
+    assert detail["status"] == "completed"
+
+
+def test_post_runs_rejects_invalid_plans(env, monkeypatch) -> None:
+    monkeypatch.setattr(server_app, "spawn_plan_run", lambda *a, **k: None)
+    bad = sample_plan_dict()
+    bad["cases"] = []
+    status, data = _json(env, "POST", "/api/runs", {"plan": bad})
+    assert status == 400 and data["code"] == "invalid_plan"
+    remote = sample_plan_dict()
+    remote["target"]["entry"] = "https://example.com/"
+    status, data = _json(env, "POST", "/api/runs", {"plan": remote})
+    assert status == 400 and data["code"] == "invalid_plan"
+    desktop = sample_plan_dict()
+    desktop["target"]["platform"] = "desktop"
+    status, data = _json(env, "POST", "/api/runs", {"plan": desktop})
+    assert status == 400 and data["code"] == "platform_not_supported"
+    status, data = _json(env, "POST", "/api/runs", {})
+    assert status == 400 and data["code"] == "invalid_request"
+
+
+def _fake_planner(plan: Plan | None = None, *, blocked: str | None = None, error: str | None = None):
+    module = types.ModuleType("tapjury.core.planner")
+
+    class PlannerError(Exception):
+        pass
+
+    class PlannerBlocked(Exception):
+        pass
+
+    calls: list[dict] = []
+
+    def auto_plan(url, *, user_count=3, include=None, exclude=None, allow_remote=False):
+        calls.append({"url": url, "user_count": user_count, "include": include, "exclude": exclude, "allow_remote": allow_remote})
+        if blocked:
+            raise PlannerBlocked(blocked)
+        if error:
+            raise PlannerError(error)
+        return plan
+
+    module.PlannerError = PlannerError  # type: ignore[attr-defined]
+    module.PlannerBlocked = PlannerBlocked  # type: ignore[attr-defined]
+    module.auto_plan = auto_plan  # type: ignore[attr-defined]
+    module._calls = calls  # type: ignore[attr-defined]
+    return module
+
+
+def test_post_analyze_validation_and_success(env, monkeypatch) -> None:
+    status, data = _json(env, "POST", "/api/analyze", {})
+    assert status == 400 and data["code"] == "invalid_url"
+    status, data = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/", "app": "textedit"})
+    assert status == 400 and data["code"] == "app_not_supported"
+    status, data = _json(env, "POST", "/api/analyze", {"url": "https://example.com/"})
+    assert status == 403 and data["code"] == "remote_not_allowed"
+    status, data = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/", "user_count": 6})
+    assert status == 400 and data["code"] == "invalid_user_count"
+    status, data = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/", "include": "oops"})
+    assert status == 400 and data["code"] == "invalid_include"
+
+    plan = Plan.from_dict(sample_plan_dict())
+    fake = _fake_planner(plan)
+    monkeypatch.setitem(sys.modules, "tapjury.core.planner", fake)
+    status, data = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/", "user_count": 2, "exclude": ["搜索"]})
+    assert status == 200
+    assert fake._calls[-1] == {"url": "http://127.0.0.1:8765/", "user_count": 2, "include": None, "exclude": ["搜索"], "allow_remote": False}
+    assert data["analysis_id"].startswith("an-")
+    assert data["preview"]["cases"][0]["case_id"] == "N-01"
+    assert data["preview"]["users"][0]["user_id"] == "U1"
+    assert (env.config.analyses_dir / f"{data['analysis_id']}.json").is_file()
+    monkeypatch.setattr(server_app, "spawn_plan_run", lambda *a, **k: None)
+    status, run = _json(env, "POST", "/api/runs", {"analysis_id": data["analysis_id"]})
+    assert status == 202 and run["run_id"].startswith("r-")
+
+    monkeypatch.setitem(sys.modules, "tapjury.core.planner", _fake_planner(blocked="模型不可用：未配置"))
+    status, data = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/"})
+    assert status == 503 and data["code"] == "planner_blocked"
+    monkeypatch.setitem(sys.modules, "tapjury.core.planner", _fake_planner(error="无法生成合法计划"))
+    status, data = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/"})
+    assert status == 422 and data["code"] == "planner_error"
+
+    monkeypatch.setitem(sys.modules, "tapjury.core.planner", None)
+    status, data = _json(env, "POST", "/api/analyze", {"url": "http://127.0.0.1:8765/"})
+    assert status == 501 and data["code"] == "planner_unavailable"
+
+
+def test_stop_handle_retest_and_retests(env, monkeypatch) -> None:
+    rid = "r-20261222T030000Z-aaaa"
+    status, data = _json(env, "POST", f"/api/runs/{rid}/stop", {"case_id": None})
+    assert status == 200 and data == {"ok": True, "case_id": None}
+    control = json.loads((env.completed / "control.json").read_text(encoding="utf-8"))
+    assert control["action"] == "stop_all" and control["case_id"] is None and control["source"] == "web"
+    status, data = _json(env, "POST", f"/api/runs/{rid}/stop", {"case_id": "N-01"})
+    assert status == 200
+    control = json.loads((env.completed / "control.json").read_text(encoding="utf-8"))
+    assert control["action"] == "stop_case" and control["case_id"] == "N-01"
+    status, data = _json(env, "POST", f"/api/runs/{rid}/stop", {"case_id": "../x"})
+    assert status == 400
+    status, data = _json(env, "POST", "/api/runs/replay-demo/stop", {"case_id": None})
+    assert status == 404
+
+    rebuilt: list[Path] = []
+    monkeypatch.setattr(server_app, "rebuild_report", lambda run_dir: rebuilt.append(Path(run_dir)) or {})
+    status, data = _json(env, "POST", f"/api/runs/{rid}/handle", {"issue_id": "I-01", "handled": True})
+    assert status == 200 and data == {"ok": True, "issue_id": "I-01", "handled": True}
+    handled = json.loads((env.completed / "handled.json").read_text(encoding="utf-8"))
+    assert handled["I-01"]["handled"] is True and handled["I-01"]["updated_at"]
+    assert rebuilt and rebuilt[-1] == env.completed
+    status, data = _json(env, "POST", f"/api/runs/{rid}/handle", {"issue_id": "U-01", "handled": False})
+    assert status == 200
+    status, data = _json(env, "POST", f"/api/runs/{rid}/handle", {"issue_id": "I-99", "handled": True})
+    assert status == 400 and data["code"] == "unknown_issue"
+    status, data = _json(env, "POST", f"/api/runs/{rid}/handle", {"issue_id": "bad", "handled": True})
+    assert status == 400
+
+    spawned: list[dict] = []
+
+    def fake_retest(config, original_dir, case_id, target_version, entry, run_id):
+        spawned.append({"original_dir": Path(original_dir), "case_id": case_id, "target_version": target_version, "entry": entry, "run_id": run_id})
+
+    monkeypatch.setattr(server_app, "spawn_retest_run", fake_retest)
+    status, data = _json(env, "POST", f"/api/runs/{rid}/retest", {"case_id": "N-01", "target_version": "C"})
+    assert status == 202
+    assert data["original_run_id"] == rid and data["run_id"].startswith("r-")
+    assert spawned and spawned[0]["case_id"] == "N-01" and spawned[0]["target_version"] == "C" and spawned[0]["entry"] is None
+    assert spawned[0]["original_dir"] == env.completed
+    status, detail = _json(env, "GET", f"/api/runs/{data['run_id']}")
+    assert status == 200 and detail["status"] == "queued"
+    status, data = _json(env, "POST", f"/api/runs/{rid}/retest", {"case_id": "N-99", "target_version": "C"})
+    assert status == 400 and data["code"] == "unknown_case"
+    status, data = _json(env, "POST", "/api/runs/replay-demo/retest", {"case_id": "N-01", "target_version": "C"})
+    assert status == 400 and data["code"] == "replay_not_retestable"
+    _make_run(env.runs_dir, "r-20261222T060000Z-dddd", with_report=False, with_live=False)
+    status, data = _json(env, "POST", "/api/runs/r-20261222T060000Z-dddd/retest", {"case_id": "N-01", "target_version": "C"})
+    assert status == 409 and data["code"] == "report_not_ready"
+
+    _make_run(
+        env.runs_dir,
+        "r-20261222T070000Z-eeee",
+        with_live=False,
+        retest_of={"run_id": rid, "case_ids": ["N-01"], "target_version_from": "B"},
+        started_at="2026-12-22T07:00:00Z",
+    )
+    status, data = _json(env, "GET", f"/api/runs/{rid}/retests")
+    assert status == 200 and len(data["retests"]) == 1
+    assert data["retests"][0]["run_id"] == "r-20261222T070000Z-eeee"
+
+
+def test_report_endpoint_and_capabilities(env) -> None:
+    rid = "r-20261222T030000Z-aaaa"
+    status, _headers, raw = _request(env, "GET", f"/api/runs/{rid}/report")
+    assert status == 200 and json.loads(raw)["run_id"] == rid
+    status, data = _json(env, "GET", "/api/runs/r-20261222T040000Z-bbbb/report")
+    assert status == 404 and data["code"] == "report_not_ready"
+    status, data = _json(env, "GET", "/api/apps/capabilities")
+    assert status == 200
+    for key in ("desktop", "android", "ios"):
+        assert {"status", "via", "reason", "recovery"} <= set(data[key])
+
+
+def test_serve_main_rejects_non_loopback_host() -> None:
+    assert serve_main(["--host", "0.0.0.0"]) == 3
+    with pytest.raises(ValueError):
+        create_server(ServerConfig(host="0.0.0.0"))
+    assert serve_main(["--port", "not-a-port"]) == 3
