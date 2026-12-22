@@ -45,6 +45,7 @@ ANTHROPIC_VERSION = "2023-06-01"
 TEST_CONNECTION_TIMEOUT = 10.0
 TEST_CONNECTION_MAX_TIMEOUT = 10.0
 MAX_ERROR_SNIPPET = 200
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # V-11: bounded probe response read (2 MiB)
 
 CONNECTION_STATUSES = (
     "connected",
@@ -403,6 +404,26 @@ def _response_status(response: Any) -> int | None:
     return status
 
 
+def _read_response_body(response: Any, limit: int) -> tuple[bytes, bool]:
+    """Read at most ``limit + 1`` bytes; return (body, too_large)."""
+    try:
+        raw = response.read(limit + 1)
+    except TypeError:
+        # Test doubles may implement read() without a size argument.
+        raw = response.read()
+    if raw is None:
+        return b"", False
+    if isinstance(raw, str):
+        data = raw.encode("utf-8", "replace")
+    elif isinstance(raw, (bytes, bytearray)):
+        data = bytes(raw)
+    else:
+        data = str(raw).encode("utf-8", "replace")
+    if len(data) > limit:
+        return b"", True
+    return data, False
+
+
 def test_connection(
     kind: str,
     config: ModelConfig | Mapping[str, Any] | None,
@@ -489,9 +510,69 @@ def test_connection(
         probe_timeout = TEST_CONNECTION_TIMEOUT
     probe_timeout = min(probe_timeout, TEST_CONNECTION_MAX_TIMEOUT)
 
+    if kind_norm == PROVIDER_JEV:
+        # V-05: TypeSafe System One probe lives in tapjury.web.jev (T-033).
+        # Lazy import keeps core usable if the web adapter is unavailable or
+        # older; missing probe_connection falls back to the generic probe.
+        try:
+            from tapjury.web.jev import probe_connection as web_probe_connection
+        except (ImportError, AttributeError):
+            web_probe_connection = None
+        except Exception:
+            web_probe_connection = None
+        if callable(web_probe_connection):
+            try:
+                web_result = web_probe_connection(
+                    cfg.api_key,
+                    model=cfg.model,
+                    endpoint=url,
+                    timeout=probe_timeout,
+                )
+            except Exception as exc:
+                status_name = str(getattr(exc, "status", "") or "error").strip().lower()
+                if status_name not in CONNECTION_STATUSES:
+                    status_name = "error"
+                http_code = getattr(exc, "http_status", None)
+                if isinstance(http_code, bool) or not isinstance(http_code, int):
+                    http_code = None
+                return result(
+                    status_name,
+                    _exception_detail(exc, literals),
+                    http_code,
+                    literals=literals,
+                )
+            if isinstance(web_result, Mapping):
+                status_name = str(web_result.get("status") or "error").strip().lower()
+                if status_name not in CONNECTION_STATUSES:
+                    status_name = "error"
+                message_value = web_result.get("message")
+                if not isinstance(message_value, str) or not message_value.strip():
+                    message_value = "连接成功" if status_name == "connected" else "连接失败"
+                http_code = web_result.get("http_status")
+                if isinstance(http_code, bool) or not isinstance(http_code, int):
+                    http_code = None
+                latency_value = web_result.get("latency_ms")
+                if (
+                    isinstance(latency_value, bool)
+                    or not isinstance(latency_value, int)
+                    or latency_value < 0
+                ):
+                    latency_value = elapsed_ms()
+                return {
+                    "ok": status_name == "connected",
+                    "status": status_name,
+                    "message": _sanitize_text(message_value, literals, 500),
+                    "http_status": http_code,
+                    "latency_ms": int(latency_value),
+                }
+            return result(
+                "error", "Jev 探测返回无效结果", None, literals=literals
+            )
+
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
     response: Any = None
     raw: bytes = b""
+    response_too_large = False
     status_code: int | None = None
     try:
         if opener is not None:
@@ -499,11 +580,7 @@ def test_connection(
         else:
             response = _open_url(request, timeout=probe_timeout)
         status_code = _response_status(response)
-        response_raw = response.read()
-        if isinstance(response_raw, str):
-            raw = response_raw.encode("utf-8")
-        elif isinstance(response_raw, (bytes, bytearray)):
-            raw = bytes(response_raw)
+        raw, response_too_large = _read_response_body(response, MAX_RESPONSE_BYTES)
     except urllib.error.HTTPError as exc:
         code = int(getattr(exc, "code", 0) or 0)
         body_text = _read_error_body(exc)
@@ -537,6 +614,22 @@ def test_connection(
         return result("error", f"连接失败：{detail}", None, literals=literals)
     finally:
         _close_quietly(response)
+
+    if response_too_large:
+        if status_code is not None and not (200 <= status_code < 300):
+            status_name, headline = _classify_http_status(status_code)
+            return result(
+                status_name,
+                f"{headline}（HTTP {status_code}）",
+                status_code,
+                literals=literals,
+            )
+        return result(
+            "incompatible",
+            f"响应过大（超过 {MAX_RESPONSE_BYTES} 字节上限）",
+            status_code,
+            literals=literals,
+        )
 
     if status_code is not None and not (200 <= status_code < 300):
         status_name, headline = _classify_http_status(status_code)
