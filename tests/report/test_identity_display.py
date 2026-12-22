@@ -168,7 +168,7 @@ def test_old_report_markdown_falls_back_to_shared_resolution() -> None:
     # The regenerated fixed sample records stable short names/roles, while
     # older reports without those fields still fall back to shared resolution
     # and render the same labels in markdown.
-    assert report["run_id"] == "r-20261222T112158Z-97db"
+    assert report["run_id"] == "r-20261222T123852Z-b13f"
     expected = {
         "N-01": ("小禾", "新手"),
         "N-02": ("阿迅", "高频用户"),

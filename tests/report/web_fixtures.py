@@ -1366,7 +1366,7 @@ def moves_replay_events_jsonl() -> bytes:
     observation at ~0.9 s, followed by a final observation at ~1.4 s.
     High-resolution `ts_ms` keeps real millisecond timing; media paths reference
     the regenerated fixed samples/replay-demo snapshot (run_id
-    ``r-20261222T112158Z-97db``), which also carries real `moves` in its own
+    ``r-20261222T123852Z-b13f``), which also carries real `moves` in its own
     events.jsonl.
     """
     base = 1_700_000_000_000
@@ -1414,7 +1414,7 @@ def moves_replay_events_jsonl() -> bytes:
                 "seq": seq,
                 "ts_ms": ts_ms,
                 "ts": "2026-12-22T00:00:00Z",
-                "run_id": "r-20261222T112158Z-97db",
+                "run_id": "r-20261222T123852Z-b13f",
                 "case_id": case_id,
                 "type": event_type,
                 "data": data,
@@ -1519,7 +1519,7 @@ def ordered_replay_events_jsonl() -> bytes:
     """Stub sample events exercising R9 ordering with T-058 ``action → frames → observation``.
 
     Media paths point at real files in samples/replay-demo (run_id
-    ``r-20261222T112158Z-97db``):
+    ``r-20261222T123852Z-b13f``):
     - N-01: fill step 1 (moves 300..540 ms, observation at 700 ms) then click
       save step 2 (moves 900..1100 ms, observation at 1250 ms); frames are
       emitted between each action and its observation.
@@ -1548,7 +1548,7 @@ def ordered_replay_events_jsonl() -> bytes:
                 "seq": seq,
                 "ts_ms": ts_ms,
                 "ts": "2026-12-22T00:00:00Z",
-                "run_id": "r-20261222T112158Z-97db",
+                "run_id": "r-20261222T123852Z-b13f",
                 "case_id": case_id,
                 "type": event_type,
                 "data": data,
@@ -1637,9 +1637,9 @@ def ordered_replay_events_jsonl() -> bytes:
         1,
         "fill",
         "在「标题」输入：出门清单",
-        [[200, 300, 0], [500, 220, 120], [800, 145, 240]],
-        focus={"x": 800.0, "y": 145.0},
-        box={"x": 455.0, "y": 126.0, "width": 690.0, "height": 38.0},
+        [[200, 300, 0], [500, 220, 120], [800, 146, 240]],
+        focus={"x": 800.0, "y": 146.0},
+        box={"x": 455.0, "y": 126.5, "width": 690.0, "height": 39.0},
     )
     frames(
         "N-01",
@@ -1655,9 +1655,9 @@ def ordered_replay_events_jsonl() -> bytes:
         2,
         "click",
         "点击「保存」",
-        [[800, 367.5625, 0], [650, 460, 100], [486, 567.125, 200]],
-        hit={"x": 486.0, "y": 567.125},
-        box={"x": 455.0, "y": 547.125, "width": 62.0, "height": 40.0},
+        [[800, 369.5625, 0], [650, 460, 100], [486, 569.375, 200]],
+        hit={"x": 486.0, "y": 569.375},
+        box={"x": 455.0, "y": 549.125, "width": 62.0, "height": 40.5},
     )
     frames(
         "N-01",
@@ -1677,9 +1677,9 @@ def ordered_replay_events_jsonl() -> bytes:
         1,
         "fill",
         "在「正文」输入：迟到的结果",
-        [[200, 300, 0], [500, 330, 120], [800, 367.5625, 240]],
-        focus={"x": 800.0, "y": 367.5625},
-        box={"x": 455.0, "y": 204.0, "width": 690.0, "height": 327.125},
+        [[200, 300, 0], [500, 330, 120], [800, 369.5625, 240]],
+        focus={"x": 800.0, "y": 369.5625},
+        box={"x": 455.0, "y": 206.0, "width": 690.0, "height": 327.125},
     )
     frames("N-02", [("live/frames/N-02/f-000001.jpg", base + 380, base + 360)])
     action(
@@ -1688,9 +1688,9 @@ def ordered_replay_events_jsonl() -> bytes:
         2,
         "click",
         "点击「保存」",
-        [[800, 400, 0], [650, 480, 100], [486, 567, 200]],
-        hit={"x": 486.0, "y": 567.0},
-        box={"x": 455.0, "y": 547.0, "width": 62.0, "height": 40.0},
+        [[800, 400, 0], [650, 480, 100], [486, 569.375, 200]],
+        hit={"x": 486.0, "y": 569.375},
+        box={"x": 455.0, "y": 549.125, "width": 62.0, "height": 40.5},
     )
     frames("N-02", [("live/frames/N-02/f-000003.jpg", base + 880, base + 860)])
     observation("N-02", base + 1150, 2, "evidence/N-02/step-0006.png", "第 2 步 已保存")
@@ -1704,14 +1704,14 @@ def ordered_replay_events_jsonl() -> bytes:
         1,
         "click",
         "点击「读书会 周六在东门集合」",
-        [[600, 300, 0], [430, 270, 120], [264, 256.5, 240]],
-        hit={"x": 264.0, "y": 256.5},
-        box={"x": 120.0, "y": 230.0, "width": 288.0, "height": 53.0},
+        [[600, 300, 0], [430, 270, 120], [264, 258.75, 240]],
+        hit={"x": 264.0, "y": 258.75},
+        box={"x": 131.0, "y": 226.0, "width": 266.0, "height": 65.5},
     )
     frames("N-03", [("live/frames/N-03/f-000001.jpg", base + 380, base + 360)])
     observation("N-03", base + 650, 1, "evidence/N-03/step-0005.png", "切换后第 1 步")
     action("N-03", base + 1880, 2, "done", "完成", [])
-    observation("N-03", base + 1900, 2, "evidence/N-03/step-0012.png", "第 2 步 完成")
+    observation("N-03", base + 1900, 2, "evidence/N-03/step-0010.png", "第 2 步 完成")
 
     events.sort(key=lambda item: (item["ts_ms"], item["seq"]))
     for index, event in enumerate(events, start=1):

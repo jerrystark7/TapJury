@@ -239,8 +239,10 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
         "建议",
         "原证据",
         "查看复测方法",
-        "保存后 · E09 · +11 秒",
-        "重开后 · E11 · +13 秒",
+        "保存后 · E09 · 第 7 步 · +15 秒",
+        "重开后 · E10 · 第 9 步 · +17 秒",
+        "第 8 步（+16 秒）关闭应用",
+        "E08",
         "查看原图",
         "调用示意",
         "测试这个网页",
@@ -264,6 +266,18 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
         "samples/replay-demo/evidence/N-03/step-0009.png",
     ):
         assert sample_path in html
+    # Old T-054 sample copy and evidence ids are cleared from the site.
+    for stale in (
+        "r-20261222T112158Z-97db",
+        "E11",
+        "+11 秒",
+        "+13 秒",
+        "两次保存均显示",
+        "点击笔记和等待后也未更新",
+        "U-01",
+    ):
+        assert stale not in html, f"stale old-sample copy still in index.html: {stale}"
+        assert stale not in js, f"stale old-sample copy still in site.js: {stale}"
     for element_id in (
         "url-form",
         "url-input",
@@ -653,6 +667,8 @@ def test_website_v2_samples_only_replay_demo_and_no_recent_run_case() -> None:
     assert "/api/runs" in js
     assert "source === \"replay\"" not in js or True
     assert "findSnapshotFrames" not in js and "real-case" not in js
-    assert "r-20261222T112158Z-97db" in html and "r-20261222T112158Z-97db" in js
+    assert "r-20261222T123852Z-b13f" in html and "r-20261222T123852Z-b13f" in js
+    assert 'SAMPLE_RUN_FALLBACK = "r-20261222T123852Z-b13f"' in js
+    assert "r-20261222T112158Z-97db" not in html and "r-20261222T112158Z-97db" not in js
     assert "t019-replay-source4" not in html and "t019-replay-source4" not in js
     assert "样例暂不可用" in html and "样例暂不可用" in js
