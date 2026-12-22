@@ -659,7 +659,7 @@ class WebSession:
             except Exception:
                 pass
 
-    def _wait_for_popup_event(self, timeout_s: float = 0.5) -> None:
+    def _wait_for_popup_event(self, timeout_s: float = 1.0) -> None:
         """Pump CDP events briefly so a popup target created by this action is seen."""
         page = self._page
         if page is None:
