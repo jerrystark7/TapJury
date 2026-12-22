@@ -12,6 +12,8 @@
   <a id="out-link" href="#">前往第二端口</a>
   <a id="redirect-link" href="#">经重定向前往第二端口</a>
   <a id="chain-link" href="#">经两段重定向前往第二端口</a>
+  <a id="blank-link" href="#" target="_blank">新标签页打开第二端口</a>
+  <a id="blank-same" href="/second" target="_blank">新标签页打开当前站点</a>
   <script>
     const params = new URLSearchParams(location.search);
     const other = (params.get('other') || '').replace(/\/$/, '');
@@ -21,6 +23,7 @@
     img.onload = () => { status.textContent = '图片状态：已加载'; };
     img.onerror = () => { status.textContent = '图片状态：被拦截'; };
     if (other) {
+      document.getElementById('blank-link').href = other + '/popup-target';
       img.src = other + '/pixel.png' + (token ? '?token=' + encodeURIComponent(token) : '');
       document.getElementById('out-link').href = other + '/second';
       document.getElementById('redirect-link').href = '/redirect?to=' + encodeURIComponent(other + '/second');
