@@ -391,7 +391,7 @@ def pass_judge(info: CallInfo) -> str:
         "PASS",
         "所有检查点在轨迹中可见",
         evidence=[
-            {"checkpoint": cp, "step": 0, "summary": f"初始界面看到 {cp}"}
+            {"checkpoint": cp, "step": 0, "summary": f"初始界面显示 “初始界面”，满足 {cp}"}
             for cp in checkpoints
         ],
     )
@@ -407,7 +407,7 @@ def fail_judge(
         "FAIL",
         "已提示保存，重开后仍显示旧内容",
         evidence=[
-            {"checkpoint": cp, "step": 0, "summary": f"看到 {cp} 的失败证据"}
+            {"checkpoint": cp, "step": 0, "summary": f"初始界面显示 “初始界面”，看到 {cp} 的失败证据"}
             for cp in checkpoints
         ],
         issue={
