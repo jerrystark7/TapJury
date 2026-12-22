@@ -19,7 +19,14 @@
     error: '出错',
   };
   const BRAND_SHORT_NAMES = { U1: '小禾', U2: '阿迅', U3: '小岚', U4: '阿简', U5: '安安' };
+  // T-066 (B-01): an activity frame shown after hit/focus must stay visible
+  // for at least this long before the same action's authoritative observation
+  // snapshot takes over (perceptible dwell; static seek bypasses it).
+  const MIN_ACTIVITY_DWELL_MS = 500;
   let preloadSeq = 0;
+  if (typeof window !== 'undefined') {
+    window.__tjLiveTiming = Object.freeze({ MIN_ACTIVITY_DWELL_MS });
+  }
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -233,6 +240,9 @@
       hasFrames: false,
       framePending: null,
       activityToken: 0,
+      activityShownAt: 0,
+      activityDwellTimer: null,
+      activityDwellToken: 0,
       lastHit: null,
       ripplesShown: new Set(),
       visual: { cursor: null, focus: null, scroll: null, pageKey: null, moveToken: 0 },
@@ -252,6 +262,10 @@
       grid.dataset.layout = '0';
     }
     for (const c of S.cases.values()) {
+      if (c && c.activityDwellTimer) {
+        clearTimeout(c.activityDwellTimer);
+        c.activityDwellTimer = null;
+      }
       if (c && c.visual) c.visual.moveToken = (c.visual.moveToken || 0) + 1;
     }
     S.users = new Map();
@@ -481,6 +495,7 @@
     c.awaitingActivity = null;
     c.framePending = null;
     c.activityToken = ++preloadSeq;
+    clearActivityDwell(c);
   }
 
   function activityFrameIsNewer(prevInfo, info) {
@@ -495,34 +510,105 @@
     return c.pendingArrival;
   }
 
-  // T-062 (F-01): once a case has shown real activity frames they are the
-  // primary picture. A later open observation still updates step/hit/focus
-  // metadata and pending logic, but must not replace the activity frame with
-  // a step snapshot (only a closed placeholder or a newer real frame does).
-  function hasDisplayedActivity(c) {
-    if (!c) return false;
-    return !!(c.hasFrames || c.frame || (c.frameCount || 0) > 0 ||
-      (c.view && c.view.kind === 'frame' && c.view.src));
+  // T-066 (B-01): "activity frame first, then authoritative snapshot".
+  // An open observation is authoritative for the activity frame on screen when
+  // it is not older than that frame (step >= frame step and event seq >=
+  // frame event seq). Older observations never roll a newer frame back.
+  function isOpenFrameView(c) {
+    const v = c && c.view;
+    return !!(v && v.kind === 'frame' && v.app_state === 'open' && v.src);
   }
 
-  function observationKeepsActivityFrame(c, obs, opts = {}) {
+  function observationIsNewerThanFrame(c, obs) {
     if (!c || !obs) return false;
-    if (opts.overrideActivity === true) return false;
-    if (obs.app_state === 'closed') return false;
     const v = c.view;
     if (!v || v.kind !== 'frame' || v.app_state !== 'open' || !v.src) return false;
-    const stepChanged = c.obs ? stepNum(obs.step) >= stepNum(c.obs.step) : true;
-    if (!stepChanged) return false;
-    return hasDisplayedActivity(c);
+    if (obs.app_state === 'closed') return false;
+    if (!obsFrameSrc(obs)) return false;
+    if (stepNum(obs.step) < stepNum(v.step)) return false;
+    if (v.seq !== null && v.seq !== undefined && obs.seq !== null && obs.seq !== undefined &&
+        obs.seq < v.seq) return false;
+    return true;
+  }
+
+  function clearActivityDwell(c) {
+    if (!c) return;
+    c.activityDwellToken = (c.activityDwellToken || 0) + 1;
+    if (c.activityDwellTimer) {
+      clearTimeout(c.activityDwellTimer);
+      c.activityDwellTimer = null;
+    }
+  }
+
+  // N-04: only an open->open url/viewport change makes the current activity
+  // frame obsolete (closed<->open is the app itself reopening/closing and the
+  // new frame already shows the new page).
+  function pageKeyChangedForFrame(c, obs) {
+    const prevKey = c && c.visual ? c.visual.pageKey : '';
+    if (!prevKey) return false;
+    const key = obsPageKey(obs);
+    if (prevKey === key) return false;
+    return prevKey.startsWith('open|') && key.startsWith('open|');
+  }
+
+  // T-066 (B-01): keep the activity frame visible for at least the minimum
+  // perceptible dwell, then preload and swap in the action's authoritative
+  // observation snapshot (no white flash). A page-key change (N-04) or an
+  // already elapsed dwell reveals right away.
+  function scheduleAuthorityReveal(caseId) {
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    if (!isOpenFrameView(c) || !observationIsNewerThanFrame(c, c.obs)) {
+      clearActivityDwell(c);
+      return;
+    }
+    const pageChanged = pageKeyChangedForFrame(c, c.obs);
+    const shownAt = c.activityShownAt || 0;
+    const elapsed = shownAt ? performance.now() - shownAt : Infinity;
+    const remaining = pageChanged ? 0 : Math.max(0, MIN_ACTIVITY_DWELL_MS - elapsed);
+    if (remaining <= 0) {
+      revealAuthorityObservation(caseId);
+      return;
+    }
+    const token = (c.activityDwellToken || 0) + 1;
+    c.activityDwellToken = token;
+    if (c.activityDwellTimer) {
+      clearTimeout(c.activityDwellTimer);
+      c.activityDwellTimer = null;
+    }
+    const viewSeq = c.view.seq;
+    const capturedMs = c.view.capturedMs;
+    c.activityDwellTimer = setTimeout(() => {
+      c.activityDwellTimer = null;
+      if (c.activityDwellToken !== token) return;
+      if (S.cases.get(caseId) !== c) return;
+      if (!isOpenFrameView(c) || !c.view || c.view.seq !== viewSeq || c.view.capturedMs !== capturedMs) return;
+      revealAuthorityObservation(caseId);
+    }, Math.max(1, remaining));
+  }
+
+  function revealAuthorityObservation(caseId) {
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    clearActivityDwell(c);
+    if (!isOpenFrameView(c) || !observationIsNewerThanFrame(c, c.obs)) return;
+    const pageChanged = pageKeyChangedForFrame(c, c.obs);
+    queueObservationDisplay(caseId, c.obs, c.obs.ts || '', pageChanged
+      ? { animate: true, overrideActivity: true }
+      : { animate: true });
+  }
+
+  function observationStepAccepted(c, obs) {
+    if (!c || !obs) return false;
+    return c.obs ? stepNum(obs.step) >= stepNum(c.obs.step) : true;
   }
 
   // Fold an observation's metadata without touching the visible picture
-  // (used when it arrives together with the action's activity frame).
+  // (used when it arrives together with the action's activity frame, or while
+  // the activity frame is still within its minimum dwell).
   function applyObservationMetadata(caseId, evTs, obs) {
     const c = S.cases.get(caseId);
-    if (!c || !obs) return;
-    const stepChanged = c.obs ? stepNum(obs.step) >= stepNum(c.obs.step) : true;
-    if (!stepChanged) return;
+    if (!c || !obs || !observationStepAccepted(c, obs)) return;
     c.obs = obs;
     c.step = Math.max(c.step, obs.step);
     c.lastUpdateTs = evTs || c.lastUpdateTs;
@@ -533,34 +619,40 @@
   // switched by renderWindow; callers preload first when replacing a frame.
   function commitObservationDisplay(caseId, evTs, obs, opts = {}) {
     const c = S.cases.get(caseId);
-    if (!c) return;
+    if (!c || !obs) return;
+    if (!observationStepAccepted(c, obs)) return;
+    const isClosed = obs.app_state === 'closed';
+    // T-066 (B-01): never swap away a freshly shown activity frame before the
+    // minimum dwell; fold metadata and wait for the dwell timer instead.
+    if (!isClosed && opts.immediate !== true && opts.overrideActivity !== true &&
+        isOpenFrameView(c) && observationIsNewerThanFrame(c, obs)) {
+      const shownAt = c.activityShownAt || 0;
+      const elapsed = shownAt ? performance.now() - shownAt : Infinity;
+      if (elapsed < MIN_ACTIVITY_DWELL_MS) {
+        applyObservationMetadata(caseId, evTs, obs);
+        renderAll();
+        scheduleAuthorityReveal(caseId);
+        return;
+      }
+    }
+    clearActivityDwell(c);
     const key = obsPageKey(obs);
     const prevKey = c.visual.pageKey;
-    const stepChanged = c.obs ? stepNum(obs.step) >= stepNum(c.obs.step) : true;
-    if (!stepChanged) return;
-    const isClosed = obs.app_state === 'closed';
-    const pendingFrame = !isClosed && opts.overrideActivity !== true ? c.framePending : null;
-    const awaitingFrame = !!(pendingFrame && c.activityToken === pendingFrame.token &&
-      !(pendingFrame.info.step !== null && pendingFrame.info.step < stepNum(obs.step)));
-    const keepActivity = awaitingFrame || observationKeepsActivityFrame(c, obs, opts);
     c.obs = obs;
     c.step = Math.max(c.step, obs.step);
     c.lastUpdateTs = evTs || c.lastUpdateTs;
     if (prevKey !== key) {
-      // Switching page / closed<->open / viewport keeps the old rule: clear
-      // the pointer and overlays; cancel any animation. Closing the app also
-      // cancels a queued activity frame; opening it must not drop the new
-      // open_app frame preload that may still be on its way.
-      if (!keepActivity) {
-        c.visual.moveToken = (c.visual.moveToken || 0) + 1;
-        c.inFlight = null;
-        c.pendingObs = null;
-        if (isClosed) clearPendingActivity(c);
-        c.visual.cursor = null;
-        c.visual.focus = null;
-        c.visual.scroll = null;
-        clearOverlayDom(caseId);
-      }
+      // Switching page / closed<->open / viewport clears the pointer and
+      // overlays and cancels any animation. A newer activity frame replaces
+      // the old picture instead of being cancelled.
+      c.visual.moveToken = (c.visual.moveToken || 0) + 1;
+      c.inFlight = null;
+      c.pendingObs = null;
+      if (isClosed) clearPendingActivity(c);
+      c.visual.cursor = null;
+      c.visual.focus = null;
+      c.visual.scroll = null;
+      clearOverlayDom(caseId);
       c.visual.pageKey = key;
     } else if (!c.visual.pageKey) {
       c.visual.pageKey = key;
@@ -576,7 +668,6 @@
     } else if (c.imgState && c.imgState.src !== newSrc) {
       c.imgState = null;
     }
-    if (keepActivity) return;
     // Newest event wins: a newer activity frame already on screen must not be
     // rolled back by an older observation snapshot. A closed observation is a
     // placeholder and always replaces the picture.
@@ -620,7 +711,7 @@
         cancelInFlightAnimation(caseId, { clearPending: true });
         c.pendingFrame = null;
         if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: evTs || '' };
-        commitObservationDisplay(caseId, evTs, obs, { preloaded: status, overrideActivity });
+        commitObservationDisplay(caseId, evTs, obs, { preloaded: status, overrideActivity, immediate: true });
         renderAll();
       } else {
         c.pendingFrame = null;
@@ -628,8 +719,37 @@
       }
       return;
     }
+    const isClosed = obs.app_state === 'closed';
+    if (!isClosed && !overrideActivity) {
+      // A real activity frame is still loading: fold metadata and let that
+      // frame display first; its commit schedules the dwell reveal.
+      const actPending = c.framePending && c.activityToken === c.framePending.token ? c.framePending : null;
+      if (actPending && (actPending.info.step === null || stepNum(obs.step) >= stepNum(actPending.info.step))) {
+        c.pendingFrame = null;
+        applyObservationMetadata(caseId, evTs, obs);
+        renderAll();
+        return;
+      }
+      // A newer activity frame took over while this preload was in flight:
+      // respect its minimum dwell instead of swapping the snapshot right away.
+      if (isOpenFrameView(c) && observationIsNewerThanFrame(c, obs)) {
+        const shownAt = c.activityShownAt || 0;
+        const elapsed = shownAt ? performance.now() - shownAt : Infinity;
+        if (elapsed < MIN_ACTIVITY_DWELL_MS) {
+          c.pendingFrame = null;
+          applyObservationMetadata(caseId, evTs, obs);
+          renderAll();
+          scheduleAuthorityReveal(caseId);
+          return;
+        }
+      }
+    }
     c.pendingFrame = null;
-    commitObservationDisplay(caseId, evTs, obs, { preloaded: status, overrideActivity });
+    commitObservationDisplay(caseId, evTs, obs, {
+      preloaded: status,
+      overrideActivity,
+      immediate: overrideActivity || status === 'error',
+    });
     renderAll();
   }
 
@@ -638,30 +758,39 @@
   // and closed placeholders commit immediately; fold/seek commits immediately.
   function queueObservationDisplay(caseId, obs, evTs, opts = {}) {
     const c = S.cases.get(caseId);
-    if (!c) return;
+    if (!c || !obs) return;
+    const animate = opts.animate !== false;
     if (!c.obs) {
+      clearActivityDwell(c);
       c.pendingFrame = null;
       c.frameToken = ++preloadSeq;
-      commitObservationDisplay(caseId, evTs, obs, opts);
+      commitObservationDisplay(caseId, evTs, obs, { ...opts, immediate: !animate });
       return;
     }
-    // Activity frame is the primary picture: fold observation metadata in
-    // place, no snapshot preload/swap (T-062 F-01).
-    if (observationKeepsActivityFrame(c, obs, opts)) {
-      c.frameToken = ++preloadSeq;
-      c.pendingFrame = null;
-      commitObservationDisplay(caseId, evTs, obs, opts);
-      return;
+    // T-066 (B-01): never swap away a fresh activity frame before the minimum
+    // dwell (fold metadata and schedule the authoritative reveal instead).
+    if (animate && obs.app_state !== 'closed' && opts.overrideActivity !== true &&
+        isOpenFrameView(c) && observationIsNewerThanFrame(c, obs)) {
+      const shownAt = c.activityShownAt || 0;
+      const elapsed = shownAt ? performance.now() - shownAt : Infinity;
+      if (elapsed < MIN_ACTIVITY_DWELL_MS) {
+        applyObservationMetadata(caseId, evTs, obs);
+        renderAll();
+        scheduleAuthorityReveal(caseId);
+        return;
+      }
     }
     const newSrc = obsFrameSrc(obs);
-    const oldSrc = obsFrameSrc(c.obs);
-    const immediate = opts.animate === false || !newSrc || newSrc === oldSrc;
+    const displayedSrc = c.view ? c.view.src : '';
+    const immediate = !animate || !newSrc || newSrc === displayedSrc;
     if (immediate) {
+      clearActivityDwell(c);
       c.frameToken = ++preloadSeq;
       c.pendingFrame = null;
-      commitObservationDisplay(caseId, evTs, obs, opts);
+      commitObservationDisplay(caseId, evTs, obs, { ...opts, immediate: !animate });
       return;
     }
+    clearActivityDwell(c);
     const token = ++preloadSeq;
     c.frameToken = token;
     c.pendingFrame = { token, obs, evTs: evTs || '', src: newSrc, overrideActivity: opts.overrideActivity === true };
@@ -669,6 +798,50 @@
     pre.onload = () => finishObservationPreload(caseId, token, obs, evTs || '', 'loaded');
     pre.onerror = () => finishObservationPreload(caseId, token, obs, evTs || '', 'error');
     pre.src = newSrc;
+  }
+
+  // T-066 (B-01): route every accepted observation through the dwell rule.
+  // Static seek/fold (animate=false) commits the authoritative snapshot at
+  // once; closed placeholders replace the picture immediately; open
+  // observations arriving behind an activity frame wait for the dwell before
+  // preloading and taking over.
+  function presentObservation(caseId, obs, evTs, opts = {}) {
+    const c = S.cases.get(caseId);
+    if (!c || !obs) return;
+    const animate = opts.animate !== false;
+    if (!animate) {
+      clearActivityDwell(c);
+      queueObservationDisplay(caseId, obs, evTs, { ...opts, animate: false, immediate: true });
+      return;
+    }
+    if (!observationStepAccepted(c, obs)) return;
+    if (obs.app_state === 'closed') {
+      clearActivityDwell(c);
+      queueObservationDisplay(caseId, obs, evTs, opts);
+      return;
+    }
+    // A real activity frame is still loading: fold metadata and let that
+    // frame display first; its commit schedules the dwell reveal.
+    const actPending = c.framePending && c.activityToken === c.framePending.token ? c.framePending : null;
+    if (actPending && (actPending.info.step === null || stepNum(obs.step) >= stepNum(actPending.info.step))) {
+      applyObservationMetadata(caseId, evTs, obs);
+      renderAll();
+      return;
+    }
+    if (isOpenFrameView(c) && observationIsNewerThanFrame(c, obs)) {
+      // N-04: a page-key change (url/viewport) must not keep an obsolete
+      // activity frame; reveal the authoritative snapshot right away.
+      if (pageKeyChangedForFrame(c, obs)) {
+        clearActivityDwell(c);
+        queueObservationDisplay(caseId, obs, evTs, { ...opts, overrideActivity: true });
+        return;
+      }
+      applyObservationMetadata(caseId, evTs, obs);
+      renderAll();
+      scheduleAuthorityReveal(caseId);
+      return;
+    }
+    queueObservationDisplay(caseId, obs, evTs, opts);
   }
 
   function applyObservation(ev, d, caseId, animate = true) {
@@ -687,7 +860,7 @@
         const oldFinal = c.inFlight.finalPoint;
         cancelInFlightAnimation(caseId, { clearPending: true });
         if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: ev.ts || '' };
-        queueObservationDisplay(caseId, obs, ev.ts || '', { animate: true });
+        presentObservation(caseId, obs, ev.ts || '', { animate: true });
         return;
       }
       if (newStep === c.inFlight.step) {
@@ -699,7 +872,7 @@
       }
       return; // older observation during animation: ignore
     }
-    queueObservationDisplay(caseId, obs, ev.ts || '', { animate });
+    presentObservation(caseId, obs, ev.ts || '', { animate });
   }
 
   function normalizeFrameEvent(d, ev) {
@@ -796,6 +969,8 @@
       frame,
     };
     c.lastUpdateTs = info.evTs || (Number.isFinite(info.capturedMs) ? new Date(info.capturedMs).toISOString() : c.lastUpdateTs);
+    c.activityShownAt = performance.now();
+    clearActivityDwell(c);
     if (opts.preloaded === 'error') {
       c.imgState = { src: loc.src, status: 'error' };
     } else if (opts.preloaded === 'loaded') {
@@ -803,8 +978,10 @@
     } else if (c.imgState && c.imgState.src !== loc.src) {
       c.imgState = null;
     }
-    // A pending observation preload may still fold its metadata in later;
-    // keepActivity prevents it from rolling back this newer activity frame.
+    // T-066 (B-01): once the activity frame is on screen, schedule the
+    // authoritative observation snapshot to take over after the minimum dwell
+    // (never in static seek/fold, which must stay stable at the seeked time).
+    if (opts.staticMode !== true) scheduleAuthorityReveal(caseId);
     renderAll();
   }
 
@@ -934,11 +1111,12 @@
     if (info.step !== null && c.lastAction && info.step < stepNum(c.lastAction.step)) return false;
     c.hasFrames = true;
     if (!animate) {
+      clearActivityDwell(c);
       c.pendingActivity = null;
       c.awaitingActivity = null;
       c.framePending = null;
       c.activityToken = ++preloadSeq;
-      commitFrameDisplay(caseId, info, loc, ev, {});
+      commitFrameDisplay(caseId, info, loc, ev, { staticMode: true });
       return true;
     }
     if (c.inFlight) {
@@ -954,6 +1132,13 @@
       }
     }
     if (c.pendingActivity || c.awaitingActivity) clearPendingActivity(c);
+    clearActivityDwell(c);
+    // A newer real activity frame supersedes any observation preload still in
+    // flight (e.g. a snapshot reveal or an older observation's preload).
+    if (c.pendingFrame) {
+      c.pendingFrame = null;
+      c.frameToken = ++preloadSeq;
+    }
     const token = ++preloadSeq;
     c.activityToken = token;
     const pending = { token, info, loc, ev };
@@ -965,9 +1150,13 @@
       // open observation was folded in while waiting for this frame, fall
       // back to its snapshot now that no activity frame will arrive.
       if (c.framePending === pending) c.framePending = null;
-      if (c.activityToken === token && c.obs && c.obs.app_state === 'open' &&
-          !(c.view && c.view.kind === 'frame' && c.view.app_state === 'open' && c.view.src)) {
-        queueObservationDisplay(caseId, c.obs, c.obs.ts || '', { animate: true, overrideActivity: true });
+      if (c.activityToken === token) {
+        if (c.obs && c.obs.app_state === 'open' &&
+            !(c.view && c.view.kind === 'frame' && c.view.app_state === 'open' && c.view.src)) {
+          queueObservationDisplay(caseId, c.obs, c.obs.ts || '', { animate: true, overrideActivity: true });
+        } else {
+          scheduleAuthorityReveal(caseId);
+        }
       }
     };
     pre.src = loc.src;
@@ -1213,16 +1402,23 @@
     const pendingAct = c.pendingActivity;
     c.pendingObs = null;
     c.pendingActivity = null;
-    // T-030R2 R9 + T-062 (F-01): after the arrival feedback fired once, the
-    // newest real activity frame captured during this action is the result
-    // picture (its observation's seq is always higher under the T-058 order,
-    // but it must not displace the frame). Fold the observation's metadata in
-    // and only fall back to the snapshot path when no frame was captured.
+    // T-030R2 R9 + T-066 (B-01): after the arrival feedback fired once, the
+    // newest real activity frame captured during this action is shown first;
+    // the same action's authoritative observation snapshot takes over after
+    // the minimum dwell (commitFrameDisplay schedules it). Only fall back to
+    // the snapshot path right away when no frame was captured. A closed
+    // observation always shows the placeholder immediately.
+    if (pendingObs && pendingObs.obs && pendingObs.obs.app_state === 'closed') {
+      clearPendingActivity(c);
+      clearActivityDwell(c);
+      queueObservationDisplay(caseId, pendingObs.obs, pendingObs.evTs, { animate: true });
+      return;
+    }
     if (pendingAct) {
       if (pendingObs) applyObservationMetadata(caseId, pendingObs.evTs, pendingObs.obs);
       releasePendingActivity(caseId, pendingAct, pendingObs);
     } else if (pendingObs) {
-      queueObservationDisplay(caseId, pendingObs.obs, pendingObs.evTs, { animate: true });
+      presentObservation(caseId, pendingObs.obs, pendingObs.evTs, { animate: true });
     }
   }
 
@@ -1338,6 +1534,7 @@
       c.awaitingActivity = null;
       c.framePending = null;
       c.activityToken = ++preloadSeq;
+      clearActivityDwell(c);
       c.visual.cursor = { x: moves[0].x, y: moves[0].y, ts: '' };
       renderWindow(caseId);
       if (durationMs <= 0) finishInFlightAnimation(caseId, inFlight);
