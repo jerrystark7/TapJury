@@ -806,6 +806,7 @@ def test_run_model_config_writes_0600_secrets_file(env, monkeypatch) -> None:
     assert status == 202
     assert secret not in json.dumps(data)
     secret_file = Path(captured["env_extra"]["TAPJURY_MODEL_CONFIG_FILE"])
+    assert captured["env_extra"].get("TAPJURY_MODEL_CONFIG_EPHEMERAL") == "1"
     assert secret_file.is_file()
     assert str(secret_file.parent) == str(env.config.secrets_dir)
     assert not secret_file.is_relative_to(env.runs_dir)

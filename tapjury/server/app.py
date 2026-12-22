@@ -424,6 +424,17 @@ def write_run_secrets(config: ServerConfig, run_id: str, model_config: dict[str,
         os.chmod(directory, 0o700)
     except OSError:
         pass
+    # Best-effort backstop: remove stale per-run secret files older than 24h.
+    cutoff = time.time() - 86400
+    try:
+        for old in directory.glob("r-*.json"):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
     payload: dict[str, Any] = {"schema_version": 1, "run_id": run_id}
     payload["deepseek"] = model_config.get("deepseek")
     payload["jev"] = model_config.get("jev")
@@ -454,6 +465,7 @@ def _child_env(config: ServerConfig, env_extra: dict[str, str] | None) -> dict[s
             if key in DEV_CREDENTIAL_ENV_KEYS or key.startswith(DEV_CREDENTIAL_ENV_PREFIXES):
                 env.pop(key, None)
         env.pop("TAPJURY_MODEL_CONFIG_FILE", None)
+        env.pop("TAPJURY_MODEL_CONFIG_EPHEMERAL", None)
     if env_extra:
         env.update(env_extra)
     return env
@@ -1461,7 +1473,10 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             except OSError:
                 self.server.clear_pending(run_id)  # type: ignore[attr-defined]
                 return self._error(500, "storage_error", "cannot store model credentials")
-            env_extra = {"TAPJURY_MODEL_CONFIG_FILE": str(secrets_path)}
+            env_extra = {
+                "TAPJURY_MODEL_CONFIG_FILE": str(secrets_path),
+                "TAPJURY_MODEL_CONFIG_EPHEMERAL": "1",
+            }
         try:
             cfg.analyses_dir.mkdir(parents=True, exist_ok=True)
             plan_path = cfg.analyses_dir / f"{run_id}.plan.json"
@@ -1657,7 +1672,10 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             except OSError:
                 self.server.clear_pending(new_id)  # type: ignore[attr-defined]
                 return self._error(500, "storage_error", "cannot store model credentials")
-            env_extra = {"TAPJURY_MODEL_CONFIG_FILE": str(secrets_path)}
+            env_extra = {
+                "TAPJURY_MODEL_CONFIG_FILE": str(secrets_path),
+                "TAPJURY_MODEL_CONFIG_EPHEMERAL": "1",
+            }
         try:
             spawn_retest_run(
                 cfg,
