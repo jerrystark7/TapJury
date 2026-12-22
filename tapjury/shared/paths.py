@@ -1,12 +1,24 @@
 """Run directory layout (owned by TJLead). See docs/contracts.md section 4."""
 from __future__ import annotations
 
+import re
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 DEFAULT_RUNS_DIRNAME = ".tapjury/runs"
+# A run id is used as a single directory name under --runs-dir.
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def is_safe_run_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(RUN_ID_RE.fullmatch(value))
+        and ".." not in value
+    )
 
 
 def utc_now() -> str:

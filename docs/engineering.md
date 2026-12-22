@@ -29,7 +29,7 @@
 规则：
 
 1. 只改自己范围内的文件；不得修改 `tapjury/shared/**`、根配置、依赖锁及其他角色的目录。需要契约变更或新依赖时在回报中提出，由 TJLead 在 `main` 修改。
-2. 每个角色在 `/Users/jerrystark/orca/workspaces/TapJury/<角色>` 的专用工作树、分支 `role/<角色>` 上开发；需要最新 `main` 时在工作树内 `git merge main`。一律不 push 远程。
+2. 每个角色在 `~/orca/workspaces/TapJury/<角色>` 的专用工作树、分支 `role/<角色>` 上开发；需要最新 `main` 时在工作树内 `git merge main`。一律不 push 远程。
 3. 单元测试可用假执行器/假模型驱动逻辑，但不得把假执行器、模拟点击、dry-run 或 Mock 当作实机成功证据；证据只来自真实 Chrome 和真实模型调用。
 4. 每张任务回报：产物与提交 SHA、修改文件、验证命令与实际结果、剩余问题与阻塞。
 

@@ -275,3 +275,43 @@ tapjury --version
 - 安装/运行：`uv sync`（项目本地 `.venv`，依赖由 `uv.lock` 锁定）；`uv run pytest -q`；`uv run tapjury --version`。
 - 单元测试可用假执行器/假模型，但必须在测试名或文档中注明是单元测试，不得作为实机证据。实机冒烟必须用真实 Chrome（缺少 Chrome 可跳过并说明原因）。真实模型冒烟默认跳过，设 `TAPJURY_LIVE_TESTS=1` 才运行，且只发最小请求。
 - 第一批验收命令：TJCore `uv run pytest tests/core -q`；TJWeb `uv run pytest tests/web -q`；TJQA `uv run pytest tests/samples -q` 及样例启动/自检命令。
+
+## 15. v1.1 增量（T-009 审查修复与安全加固，2026-12-22）
+
+本节由 TJLead 在 T-009 审查结论（`docs/reviews/T-009-review.md`）基础上追加，与上文冲突处以本节为准；`schema_version` 仍为 1（仅新增可选字段）。
+
+### 15.1 不可逆动作运行时防线（M-03）
+
+- 内置模式集：`tapjury.shared.safety.DEFAULT_IRREVERSIBLE_PATTERNS`（支付/付款/购买/下单/订单/结算/转账/提现/充值、删除/清空/注销、发送邮件/短信/消息、发布/公开分享 及对应英文），只增不减。
+- 计划只能追加：`plan.safety.extra_irreversible_patterns`（非空字符串列表，可选；序列化时为空则省略该键），只能扩展默认集，不能关闭默认集；`allow_irreversible=true` 仍直接拒绝（退出码 3）。
+- 匹配：`tapjury.shared.safety.match_irreversible(*texts, extra_patterns=()) -> str | None`，对文本做大小写不敏感的子串匹配，返回命中的模式。
+- 执行器（TJWeb 及后续设备执行器）：执行 `click` / `select` 之前，用最近一次观察中目标元素的 `name` 与 `value`（以及可选 `extra_patterns`，来自 run 的 `plan.json` 的 `safety.extra_irreversible_patterns`）调用 `match_irreversible`；命中时**不得执行该动作**，返回 `ActionResult(ok=False, error="safety-blocked: <pattern> in <element name>")` 并按普通失败动作规则附带新 step 的观察与截图。`fill` / `press_key` / `wait` / `open_app` / `close_app` / `done` / `blocked` 不在此检查范围。
+- 操作者提示（TJCore）：`OPERATOR_SYSTEM_PROMPT` 必须包含通用安全边界——不得执行真实支付、外部发信、删除、发布等不可逆操作；如果界面只有这类入口或目标要求这类操作，使用 `blocked` 说明原因。不得含判据/检查点/版本信息。
+- 轨迹（TJCore）：当执行器返回的 `ActionResult.error` 以 `safety-blocked:` 开头时，在该 step 的 `action` 事件之后追加 `{"kind":"event","step":n,"event":"safety_blocked","detail":"<脱敏后的错误>"}`；动作仍记 `action ok=false`；判定器与报告通过 trace 追溯。
+- 回归测试必须证明被命中的 click 未执行（如 fixture 页面按钮计数器保持不变）。
+
+### 15.2 标识符与运行目录安全（m-03）
+
+- `user_id`、`case_id`、证据检查点 `id` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` 且不含 `..`（`tapjury.shared.models.is_safe_identifier`）；`Plan.validate()` 拒绝不合法值（退出码 3）。
+- `run_id` 必须匹配 `tapjury.shared.paths.RUN_ID_RE`（`is_safe_run_id`：`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` 且不含 `..`）；`run_plan` 对不合法 `run_id` 抛 `PlanError`（退出码 3），并确保新运行目录位于 `--runs-dir` 之下。执行器对 `case_id` 做同样的防御性校验。
+
+### 15.3 报告修正（TJReport）
+
+- **M-01**：复测报告 Markdown 的“原报告证据”必须按**原运行报告**的证据映射解析，不得用新报告的证据表解析 `comparison[].evidence_before`。推荐以纯文本呈现（如 `原报告 <orig_run_id>：E08、E09、E10`）不生成跨运行链接；如生成链接，只能指向原运行相对路径，绝不指向新运行文件。
+- **m-01**：证据截图文件不存在或为空（`<run_dir>/<path>` 非文件或 0 字节）时，`evidence[].path` 必须为 `null`，`summary` 含“证据不可用”，Markdown 不生成该证据链接并列入证据缺口。
+- **m-05**：`platform_support.web` 仅当本轮至少一个 case 的 trace 中存在带非空截图的 `observation` 事件（真实观察）时为 `tested_in_this_run`；否则为 `not_verified`。
+
+### 15.4 CLI 修正（TJBridge）
+
+- **m-02**：`retest --runs-dir` 解析后若等于或位于原运行目录之内，必须在调用 `run_plan` 之前以退出码 3 拒绝，且不产生任何新文件。
+- **m-06**：清理 `docs/hosts/*.md`、`skills/tapjury/SKILL.md` 中“T-004/T-006 尚未合入/占位命令”等过期表述；`tests/cli` 的端到端占位改为受 `TAPJURY_LIVE_TESTS=1` 控制的真实端到端测试（默认跳过并注明，不默认消耗模型调用）。
+
+### 15.5 停止口径（TJQA T-008 O-01 裁定）
+
+停止请求（`control.json`/SIGINT）生效后不得再执行任何 UI 动作或产生新 `observation`。停止到达时已在途的模型调用允许在 trace 中记录为 `decision` 与 `action(ok=false, error="stopped before action")`（不产生 observation），随后以 `stopped` 结束并经判定器给出 BLOCKED。该口径符合 §11，无需改实现；`docs/qa` 验收按此记录。
+
+### 15.6 暂缓项
+
+- **m-04**（点击后外链导航/子资源越界）与升级版“授权目标域、重定向越界、跨会话读取”统一在增量契约中实现。
+- **n-01/n-02/n-03/n-04**：n-04 由 TJCore 在本批一并修正（显式开启 live 测试后失败应为 failed 而非 skipped）；n-01（Chrome profile 日志含本机路径，不入报告）、n-02（停止不中止在途 LLM 请求，无后续 UI 动作）、n-03（证据同一步多检查点的语义校验边界）记录在案，后续升级时评估。
+- **m-08**：受版本控制文档不得出现本机个人绝对路径；`docs/engineering.md` 已由 TJLead 修正，`docs/qa/**` 与 `samples/notes-app/**` 由 TJQA 在本批清理。

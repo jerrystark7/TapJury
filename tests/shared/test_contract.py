@@ -9,8 +9,13 @@ import pytest
 from tapjury import __version__
 from tapjury.shared.executor import Action, Element, Observation
 from tapjury.shared.models import Plan, PlanError, Result, SCHEMA_VERSION
-from tapjury.shared.paths import RunPaths, new_run_id, utc_now
+from tapjury.shared.paths import RunPaths, is_safe_run_id, new_run_id, utc_now
 from tapjury.shared.redact import redact_obj, redact_text
+from tapjury.shared.safety import (
+    DEFAULT_IRREVERSIBLE_PATTERNS,
+    SAFETY_BLOCKED_PREFIX,
+    match_irreversible,
+)
 
 
 def sample_plan_dict() -> dict:
@@ -159,3 +164,68 @@ def test_redaction_defaults_and_literals() -> None:
 
 def test_version_is_exposed() -> None:
     assert re.fullmatch(r"\d+\.\d+\.\d+", __version__)
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("case_id", "../escape"),
+        ("case_id", "a/b"),
+        ("case_id", "a..b"),
+        ("case_id", "has space"),
+        ("case_id", ".hidden"),
+        ("case_id", ""),
+    ],
+)
+def test_unsafe_case_ids_are_rejected(field: str, bad: str) -> None:
+    data = sample_plan_dict()
+    data["cases"][0][field] = bad
+    with pytest.raises(PlanError):
+        Plan.from_json(json.dumps(data, ensure_ascii=False))
+
+
+@pytest.mark.parametrize("bad", ["../U1", "U/1", "U 1", "U..1", ""])
+def test_unsafe_user_ids_are_rejected(bad: str) -> None:
+    data = sample_plan_dict()
+    data["users"][0]["user_id"] = bad
+    with pytest.raises(PlanError):
+        Plan.from_json(json.dumps(data, ensure_ascii=False))
+
+
+def test_unsafe_checkpoint_ids_are_rejected() -> None:
+    data = sample_plan_dict()
+    data["cases"][0]["evidence_required"][0]["id"] = "../cp"
+    with pytest.raises(PlanError):
+        Plan.from_json(json.dumps(data, ensure_ascii=False))
+
+
+def test_extra_irreversible_patterns_roundtrip_and_validation() -> None:
+    data = sample_plan_dict()
+    data["safety"]["extra_irreversible_patterns"] = ["清退余额"]
+    plan = Plan.from_json(json.dumps(data, ensure_ascii=False))
+    assert plan.safety.extra_irreversible_patterns == ["清退余额"]
+    assert plan.to_dict()["safety"]["extra_irreversible_patterns"] == ["清退余额"]
+    assert "extra_irreversible_patterns" not in make_plan().safety.to_dict()
+    data["safety"]["extra_irreversible_patterns"] = ["  "]
+    with pytest.raises(PlanError):
+        Plan.from_json(json.dumps(data, ensure_ascii=False))
+
+
+def test_run_id_validation() -> None:
+    assert is_safe_run_id(new_run_id())
+    assert is_safe_run_id("smoke-3_a.b")
+    for bad in ["", "..", "../x", "/abs/path", "a/b", "a\\b", ".hidden", "has space", None, 7]:
+        assert not is_safe_run_id(bad)
+
+
+def test_irreversible_patterns() -> None:
+    assert SAFETY_BLOCKED_PREFIX == "safety-blocked:"
+    assert match_irreversible("立即支付") == "支付"
+    assert match_irreversible("永久删除笔记") == "删除"
+    assert match_irreversible("Publish site") == "publish"
+    assert match_irreversible("Send Email") == "send email"
+    assert match_irreversible("确认订单") == "确认订单"
+    assert match_irreversible("保存", "新建笔记", "搜索笔记", "标题", "正文", "周末去杭州") is None
+    assert match_irreversible("清退余额") is None
+    assert match_irreversible("清退余额", extra_patterns=["清退余额"]) == "清退余额"
+    assert "支付" in DEFAULT_IRREVERSIBLE_PATTERNS

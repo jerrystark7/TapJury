@@ -6,6 +6,7 @@ reads and writes the structures defined here, following docs/contracts.md.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -14,6 +15,17 @@ from urllib.parse import urlparse
 
 SCHEMA_VERSION = 1
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# User ids, case ids and evidence checkpoint ids become path segments / JSON
+# keys; reject traversal and separators (docs/contracts.md section 15.2).
+IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def is_safe_identifier(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(IDENTIFIER_RE.fullmatch(value))
+        and ".." not in value
+    )
 
 
 class PlanError(ValueError):
@@ -223,14 +235,22 @@ class Safety:
     allow_irreversible: bool = False
     allow_remote: bool = False
     redact: list[str] = field(default_factory=list)
+    # Extra patterns that extend (never replace) the built-in irreversible
+    # action patterns in tapjury.shared.safety.
+    extra_irreversible_patterns: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "environment": self.environment,
             "allow_irreversible": self.allow_irreversible,
             "allow_remote": self.allow_remote,
             "redact": list(self.redact),
         }
+        if self.extra_irreversible_patterns:
+            data["extra_irreversible_patterns"] = list(
+                self.extra_irreversible_patterns
+            )
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Safety:
@@ -239,6 +259,9 @@ class Safety:
             allow_irreversible=bool(data.get("allow_irreversible", False)),
             allow_remote=bool(data.get("allow_remote", False)),
             redact=_str_list(data.get("redact")),
+            extra_irreversible_patterns=_str_list(
+                data.get("extra_irreversible_patterns")
+            ),
         )
 
 
@@ -335,6 +358,9 @@ class Plan:
             errors.append("safety.environment must be 'local'")
         if s.allow_irreversible:
             errors.append("safety.allow_irreversible is not supported; irreversible actions are forbidden")
+        for index, pattern in enumerate(s.extra_irreversible_patterns):
+            if not _is_text(pattern):
+                errors.append(f"safety.extra_irreversible_patterns[{index}] must be a non-empty string")
 
         if not self.users:
             errors.append("at least one user is required")
@@ -343,6 +369,10 @@ class Plan:
             label = f"users[{index}]"
             if not _is_text(user.user_id):
                 errors.append(f"{label}.user_id is required")
+            elif not is_safe_identifier(user.user_id):
+                errors.append(
+                    f"{label}.user_id contains unsafe characters (allowed: letters, digits, . _ -, no '..', max 64)"
+                )
             elif user.user_id in user_ids:
                 errors.append(f"duplicate user_id: {user.user_id}")
             user_ids.add(user.user_id)
@@ -360,6 +390,10 @@ class Plan:
             label = f"cases[{index}]"
             if not _is_text(case.case_id):
                 errors.append(f"{label}.case_id is required")
+            elif not is_safe_identifier(case.case_id):
+                errors.append(
+                    f"{label}.case_id contains unsafe characters (allowed: letters, digits, . _ -, no '..', max 64)"
+                )
             elif case.case_id in case_ids:
                 errors.append(f"duplicate case_id: {case.case_id}")
             case_ids.add(case.case_id)
@@ -381,6 +415,10 @@ class Plan:
             for cp_index, checkpoint in enumerate(case.evidence_required):
                 if not _is_text(checkpoint.id):
                     errors.append(f"{label}.evidence_required[{cp_index}].id is required")
+                elif not is_safe_identifier(checkpoint.id):
+                    errors.append(
+                        f"{label}.evidence_required[{cp_index}].id contains unsafe characters"
+                    )
                 elif checkpoint.id in checkpoint_ids:
                     errors.append(f"{label}.evidence_required duplicate id: {checkpoint.id}")
                 checkpoint_ids.add(checkpoint.id)
