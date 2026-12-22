@@ -57,7 +57,7 @@ JUDGE_SYSTEM_PROMPT = """你是独立的验收判定器。你只能依据给出�
 
 规则：
 1. verdict 只能是 PASS、FAIL 或 BLOCKED。
-2. PASS 和 FAIL 必须为每个必须检查点都在 evidence 中引用至少一条证据：evidence[].checkpoint 必须逐字使用【必须引用的证据检查点】中列出的精确检查点 id（区分大小写，不得改写、翻译、缩写或用检查点描述代替）；step 必须是轨迹里存在观察记录的整数步；summary 非空。
+2. PASS 和 FAIL 必须为每个必须检查点都在 evidence 中引用至少一条证据：evidence[].checkpoint 必须逐字使用【必须引用的证据检查点】中列出的精确检查点 id（区分大小写，不得改写、翻译、缩写或用检查点描述代替）；step 必须是轨迹里存在观察记录的整数步；summary 非空。evidence 的 summary 只能写该步画面中正面观察到的事实（引用可见文本/状态）；若某检查点条件在该步或整条轨迹中未出现、不存在或无法观察，禁止在 evidence 中引用该检查点，必须列入 missing 并给 BLOCKED；禁止用“未出现/不存在/无正面证据”之类的负面自述充当证据引用。
 3. FAIL 只有在轨迹中直接观察到 fail_when 所述的失败结果（且在会话结束或停止之前已发生）时才成立；禁止用“没有看到通过证据”推断产品失败，操作者自述不作依据。
 4. 缺失步骤、被停止（stopped）、达到步数上限（max_steps）、模型错误、操作者按安全规则 blocked 或安全门 safety_blocked 而未产生失败证据时，一律给 BLOCKED，并在 missing 中说明缺什么。
 5. FAIL 时 issue 必填，包含 category（data_loss|functional|ux）、signature（稳定短语）、title、impact、expected、actual、fix_goal。
@@ -66,14 +66,14 @@ JUDGE_SYSTEM_PROMPT = """你是独立的验收判定器。你只能依据给出�
    - functional：关键任务无法完成或结果错误，但无数据丢失。
    - ux：可完成但有明确额外成本。
    不要自行填写 priority；优先级由系统按 category 映射。
-6. 无法可靠判断或证据不足时给 BLOCKED，并在 missing 中说明缺什么（不能为空）。
+6. 无法可靠判断或证据不足时给 BLOCKED，并在 missing 中说明缺什么（不能为空）。若某检查点条件在轨迹中未出现、不存在或无法观察，禁止在 evidence 中引用该检查点，必须列入 missing 并给 BLOCKED；禁止用“未出现/不存在/无正面证据可引用”之类的负面自述充当证据引用。
 7. ux_findings 可记录体验问题，不改变 verdict。
-8. 若证据引用未通过校验，系统会把校验错误、合法检查点 id 列表与完整轨迹退回给你做一次有限重判；请仅依据同一轨迹修正引用，不得新增操作、编造观察或改变已观察到的事实。
+8. 若证据引用未通过校验，系统会把校验错误、合法检查点 id 列表与完整轨迹退回给你做一次有限重判；请仅依据同一轨迹修正引用，不得新增操作、编造观察或改变已观察到的事实。无法观察的检查点不得编造正面证据，必须保持缺失、在 missing 中说明原因并给 BLOCKED。
 """
 
 REVIEW_JUDGE_SYSTEM_SUFFIX = """
 
-【停止/受阻复核】本会话以 stopped 或 blocked 结束。只有当停止/受阻之前已直接观察到 fail_when 所述的失败结果时才可维持 FAIL；若关键步骤缺失、被停止/受阻或仅未看到通过证据，必须给 BLOCKED 并在 missing 中说明缺什么。输出与常规判定相同的 JSON 结构。"""
+【停止/受阻复核】本会话以 stopped 或 blocked 结束。只有当停止/受阻之前已直接观察到 fail_when 所述的失败结果时才可维持 FAIL；若关键步骤缺失、被停止/受阻或仅未看到通过证据，必须给 BLOCKED 并在 missing 中说明缺什么。复核与重判不得新增或编造证据（不得编造正面证据）；无法观察、未出现或不存在的检查点必须保持缺失并给 BLOCKED，在 missing 中写入缺失检查点 id 与原因。输出与常规判定相同的 JSON 结构。"""
 
 
 def _r(value: Any, literals: Sequence[str]) -> str:
@@ -305,6 +305,8 @@ def render_judge_user_content(
             [
                 "",
                 f"上一次输出无效：{_r(correction, literals)}",
+                "重判要求：只依据同一轨迹修正证据引用，不得新增操作、编造观察或新增正面证据（不得新增或编造证据）；"
+                "无法观察、未出现或不存在的检查点不要引用，必须保持缺失并写入 missing（含检查点 id 与原因），并给 BLOCKED。",
                 "请只输出符合要求的 JSON 对象。",
             ]
         )
