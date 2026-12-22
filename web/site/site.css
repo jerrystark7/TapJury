@@ -875,6 +875,70 @@ body.site-page {
   display: none !important;
 }
 
+/* Sample replay arrival feedback (focus frame / single hit ripple). Both live
+   inside .frame-canvas so they follow the same crop/scale as the pointer. */
+.sample-window[data-user="c1"] .sample-focus,
+.sample-window[data-user="c1"] .sample-ripple {
+  border-color: var(--user-c1);
+}
+
+.sample-window[data-user="c2"] .sample-focus,
+.sample-window[data-user="c2"] .sample-ripple {
+  border-color: var(--user-c2);
+}
+
+.sample-window[data-user="c3"] .sample-focus,
+.sample-window[data-user="c3"] .sample-ripple {
+  border-color: var(--user-c3);
+}
+
+.sample-focus {
+  position: absolute;
+  z-index: 2;
+  box-sizing: border-box;
+  border: 2px solid var(--user-c1);
+  border-radius: 3px;
+  outline: 2px solid #fff;
+  outline-offset: -1px;
+  pointer-events: none;
+}
+
+.sample-focus[hidden] {
+  display: none !important;
+}
+
+.sample-ripple {
+  position: absolute;
+  z-index: 4;
+  box-sizing: border-box;
+  width: 28px;
+  height: 28px;
+  margin-left: -14px;
+  margin-top: -14px;
+  border-radius: 50%;
+  border: 2px solid var(--user-c1);
+  box-shadow: 0 0 0 1px #fff inset;
+  pointer-events: none;
+  animation: sample-ripple 220ms ease-out forwards;
+}
+
+@keyframes sample-ripple {
+  from {
+    transform: scale(0.2857);
+    opacity: 0.95;
+  }
+  to {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+.hero-demo[data-demo-state="running"] .sample-focus,
+.hero-demo[data-demo-state="running"] .sample-ripple {
+  visibility: hidden !important;
+  opacity: 0 !important;
+}
+
 .frame-full-link {
   position: absolute;
   right: 8px;
@@ -2378,5 +2442,10 @@ code {
   .agent-step {
     animation: none !important;
     transition: none !important;
+  }
+  .sample-ripple {
+    animation: none !important;
+    opacity: 0.9;
+    transform: scale(1);
   }
 }

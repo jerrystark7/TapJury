@@ -22,6 +22,7 @@
   const DEMO_MS = 3100;
   const DEMO_SWITCH_MS = 2820;
   const SCROLL_DURATIONS = { evidence: 1340, fix: 680, agent: 900 };
+  const SAMPLE_RIPPLE_LIFETIME_MS = 700;
 
   const SHOWCASE = [
     {
@@ -93,6 +94,7 @@
     sampleDrag: false,
     sampleFrameSizes: {},
     sampleTagSizes: {},
+    sampleImages: {},
     sampleResizeRaf: 0,
     demo: { raf: 0, running: false, start: 0, elapsed: 0, hiddenPaused: false, geo: null, skipped: false },
     demoEls: null,
@@ -1421,6 +1423,91 @@
     return times;
   }
 
+  function resolveStepAction(step, actions, seq) {
+    if (!Number.isInteger(step)) return null;
+    const matches = actions.filter((action) => Number.isInteger(action.step) && action.step === step);
+    if (!matches.length) return null;
+    const ordered = matches.slice().sort((a, b) => a.seq - b.seq || a.time - b.time);
+    let pick = ordered[0];
+    for (const action of ordered) {
+      if (action.seq <= seq) pick = action;
+      else break;
+    }
+    return pick;
+  }
+
+  /* The runner can emit events in the old order (frames captured while an
+     action ran may precede the action event) or the T-058 order (action →
+     buffered frames → observation). In both cases an observation/frame whose
+     step, capture time or position in the action window belongs to an action
+     is owned by that action and must wait for its pointer animation to land. */
+  function resolveEventOwner(item, actions) {
+    const byStep = resolveStepAction(item.step, actions, item.seq);
+    if (byStep) return byStep;
+    const times = [item.time];
+    if (Number.isFinite(item.captureMs)) times.push(item.captureMs);
+    let best = null;
+    actions.forEach((action) => {
+      if (!(action.seq < item.seq)) return;
+      const duration = action.hasMoves ? action.moveDurationMs : 0;
+      const from = action.time - duration - 0.5;
+      const to = action.time + duration + 0.5;
+      if (!times.some((value) => value >= from && value <= to)) return;
+      if (
+        !best ||
+        action.seq > best.seq ||
+        (action.seq === best.seq && action.time >= best.time)
+      ) {
+        best = action;
+      }
+    });
+    return best;
+  }
+
+  function resolveFrameOwner(frame, actions) {
+    const byStep = resolveStepAction(frame.step, actions, frame.seq);
+    if (byStep) return byStep;
+    const times = [frame.time, frame.capturedMs];
+    let prior = null;
+    let later = null;
+    actions.forEach((action) => {
+      const duration = action.hasMoves ? action.moveDurationMs : 0;
+      const from = action.time - duration - 0.5;
+      const to = action.time + duration + 0.5;
+      if (!times.some((value) => Number.isFinite(value) && value >= from && value <= to)) return;
+      if (action.seq < frame.seq) {
+        if (!prior || action.seq > prior.seq) prior = action;
+      } else if (!later || action.seq < later.seq) {
+        later = action;
+      }
+    });
+    return prior || later || null;
+  }
+
+  function observationIsSuperseded(entry, obs) {
+    const actions = entry.actions || [];
+    const owner = obs.ownerAction || null;
+    let startIndex = 0;
+    if (owner) {
+      const idx = actions.indexOf(owner);
+      startIndex = idx >= 0 ? idx + 1 : 0;
+    }
+    for (let i = startIndex; i < actions.length; i += 1) {
+      const action = actions[i];
+      if (action === owner) continue;
+      // Actions are ordered by replay time. A newer action that starts before
+      // this observation could be displayed drops it as stale pending state:
+      // never paint an old result on top of the new action's frame.
+      if (action.relT >= obs.displayAt - 0.0001) break;
+      const newer =
+        Number.isInteger(action.step) && Number.isInteger(obs.step)
+          ? action.step > obs.step
+          : action.seq > (owner ? owner.seq : obs.seq);
+      if (newer) return true;
+    }
+    return false;
+  }
+
   function buildSampleModel(runId, events) {
     const runStarted = events.find((event) => event && event.type === "run_started");
     const target =
@@ -1450,10 +1537,25 @@
         .sort((a, b) => a.seq - b.seq || a.order - b.order);
       const actions = [];
       const rawObservations = [];
+      const rawFrames = [];
       caseEvents.forEach((item) => {
         const event = item.event;
         if (!event || !event.data || typeof event.data !== "object") return;
         const data = event.data;
+        if (event.type === "frame") {
+          const capturedRaw = Number(data.ts_ms);
+          rawFrames.push({
+            seq: item.seq,
+            time: item.time,
+            captureMs: Number.isFinite(capturedRaw) ? capturedRaw : null,
+            path: typeof data.path === "string" ? data.path : "",
+            step:
+              data.step !== undefined && data.step !== null && Number.isFinite(Number(data.step))
+                ? Number(data.step)
+                : null,
+          });
+          return;
+        }
         if (event.type === "action") {
           const moves = normalizeMoves(data.moves);
           const hit =
@@ -1483,15 +1585,19 @@
             time: item.time,
             type: data.type ? String(data.type) : "",
             description: data.description ? String(data.description) : "",
+            hit: hit,
+            focus: focus,
             landing: landing,
             elementBox: normalizeElementBox(data.element_box),
             moves: moves,
             hasMoves: hasMoves,
             moveDurationMs: moves.length ? moves[moves.length - 1].t : 0,
             relT: 0,
+            arriveRelT: 0,
           });
           return;
         }
+        if (event.type !== "observation") return;
         if (data.app_state !== "open") return;
         if (typeof data.screenshot !== "string" || !data.screenshot) return;
         const viewport =
@@ -1501,28 +1607,28 @@
           Number(data.viewport.height) > 0
             ? { width: Number(data.viewport.width), height: Number(data.viewport.height) }
             : { width: 1280, height: 800 };
+        const captureRaw = Number(data.ts_ms);
         rawObservations.push({
           step: data.step,
           seq: item.seq,
           time: item.time,
+          captureMs: Number.isFinite(captureRaw) ? captureRaw : null,
           screenshot: data.screenshot,
           text: String(data.text || ""),
           viewport: viewport,
         });
       });
-      const actionsByStep = new Map();
-      actions.forEach((action) => {
-        if (Number.isInteger(action.step) && !actionsByStep.has(action.step)) {
-          actionsByStep.set(action.step, action);
-        }
-      });
+      actions.sort((a, b) => a.time - b.time || a.seq - b.seq);
       const observations = rawObservations.map((obs) => {
-        const action = Number.isInteger(obs.step) ? actionsByStep.get(obs.step) || null : null;
+        const ownerAction = resolveEventOwner(obs, actions);
+        const stepAction = resolveStepAction(obs.step, actions, obs.seq);
+        const action = stepAction || ownerAction;
         const hasMoves = Boolean(action && action.hasMoves);
         return {
           step: obs.step,
           seq: obs.seq,
           time: obs.time,
+          captureMs: obs.captureMs,
           screenshot: obs.screenshot,
           text: obs.text,
           viewport: obs.viewport,
@@ -1533,12 +1639,15 @@
           hasMoves: hasMoves,
           snapshot: !hasMoves,
           action: action,
+          ownerAction: ownerAction,
           relT: 0,
+          captureRelT: 0,
+          displayAt: 0,
+          cancelled: false,
         };
       });
       if (!observations.length) return;
       observations.sort((a, b) => a.time - b.time || a.seq - b.seq);
-      actions.sort((a, b) => a.time - b.time || a.seq - b.seq);
       cases.push({
         caseId: spec.caseId,
         slot: spec.slot,
@@ -1547,6 +1656,8 @@
         userId: "U" + (index + 1),
         observations: observations,
         actions: actions,
+        rawFrames: rawFrames,
+        frames: [],
       });
     });
     if (cases.length !== SHOWCASE.length) return null;
@@ -1557,11 +1668,49 @@
     cases.forEach((entry) => {
       entry.actions.forEach((action) => {
         action.relT = Math.max(0, action.time - baseT);
+        action.arriveRelT = action.relT + (action.hasMoves ? action.moveDurationMs : 0);
         durationMs = Math.max(durationMs, action.relT + (action.moveDurationMs || 0));
       });
+      entry.actions.sort((a, b) => a.relT - b.relT || a.seq - b.seq);
       entry.observations.forEach((obs) => {
         obs.relT = Math.max(0, obs.time - baseT);
+        obs.captureRelT = Number.isFinite(obs.captureMs) ? Math.max(0, obs.captureMs - baseT) : obs.relT;
+        // A step observation captured while its action was still moving (old
+        // sample order or T-058 action → frames → observation) is owned by that
+        // action and only becomes displayable once the pointer reaches hit/focus.
+        const owner = obs.ownerAction;
+        const gate = owner ? owner.relT + (owner.hasMoves ? owner.moveDurationMs : 0) : 0;
+        obs.displayAt = Math.max(obs.relT, gate);
+        durationMs = Math.max(durationMs, obs.displayAt);
       });
+      entry.observations.sort(
+        (a, b) => a.displayAt - b.displayAt || a.seq - b.seq || a.relT - b.relT
+      );
+      entry.observations.forEach((obs) => {
+        obs.cancelled = observationIsSuperseded(entry, obs);
+      });
+      // Real activity frames are never painted as step pictures by the site
+      // sample; keep their ownership/gated display time so a future frame view
+      // follows the same hit-before-frame rule instead of showing early.
+      entry.frames = (entry.rawFrames || []).map((frame) => {
+        const owner = resolveFrameOwner(frame, entry.actions);
+        const relT = Math.max(0, frame.time - baseT);
+        const captureRelT = Number.isFinite(frame.captureMs)
+          ? Math.max(0, frame.captureMs - baseT)
+          : relT;
+        const gate = owner ? owner.relT + (owner.hasMoves ? owner.moveDurationMs : 0) : 0;
+        return {
+          seq: frame.seq,
+          time: frame.time,
+          path: frame.path,
+          step: frame.step,
+          relT: relT,
+          captureRelT: captureRelT,
+          ownerAction: owner,
+          displayAt: Math.max(relT, captureRelT, gate),
+        };
+      });
+      delete entry.rawFrames;
     });
     return {
       runId: runId,
@@ -1572,29 +1721,121 @@
     };
   }
 
-  function pickObservationAt(observations, timeMs) {
-    if (!observations.length) return null;
-    let chosen = observations[0];
-    for (let i = 0; i < observations.length; i += 1) {
-      if (observations[i].relT <= timeMs) chosen = observations[i];
-      else break;
-    }
-    return chosen;
-  }
-
-  function pointerStateForTime(entry, obs, timeMs) {
+  function latestActionAt(entry, timeMs) {
     let latest = null;
     (entry.actions || []).forEach((action) => {
       if (action.relT <= timeMs + 0.0001) {
         if (
           !latest ||
-          action.relT > latest.relT ||
-          (action.relT === latest.relT && action.seq > latest.seq)
+          action.relT > latest.relT + 1e-9 ||
+          (Math.abs(action.relT - latest.relT) <= 1e-9 && action.seq > latest.seq)
         ) {
           latest = action;
         }
       }
     });
+    return latest;
+  }
+
+  function selectObservationAt(entry, timeMs) {
+    const observations = entry.observations || [];
+    if (!observations.length) return null;
+    const now = timeMs + 0.0001;
+    const active = latestActionAt(entry, timeMs);
+    const moving = Boolean(
+      active && active.hasMoves && Math.max(0, timeMs - active.relT) < active.moveDurationMs
+    );
+    let chosen = null;
+    for (let i = 0; i < observations.length; i += 1) {
+      const obs = observations[i];
+      if (obs.cancelled) continue;
+      if (obs.displayAt > now) continue;
+      // While an action's pointer is still moving, never show a frame or step
+      // text that became pending after that action started (pre-action only).
+      if (moving && active && obs.displayAt > active.relT + 0.0001) continue;
+      if (
+        !chosen ||
+        obs.displayAt > chosen.displayAt + 1e-9 ||
+        (Math.abs(obs.displayAt - chosen.displayAt) <= 1e-9 && obs.seq >= chosen.seq)
+      ) {
+        chosen = obs;
+      }
+    }
+    if (chosen) return chosen;
+    return observations.find((obs) => !obs.cancelled) || observations[0];
+  }
+
+  function actionIsSupersededBeforeArrival(entry, action) {
+    const actions = entry.actions || [];
+    const idx = actions.indexOf(action);
+    if (idx < 0) return false;
+    const arriveAt = action.relT + (action.hasMoves ? action.moveDurationMs : 0);
+    for (let i = idx + 1; i < actions.length; i += 1) {
+      const later = actions[i];
+      if (later.relT >= arriveAt - 0.0001) break;
+      const newer =
+        Number.isInteger(later.step) && Number.isInteger(action.step)
+          ? later.step > action.step
+          : later.seq > action.seq;
+      if (newer) return true;
+    }
+    return false;
+  }
+
+  function feedbackForTime(entry, timeMs) {
+    const latest = latestActionAt(entry, timeMs);
+    let focus = null;
+    if (latest && latest.type === "fill" && latest.focus) {
+      const elapsed = Math.max(0, timeMs - latest.relT);
+      const arrived = !latest.hasMoves || elapsed >= latest.moveDurationMs;
+      if (arrived) {
+        const box =
+          latest.elementBox ||
+          {
+            left: latest.focus.x - 32,
+            top: latest.focus.y - 14,
+            width: 64,
+            height: 28,
+          };
+        focus = { box: box, step: latest.step, action: latest };
+      }
+    }
+    const ripples = [];
+    (entry.actions || []).forEach((action) => {
+      if (!(action.type === "click" || action.type === "select")) return;
+      if (!action.hit) return;
+      if (actionIsSupersededBeforeArrival(entry, action)) return;
+      const arriveAt = action.relT + (action.hasMoves ? action.moveDurationMs : 0);
+      if (timeMs + 0.0001 < arriveAt) return;
+      const age = timeMs - arriveAt;
+      if (age > SAMPLE_RIPPLE_LIFETIME_MS) return;
+      ripples.push({
+        key: "step:" + String(action.step) + ":seq:" + String(action.seq),
+        step: action.step,
+        point: action.hit,
+        arriveAt: arriveAt,
+      });
+    });
+    return { focus: focus, ripples: ripples };
+  }
+
+  function sampleViewStateAt(entry, timeMs) {
+    const obs = selectObservationAt(entry, timeMs);
+    const active = latestActionAt(entry, timeMs);
+    const moving = Boolean(
+      active && active.hasMoves && Math.max(0, timeMs - active.relT) < active.moveDurationMs
+    );
+    return {
+      obs: obs,
+      activeAction: active,
+      moving: moving,
+      pointerState: pointerStateForTime(entry, obs, timeMs),
+      feedback: feedbackForTime(entry, timeMs),
+    };
+  }
+
+  function pointerStateForTime(entry, obs, timeMs) {
+    const latest = latestActionAt(entry, timeMs);
     if (latest && latest.hasMoves) {
       const elapsed = Math.max(0, timeMs - latest.relT);
       const point = sampleMoveAt(latest.moves, elapsed);
@@ -1607,6 +1848,15 @@
           kind: latest.landing ? latest.landing.kind : "hit",
         };
       }
+    }
+    if (latest && latest.landing) {
+      return {
+        point: { x: latest.landing.x, y: latest.landing.y },
+        moving: false,
+        hasMoves: false,
+        snapshot: true,
+        kind: latest.landing.kind,
+      };
     }
     if (obs && obs.landing) {
       return {
@@ -1710,7 +1960,7 @@
     return Math.round(frame.clientWidth) + "x" + Math.round(frame.clientHeight);
   }
 
-  function computeSampleCrop(win, obs, pointerState, tagSize) {
+  function computeSampleCrop(win, obs, pointerState, tagSize, extraBox) {
     const frame = win ? win.querySelector(".sample-frame") : null;
     if (!frame) return null;
     const frameRect = frame.getBoundingClientRect();
@@ -1754,6 +2004,9 @@
     }
     if (obs && obs.landing) {
       include(obs.landing.x, obs.landing.y, obs.landing.x, obs.landing.y);
+    }
+    if (extraBox) {
+      include(extraBox.left, extraBox.top, extraBox.right, extraBox.bottom);
     }
     const pointerPoint = pointerState && pointerState.point ? pointerState.point : null;
     if (pointerPoint) {
@@ -1892,10 +2145,105 @@
       .join(",");
   }
 
-  function renderWindowObservation(entry, obs, timeMs) {
-    if (!state.sample || !obs) return;
+  function sampleTextForObservation(obs) {
+    const parts = [obs.hasMoves ? "活动画面" : "步骤快照"];
+    if (Number.isInteger(obs.step)) parts.push("第 " + obs.step + " 步");
+    if (obs.actionDescription) parts.push(obs.actionDescription);
+    return parts.join(" · ");
+  }
+
+  function resetSampleRuntime() {
+    if (!state.sample) return;
+    state.sample.cases.forEach((entry) => {
+      entry.runtime = {
+        committed: null,
+        token: 0,
+        pendingObs: null,
+        ripplesShown: new Set(),
+      };
+    });
+  }
+
+  function ensureSampleImageLoaded(url, callback) {
+    if (!url) {
+      callback(false);
+      return;
+    }
+    if (!state.sampleImages) state.sampleImages = {};
+    const cache = state.sampleImages;
+    let record = cache[url];
+    if (!record) {
+      record = { status: "loading", waiters: [] };
+      cache[url] = record;
+      const pre = new Image();
+      const finish = (ok) => {
+        record.status = ok ? "loaded" : "error";
+        const waiters = record.waiters.splice(0);
+        waiters.forEach((fn) => {
+          try {
+            fn(ok);
+          } catch (err) {
+            /* keep playback running even if a callback fails */
+          }
+        });
+      };
+      pre.onload = () => {
+        if (typeof pre.decode === "function") {
+          pre.decode().then(
+            () => finish(true),
+            () => finish(true)
+          );
+        } else {
+          finish(true);
+        }
+      };
+      pre.onerror = () => finish(false);
+      pre.src = url;
+    }
+    if (record.status === "loaded") {
+      callback(true);
+      return;
+    }
+    if (record.status === "error") {
+      callback(false);
+      return;
+    }
+    record.waiters.push(callback);
+  }
+
+  function prefetchSampleImages(model) {
+    if (!model) return;
+    model.cases.forEach((entry) => {
+      entry.observations.forEach((obs) => {
+        const url = sampleAssetUrl(obs.screenshot);
+        if (url) ensureSampleImageLoaded(url, () => {});
+      });
+    });
+  }
+
+  function ensureSampleFeedbackNodes(win) {
+    const canvas = win.querySelector(".frame-canvas");
+    if (!canvas) return null;
+    let focus = canvas.querySelector(".sample-focus");
+    if (!focus) {
+      focus = document.createElement("div");
+      focus.className = "sample-focus";
+      focus.setAttribute("aria-hidden", "true");
+      focus.hidden = true;
+      canvas.append(focus);
+    }
+    return { canvas: canvas, focus: focus };
+  }
+
+  function commitSampleObservation(entry, obs) {
+    if (!entry || !obs) return;
     const win = document.querySelector('.sample-window[data-case-id="' + entry.caseId + '"]');
     if (!win) return;
+    const runtime = entry.runtime;
+    if (runtime) {
+      runtime.committed = obs;
+      runtime.pendingObs = null;
+    }
     const url = sampleAssetUrl(obs.screenshot);
     const img = win.querySelector("[data-sample-img]");
     if (img && url) {
@@ -1915,52 +2263,155 @@
     }
     const fullLink = win.querySelector("[data-full-link]");
     if (fullLink && url) fullLink.href = url;
-    if (Number.isInteger(obs.step)) win.dataset.step = String(obs.step);
-    else delete win.dataset.step;
-    win.dataset.snapshot = obs.snapshot ? "1" : "0";
-    win.dataset.viewport = obs.viewport.width + "x" + obs.viewport.height;
-    const frame = win.querySelector(".sample-frame");
-    if (frame) state.sampleFrameSizes[entry.caseId] = sampleFrameSizeKey(frame);
     const stepEl = win.querySelector('[data-step-text="' + entry.caseId + '"]');
-    if (stepEl) {
-      const parts = [obs.hasMoves ? "活动画面" : "步骤快照"];
-      if (Number.isInteger(obs.step)) parts.push("第 " + obs.step + " 步");
-      if (obs.actionDescription) parts.push(obs.actionDescription);
-      stepEl.textContent = parts.join(" · ");
-    }
+    if (stepEl) stepEl.textContent = sampleTextForObservation(obs);
     const thumb = document.querySelector('[data-thumb-img="' + entry.caseId + '"]');
     if (thumb && url && thumb.getAttribute("src") !== url) {
       thumb.dataset.samplePath = SAMPLE_SOURCE + "/" + obs.screenshot;
       thumb.src = url;
     }
+  }
+
+  function applySampleFeedback(entry, win, canvas, viewport, feedback) {
+    if (!canvas) return;
+    const runtime = entry.runtime;
+    if (!runtime) return;
+    const focusEl = canvas.querySelector(".sample-focus");
+    const fb = feedback || { focus: null, ripples: [] };
+    const vp =
+      viewport && viewport.width > 0 && viewport.height > 0
+        ? viewport
+        : { width: 1280, height: 800 };
+    if (focusEl) {
+      if (fb.focus && fb.focus.box) {
+        const box = fb.focus.box;
+        focusEl.hidden = false;
+        focusEl.dataset.step = Number.isInteger(fb.focus.step) ? String(fb.focus.step) : "";
+        focusEl.style.left = ((box.left / vp.width) * 100).toFixed(3) + "%";
+        focusEl.style.top = ((box.top / vp.height) * 100).toFixed(3) + "%";
+        focusEl.style.width = ((box.width / vp.width) * 100).toFixed(3) + "%";
+        focusEl.style.height = ((box.height / vp.height) * 100).toFixed(3) + "%";
+      } else {
+        focusEl.hidden = true;
+        delete focusEl.dataset.step;
+        focusEl.style.left = "";
+        focusEl.style.top = "";
+        focusEl.style.width = "";
+        focusEl.style.height = "";
+      }
+    }
+    const activeKeys = new Set(fb.ripples.map((item) => item.key));
+    $$(".sample-ripple", canvas).forEach((node) => {
+      if (!activeKeys.has(node.dataset.rippleKey)) {
+        if (node.parentNode) node.parentNode.removeChild(node);
+      }
+    });
+    const shown = runtime.ripplesShown || (runtime.ripplesShown = new Set());
+    Array.from(shown).forEach((key) => {
+      if (!activeKeys.has(key)) shown.delete(key);
+    });
+    fb.ripples.forEach((ripple) => {
+      if (shown.has(ripple.key)) return;
+      shown.add(ripple.key);
+      const ring = document.createElement("span");
+      ring.className = "sample-ripple";
+      ring.setAttribute("aria-hidden", "true");
+      ring.dataset.rippleKey = ripple.key;
+      if (Number.isInteger(ripple.step)) ring.dataset.step = String(ripple.step);
+      ring.style.left = ((ripple.point.x / vp.width) * 100).toFixed(3) + "%";
+      ring.style.top = ((ripple.point.y / vp.height) * 100).toFixed(3) + "%";
+      canvas.append(ring);
+      window.setTimeout(() => {
+        if (ring.parentNode) ring.parentNode.removeChild(ring);
+      }, SAMPLE_RIPPLE_LIFETIME_MS + 50);
+    });
+  }
+
+  function renderWindowObservation(entry, viewState, timeMs) {
+    if (!state.sample || !viewState || !viewState.obs) return;
+    const targetObs = viewState.obs;
+    const win = document.querySelector('.sample-window[data-case-id="' + entry.caseId + '"]');
+    if (!win) return;
+    const runtime =
+      entry.runtime ||
+      (entry.runtime = { committed: null, token: 0, pendingObs: null, ripplesShown: new Set() });
+    if (Number.isInteger(targetObs.step)) win.dataset.step = String(targetObs.step);
+    else delete win.dataset.step;
+    win.dataset.snapshot = targetObs.snapshot ? "1" : "0";
+    win.dataset.viewport = targetObs.viewport.width + "x" + targetObs.viewport.height;
+    const frame = win.querySelector(".sample-frame");
+    if (frame) state.sampleFrameSizes[entry.caseId] = sampleFrameSizeKey(frame);
     const ptr = win.querySelector('[data-landing="' + entry.caseId + '"]');
-    let pointerState = null;
+    const pointerState = viewState.pointerState;
     let tagSize = state.sampleTagSizes[entry.caseId] || null;
-    if (ptr) {
-      pointerState = pointerStateForTime(entry, obs, timeMs);
-      if (pointerState) {
-        fillPointer(ptr, entry.slot, entry.name);
-        ptr.hidden = false;
-        const tag = ptr.querySelector(".ptr-tag");
-        if (tag) {
-          const width = tag.offsetWidth;
-          const height = tag.offsetHeight;
-          if (width > 0 && height > 0) {
-            tagSize = { width: width, height: height };
-            state.sampleTagSizes[entry.caseId] = tagSize;
-          }
+    if (ptr && pointerState) {
+      fillPointer(ptr, entry.slot, entry.name);
+      ptr.hidden = false;
+      const tag = ptr.querySelector(".ptr-tag");
+      if (tag) {
+        const width = tag.offsetWidth;
+        const height = tag.offsetHeight;
+        if (width > 0 && height > 0) {
+          tagSize = { width: width, height: height };
+          state.sampleTagSizes[entry.caseId] = tagSize;
         }
       }
     }
-    const crop = computeSampleCrop(win, obs, pointerState, tagSize);
-    if (crop) applySampleCrop(win, crop);
+    // Arrival comes first: pointer at hit/focus and one feedback ring/focus
+    // frame appear before the pending new frame/text is committed below.
     if (ptr) {
       if (pointerState) {
-        positionSamplePointer(ptr, win, obs.viewport, pointerState.point, pointerState);
+        positionSamplePointer(
+          ptr,
+          win,
+          targetObs.viewport,
+          pointerState.point,
+          pointerState
+        );
       } else {
         ptr.hidden = true;
       }
     }
+    const feedbackNodes = ensureSampleFeedbackNodes(win);
+    if (feedbackNodes) {
+      applySampleFeedback(
+        entry,
+        win,
+        feedbackNodes.canvas,
+        targetObs.viewport,
+        viewState.feedback
+      );
+    }
+    const targetUrl = sampleAssetUrl(targetObs.screenshot);
+    const committed = runtime.committed;
+    const committedUrl = committed ? sampleAssetUrl(committed.screenshot) : null;
+    if (!committed || !targetUrl || targetUrl === committedUrl) {
+      runtime.token += 1;
+      runtime.pendingObs = null;
+      if (committed !== targetObs) commitSampleObservation(entry, targetObs);
+    } else if (runtime.pendingObs !== targetObs) {
+      const model = state.sample;
+      const token = ++runtime.token;
+      runtime.pendingObs = targetObs;
+      ensureSampleImageLoaded(targetUrl, (ok) => {
+        if (state.sample !== model || entry.runtime !== runtime) return;
+        if (runtime.token !== token || runtime.pendingObs !== targetObs) return;
+        runtime.pendingObs = null;
+        if (!ok) {
+          onSampleImageError();
+          return;
+        }
+        commitSampleObservation(entry, targetObs);
+        if (state.sample && state.mode === "sample") renderSampleAt(state.sampleTime);
+      });
+    }
+    const visualObs = runtime.committed || targetObs;
+    const extraBox =
+      viewState.activeAction && viewState.activeAction.elementBox
+        ? viewState.activeAction.elementBox
+        : null;
+    const crop = computeSampleCrop(win, visualObs, pointerState, tagSize, extraBox);
+    if (crop) applySampleCrop(win, crop);
   }
 
   function renderSampleAt(timeMs) {
@@ -1971,8 +2422,7 @@
     const heroDemo = $("#hero-demo");
     if (heroDemo) heroDemo.dataset.sampleTime = String(Math.round(t));
     state.sample.cases.forEach((entry) => {
-      const obs = pickObservationAt(entry.observations, t);
-      renderWindowObservation(entry, obs, t);
+      renderWindowObservation(entry, sampleViewStateAt(entry, t), t);
     });
     updateScrub(t);
     schedulePointerFlipRefresh();
@@ -2121,6 +2571,9 @@
       if (!model) throw new Error("sample frames unavailable");
       state.sample = model;
       state.sampleRunId = runId;
+      state.sampleImages = {};
+      resetSampleRuntime();
+      prefetchSampleImages(model);
       const heroDemo = $("#hero-demo");
       if (heroDemo) heroDemo.dataset.sampleDuration = String(model.durationMs);
       state.sampleLoading = false;
@@ -2471,6 +2924,18 @@
         canvas.style.clipPath = "inset(0 100% 0 0)";
         canvas.style.width = "";
         canvas.style.transform = "";
+        $$(".sample-ripple", canvas).forEach((node) => {
+          if (node.parentNode) node.parentNode.removeChild(node);
+        });
+        const focus = canvas.querySelector(".sample-focus");
+        if (focus) {
+          focus.hidden = true;
+          delete focus.dataset.step;
+          focus.style.left = "";
+          focus.style.top = "";
+          focus.style.width = "";
+          focus.style.height = "";
+        }
       }
       const img = win.querySelector("[data-sample-img]");
       if (img) img.removeAttribute("src");
@@ -2483,6 +2948,7 @@
       if (step) step.textContent = "";
     });
     $$("[data-thumb-img]").forEach((img) => img.removeAttribute("src"));
+    resetSampleRuntime();
     updateScrub(0);
   }
 

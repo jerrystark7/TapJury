@@ -1360,12 +1360,14 @@ MODEL_SETTINGS_STUB_JS = """
 def moves_replay_events_jsonl() -> bytes:
     """Deterministic stub sample events WITH real `moves` paths for T-037 tests.
 
-    Structure mirrors contracts-v3 §2/§3: step-0 frames first, then per case an
-    action with `moves` [[x,y,t_ms], ...] around 0.4 s and its observation at
-    ~0.9 s, and a final observation at ~1.4 s. High-resolution `ts_ms` keeps
-    real millisecond timing; frame paths reference the regenerated fixed
-    samples/replay-demo snapshot (run_id ``r-20261222T112158Z-97db``), which
-    also carries real `moves` in its own events.jsonl.
+    Structure mirrors the T-058 order ``action(moves) → buffered frames →
+    observation``: step-0 frames first, then per case an action with `moves`
+    [[x,y,t_ms], ...] around 0.4 s, its buffered activity frames, and its
+    observation at ~0.9 s, followed by a final observation at ~1.4 s.
+    High-resolution `ts_ms` keeps real millisecond timing; media paths reference
+    the regenerated fixed samples/replay-demo snapshot (run_id
+    ``r-20261222T112158Z-97db``), which also carries real `moves` in its own
+    events.jsonl.
     """
     base = 1_700_000_000_000
     target = {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "B", "platform": "web"}
@@ -1377,6 +1379,7 @@ def moves_replay_events_jsonl() -> bytes:
             "moves": [[100, 150, 0], [500, 150, 100], [886, 300, 200]],
             "hit": {"x": 886.0, "y": 300.0},
             "frames": ["evidence/N-01/step-0000.png", "evidence/N-01/step-0004.png", "evidence/N-01/step-0006.png"],
+            "frame_paths": ["live/frames/N-01/f-000004.jpg", "live/frames/N-01/f-000005.jpg"],
             "delta": 0,
         },
         {
@@ -1386,6 +1389,7 @@ def moves_replay_events_jsonl() -> bytes:
             "moves": [[200, 200, 0], [486, 567, 200]],
             "hit": {"x": 486.0, "y": 567.0},
             "frames": ["evidence/N-02/step-0000.png", "evidence/N-02/step-0003.png", "evidence/N-02/step-0006.png"],
+            "frame_paths": ["live/frames/N-02/f-000002.jpg", "live/frames/N-02/f-000003.jpg"],
             "delta": 2,
         },
         {
@@ -1395,6 +1399,7 @@ def moves_replay_events_jsonl() -> bytes:
             "moves": [[150, 300, 0], [300, 400, 100], [486, 567, 200]],
             "hit": {"x": 486.0, "y": 567.0},
             "frames": ["evidence/N-03/step-0000.png", "evidence/N-03/step-0007.png", "evidence/N-03/step-0009.png"],
+            "frame_paths": ["live/frames/N-03/f-000009.jpg", "live/frames/N-03/f-000010.jpg"],
             "delta": 4,
         },
     ]
@@ -1462,6 +1467,20 @@ def moves_replay_events_jsonl() -> bytes:
                 "moves": spec["moves"],
             },
         )
+        # New order: buffered activity frames emitted after the action and before
+        # the step observation they were captured during.
+        emit(
+            spec["case_id"],
+            "frame",
+            base + 460 + delta,
+            {"path": spec["frame_paths"][0], "ts_ms": base + 450 + delta, "step": 1},
+        )
+        emit(
+            spec["case_id"],
+            "frame",
+            base + 560 + delta,
+            {"path": spec["frame_paths"][1], "ts_ms": base + 550 + delta, "step": 1},
+        )
         emit(
             spec["case_id"],
             "observation",
@@ -1490,6 +1509,210 @@ def moves_replay_events_jsonl() -> bytes:
                 "text": "重开后的画面",
             },
         )
+    events.sort(key=lambda item: (item["ts_ms"], item["seq"]))
+    for index, event in enumerate(events, start=1):
+        event["seq"] = index
+    return ("\n".join(json.dumps(item, ensure_ascii=False) for item in events) + "\n").encode("utf-8")
+
+
+def ordered_replay_events_jsonl() -> bytes:
+    """Stub sample events exercising R9 ordering with T-058 ``action → frames → observation``.
+
+    Media paths point at real files in samples/replay-demo (run_id
+    ``r-20261222T112158Z-97db``):
+    - N-01: fill step 1 (moves 300..540 ms, observation at 700 ms) then click
+      save step 2 (moves 900..1100 ms, observation at 1250 ms); frames are
+      emitted between each action and its observation.
+    - N-02: step-1 fill observation is delayed to 1500 ms while step-2 click
+      starts at 800 ms (hit 1000 ms, observation 1150 ms), so the stale
+      pending step-1 result must be dropped.
+    - N-03: click switch (moves 300..540 ms, observation at 650 ms) plus a
+      final no-moves done step at 1900 ms to keep the timeline long enough for
+      expired-feedback checks.
+    """
+    base = 1_700_000_000_000
+    target = {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "B", "platform": "web"}
+    users = [
+        {"user_id": "U1", "name": "新手", "color_index": 0},
+        {"user_id": "U2", "name": "高频用户", "color_index": 1},
+        {"user_id": "U3", "name": "回访者", "color_index": 2},
+    ]
+    events: list[dict[str, Any]] = []
+    seq = 1
+
+    def emit(case_id: str | None, event_type: str, ts_ms: int, data: dict[str, Any]) -> None:
+        nonlocal seq
+        events.append(
+            {
+                "schema_version": 1,
+                "seq": seq,
+                "ts_ms": ts_ms,
+                "ts": "2026-12-22T00:00:00Z",
+                "run_id": "r-20261222T112158Z-97db",
+                "case_id": case_id,
+                "type": event_type,
+                "data": data,
+            }
+        )
+        seq += 1
+
+    def observation(case_id: str, ts_ms: int, step: int, screenshot: str, text: str) -> None:
+        emit(
+            case_id,
+            "observation",
+            ts_ms,
+            {
+                "step": step,
+                "app_state": "open",
+                "url": "http://127.0.0.1:8765/",
+                "title": "本地笔记",
+                "screenshot": screenshot,
+                "viewport": {"width": 1280, "height": 800},
+                "text": text,
+            },
+        )
+
+    def action(
+        case_id: str,
+        ts_ms: int,
+        step: int,
+        kind: str,
+        description: str,
+        moves: list[list[float]],
+        *,
+        hit: dict[str, float] | None = None,
+        focus: dict[str, float] | None = None,
+        box: dict[str, float] | None = None,
+    ) -> None:
+        emit(
+            case_id,
+            "action",
+            ts_ms,
+            {
+                "step": step,
+                "type": kind,
+                "ok": True,
+                "error": None,
+                "description": description,
+                "target": {"id": "e" + str(step), "role": "textbox" if kind == "fill" else "button", "name": description},
+                "hit": hit,
+                "focus": focus,
+                "element_box": box,
+                "moves": moves,
+            },
+        )
+
+    def frames(case_id: str, pairs: list[tuple[str, int, int]]) -> None:
+        # pairs: (path, event_ts_ms, captured_ts_ms), emitted in sequence after the action.
+        for path, event_ts, captured_ts in pairs:
+            emit(
+                case_id,
+                "frame",
+                event_ts,
+                {"path": path, "ts_ms": captured_ts, "step": None},
+            )
+
+    emit(
+        None,
+        "run_started",
+        base - 1000,
+        {
+            "target": target,
+            "users": users,
+            "cases": [
+                {"case_id": "N-01", "user_id": "U1", "user_name": "新手", "title": "创建中文笔记", "priority": "P0", "scope": "must", "goal": ""},
+                {"case_id": "N-02", "user_id": "U2", "user_name": "高频用户", "title": "连改两处", "priority": "P0", "scope": "must", "goal": ""},
+                {"case_id": "N-03", "user_id": "U3", "user_name": "回访者", "title": "切换笔记", "priority": "P0", "scope": "must", "goal": ""},
+            ],
+            "must_total": 3,
+            "explore_total": 0,
+        },
+    )
+
+    # N-01: fill then click save, each action(moves) → frames → observation.
+    observation("N-01", base, 0, "evidence/N-01/step-0000.png", "初始画面")
+    action(
+        "N-01",
+        base + 300,
+        1,
+        "fill",
+        "在「标题」输入：出门清单",
+        [[200, 300, 0], [500, 220, 120], [800, 145, 240]],
+        focus={"x": 800.0, "y": 145.0},
+        box={"x": 455.0, "y": 126.0, "width": 690.0, "height": 38.0},
+    )
+    frames(
+        "N-01",
+        [
+            ("live/frames/N-01/f-000004.jpg", base + 380, base + 360),
+            ("live/frames/N-01/f-000005.jpg", base + 480, base + 460),
+        ],
+    )
+    observation("N-01", base + 700, 1, "evidence/N-01/step-0002.png", "出门清单 已输入")
+    action(
+        "N-01",
+        base + 900,
+        2,
+        "click",
+        "点击「保存」",
+        [[800, 367.5625, 0], [650, 460, 100], [486, 567.125, 200]],
+        hit={"x": 486.0, "y": 567.125},
+        box={"x": 455.0, "y": 547.125, "width": 62.0, "height": 40.0},
+    )
+    frames(
+        "N-01",
+        [
+            ("live/frames/N-01/f-000007.jpg", base + 980, base + 960),
+            ("live/frames/N-01/f-000008.jpg", base + 1060, base + 1040),
+        ],
+    )
+    observation("N-01", base + 1250, 2, "evidence/N-01/step-0004.png", "出门清单 已保存")
+
+    # N-02: step-1 observation is stashed/delayed; step 2 starts before it and
+    # must discard that stale pending result.
+    observation("N-02", base, 0, "evidence/N-02/step-0000.png", "初始画面")
+    action(
+        "N-02",
+        base + 300,
+        1,
+        "fill",
+        "在「正文」输入：迟到的结果",
+        [[200, 300, 0], [500, 330, 120], [800, 367.5625, 240]],
+        focus={"x": 800.0, "y": 367.5625},
+        box={"x": 455.0, "y": 204.0, "width": 690.0, "height": 327.125},
+    )
+    frames("N-02", [("live/frames/N-02/f-000001.jpg", base + 380, base + 360)])
+    action(
+        "N-02",
+        base + 800,
+        2,
+        "click",
+        "点击「保存」",
+        [[800, 400, 0], [650, 480, 100], [486, 567, 200]],
+        hit={"x": 486.0, "y": 567.0},
+        box={"x": 455.0, "y": 547.0, "width": 62.0, "height": 40.0},
+    )
+    frames("N-02", [("live/frames/N-02/f-000003.jpg", base + 880, base + 860)])
+    observation("N-02", base + 1150, 2, "evidence/N-02/step-0006.png", "第 2 步 已保存")
+    observation("N-02", base + 1500, 1, "evidence/N-02/step-0003.png", "迟到的第 1 步结果")
+
+    # N-03: click switch (new order) then a no-moves done step.
+    observation("N-03", base, 0, "evidence/N-03/step-0000.png", "初始画面")
+    action(
+        "N-03",
+        base + 300,
+        1,
+        "click",
+        "点击「读书会 周六在东门集合」",
+        [[600, 300, 0], [430, 270, 120], [264, 256.5, 240]],
+        hit={"x": 264.0, "y": 256.5},
+        box={"x": 120.0, "y": 230.0, "width": 288.0, "height": 53.0},
+    )
+    frames("N-03", [("live/frames/N-03/f-000001.jpg", base + 380, base + 360)])
+    observation("N-03", base + 650, 1, "evidence/N-03/step-0005.png", "切换后第 1 步")
+    action("N-03", base + 1880, 2, "done", "完成", [])
+    observation("N-03", base + 1900, 2, "evidence/N-03/step-0012.png", "第 2 步 完成")
+
     events.sort(key=lambda item: (item["ts_ms"], item["seq"]))
     for index, event in enumerate(events, start=1):
         event["seq"] = index
