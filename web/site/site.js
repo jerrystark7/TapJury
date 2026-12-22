@@ -1,5 +1,9 @@
-/* TapJury 官网与启动台前端（原生 JS，无外部依赖）。
-   所有 API 内容以 textContent 写入 DOM，不拼接 HTML。 */
+/* TapJury 官网 v2（原生 JS，无外部依赖）。
+   - 首屏 3.1s 设计演示（装饰层 pointer-events:none / aria-hidden，不进入无障碍树）
+   - 固定样例回放（只读取 source === "replay" 的 samples/replay-demo 快照）
+   - 滚动叙事三段（IntersectionObserver，约 1/3 视口触发一次，离屏即停）
+   - 模型设置钩子（window.TapJuryModelSettings，缺失时降级）
+   所有 API 文本以 textContent 写入 DOM；密钥只随请求体发送，不写入 DOM / 日志 / 存储。 */
 (function () {
   "use strict";
 
@@ -10,27 +14,91 @@
     health: "/api/health",
     analyze: "/api/analyze",
     runs: "/api/runs",
-    capabilities: "/api/apps/capabilities",
+  };
+
+  const SAMPLE_SOURCE = "samples/replay-demo";
+  const SAMPLE_RUN_FALLBACK = "t019-replay-source4";
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const DEMO_MS = 3100;
+  const DEMO_SWITCH_MS = 2820;
+  const SCROLL_DURATIONS = { evidence: 1340, fix: 680, agent: 900 };
+
+  const SHOWCASE = [
+    {
+      caseId: "N-01",
+      slot: 1,
+      name: "Mia",
+      role: "新手",
+      action: "创建中文笔记",
+      alt: "样例回放：01 Mia 新手创建中文笔记《出门清单》",
+    },
+    {
+      caseId: "N-02",
+      slot: 2,
+      name: "Kai",
+      role: "高频用户",
+      action: "连改两处，切走再回来",
+      alt: "样例回放：02 Kai 高频用户连改两处，切走再回来",
+    },
+    {
+      caseId: "N-03",
+      slot: 3,
+      name: "Lin",
+      role: "回访者",
+      action: "保存后关闭并重开",
+      alt: "样例回放：03 Lin 回访者保存后关闭并重开《读书会》",
+    },
+  ];
+
+  const MODEL_STATUS_LABELS = {
+    unconfigured: "待配置",
+    attention: "需处理",
+    ready: "本次已就绪",
+  };
+
+  const PLAN_COUNT_COPY = {
+    1: "计划让 1 名 AI 用户试用",
+    2: "计划让 2 名 AI 用户试用",
+    3: "计划让 3 名 AI 用户试用",
+    4: "计划让 4 名 AI 用户试用",
+    5: "计划让 5 名 AI 用户试用",
   };
 
   const state = {
     connected: false,
     health: null,
-    runs: [],
-    runsLoaded: false,
-    replay: null,
-    realRun: null,
-    capabilities: null,
-    capabilitiesError: null,
-    analysis: null,
-    baselinePlan: null,
-    plan: null,
-    selectedCaseIds: new Set(),
-    customCases: [],
+    healthChecked: false,
+    healthPromise: null,
     busy: false,
     runBusy: false,
-    lastAnalyzePayload: null,
+    analysis: null,
+    baselinePlan: null,
+    selectedCaseIds: new Set(),
+    customCases: [],
+    lastModelConfig: null,
+    mode: "demo",
+    collapsed: false,
+    sample: null,
+    sampleRunId: null,
+    sampleTime: 0,
+    sampleShowingStill: true,
+    sampleLoading: false,
+    sampleError: false,
+    sampleAutoplayPending: false,
+    samplePlaying: false,
+    samplePlayStart: 0,
+    samplePlayTime: 0,
+    sampleSpeed: 1,
+    sampleDrag: false,
+    demo: { raf: 0, running: false, start: 0, elapsed: 0, hiddenPaused: false, geo: null, skipped: false },
+    demoEls: null,
+    scrollControllers: [],
+    rmQuery: null,
   };
+
+  /* ------------------------------------------------------------------ */
+  /* Generic helpers                                                     */
+  /* ------------------------------------------------------------------ */
 
   function h(tag, props, ...children) {
     const node = document.createElement(tag);
@@ -63,6 +131,32 @@
 
   function clear(node) {
     while (node && node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  function clamp01(value) {
+    return clamp(value, 0, 1);
+  }
+
+  function lerp(a, b, p) {
+    return a + (b - a) * p;
+  }
+
+  function easeInOut(p) {
+    return p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+  }
+
+  function easeOutCubic(p) {
+    return 1 - Math.pow(1 - p, 3);
+  }
+
+  function prefersReducedMotion() {
+    if (state.rmQuery) return state.rmQuery.matches;
+    if (window.matchMedia) return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    return false;
   }
 
   function displayError(box, options) {
@@ -132,20 +226,77 @@
   function apiErrorDetail(data, response) {
     if (data && typeof data.error === "string" && data.error.trim()) return data.error.trim();
     if (data && typeof data.message === "string" && data.message.trim()) return data.message.trim();
-    return "请求失败（HTTP " + response.status + "）";
+    return "请求失败（HTTP " + (response ? response.status : 0) + "）";
   }
 
   /* ------------------------------------------------------------------ */
-  /* Health / local connection                                           */
+  /* Brand pointers                                                      */
+  /* ------------------------------------------------------------------ */
+
+  function pointerSvg() {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", "20");
+    svg.setAttribute("height", "24");
+    svg.setAttribute("viewBox", "-2 -2 20 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", "M0 0 L0 16 L4.8 12.2 L7.4 18.5 L10.4 17.2 L7.8 11 L13.4 11 Z");
+    path.setAttribute("stroke", "#FFFFFF");
+    path.setAttribute("stroke-width", "2");
+    path.setAttribute("stroke-linejoin", "round");
+    path.style.fill = "var(--p-color)";
+    svg.append(path);
+    return svg;
+  }
+
+  function fillPointer(el, userIndex, name) {
+    if (!el) return;
+    if (!el.childElementCount) {
+      el.append(pointerSvg());
+      const tag = document.createElement("span");
+      tag.className = "ptr-tag";
+      tag.textContent = name || "";
+      el.append(tag);
+    }
+    el.style.setProperty("--p-color", "var(--user-c" + userIndex + ")");
+  }
+
+  function makePointer(userIndex, name) {
+    const el = document.createElement("div");
+    el.className = "demo-pointer";
+    el.dataset.user = String(userIndex);
+    fillPointer(el, userIndex, name);
+    return el;
+  }
+
+  function positionDemoPointer(el, point, stageWidth, opacity) {
+    if (!el) return;
+    el.style.transform = "translate(" + point.x.toFixed(2) + "px, " + point.y.toFixed(2) + "px)";
+    el.classList.toggle("flip", point.x > stageWidth - 96);
+    el.style.opacity = opacity === undefined ? "1" : String(opacity);
+  }
+
+  function createIBeamSvg() {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", "11");
+    svg.setAttribute("height", "20");
+    svg.setAttribute("viewBox", "0 0 11 20");
+    svg.setAttribute("aria-hidden", "true");
+    const d = document.createElementNS(SVG_NS, "path");
+    d.setAttribute("d", "M3 1 H8 M3 19 H8 M5.5 1 V19");
+    d.setAttribute("fill", "none");
+    d.setAttribute("stroke-width", "1.6");
+    d.setAttribute("stroke-linecap", "square");
+    d.style.stroke = "var(--user-c1)";
+    svg.append(d);
+    return svg;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Health / execution location                                         */
   /* ------------------------------------------------------------------ */
 
   async function loadHealth() {
-    const status = $("#connection-status");
-    const panel = $("#connection-panel");
-    if (status) {
-      status.textContent = "正在检查本机执行器…";
-      delete status.dataset.state;
-    }
     try {
       const { response, data } = await fetchJSON(API.health);
       if (!response.ok || !data || data.ok !== true) {
@@ -153,572 +304,182 @@
       }
       state.connected = true;
       state.health = data;
-      if (status) {
-        status.dataset.state = "connected";
-        const version = data.version ? " · v" + data.version : "";
-        status.textContent = "本机执行器已连接" + version;
-      }
+      const panel = $("#connection-panel");
       if (panel) panel.hidden = true;
     } catch (err) {
       state.connected = false;
       state.health = null;
-      if (status) {
-        status.dataset.state = "disconnected";
-        status.textContent = "本机执行器未连接";
-      }
-      if (panel) panel.hidden = false;
     }
+    state.healthChecked = true;
+    return state.connected;
   }
 
-  /* ------------------------------------------------------------------ */
-  /* Device capabilities                                                 */
-  /* ------------------------------------------------------------------ */
-
-  const CAPABILITY_LABELS = {
-    desktop: "桌面 App",
-    android: "Android 真机",
-    ios: "iOS 真机",
-  };
-  const CAPABILITY_STATUS_LABELS = {
-    ready: "可用",
-    blocked: "阻塞 / 缺少条件",
-    not_verified: "未验证",
-  };
-
-  function capabilityRow(key, info) {
-    const cap = info && typeof info === "object" ? info : {};
-    const rawStatus = ["ready", "blocked", "not_verified"].includes(cap.status)
-      ? cap.status
-      : "not_verified";
-    const statusLabel = CAPABILITY_STATUS_LABELS[rawStatus] || "未验证";
-    const classNames =
-      rawStatus === "ready"
-        ? "status-pill status-ready"
-        : rawStatus === "blocked"
-        ? "status-pill status-blocked"
-        : "status-pill status-not-verified";
-    const body = h(
-      "div",
-      { class: "capability-body" },
-      h("h3", { text: CAPABILITY_LABELS[key] || key }),
-      h("p", {
-        text: cap.reason || (rawStatus === "not_verified" ? "尚无该平台实测证据，不显示为可用。" : "未提供更多说明。"),
-      })
-    );
-    if (cap.recovery) {
-      body.append(h("p", { class: "capability-meta", text: "恢复条件：" + cap.recovery }));
-    }
-    if (cap.via) {
-      body.append(h("p", { class: "capability-meta mono", text: "通道：" + cap.via }));
-    }
-    return h(
-      "div",
-      { class: "capability-row", dataset: { capabilityKey: key, status: rawStatus } },
-      body,
-      h("span", { class: classNames, text: statusLabel })
-    );
-  }
-
-  function renderCapabilitiesInto(container, data, error) {
-    if (!container) return;
-    clear(container);
-    if (error) {
-      container.append(
-        h("p", {
-          class: "error-box",
-          text: "未能读取本机设备能力：" + error + "。桌面、Android、iOS 均未验证，请在本机启动 tapjury serve 后重试。",
-        })
-      );
-    }
-    ["desktop", "android", "ios"].forEach((key) => {
-      const info = data && typeof data === "object" ? data[key] : null;
-      container.append(capabilityRow(key, error ? { status: "not_verified", reason: "未能读取本机能力状态" } : info));
-    });
-  }
-
-  async function loadCapabilities() {
-    try {
-      const { response, data } = await fetchJSON(API.capabilities);
-      if (!response.ok || !data || typeof data !== "object") {
-        throw new Error(apiErrorDetail(data, response));
-      }
-      state.capabilities = data;
-      state.capabilitiesError = null;
-    } catch (err) {
-      state.capabilities = null;
-      state.capabilitiesError = err instanceof Error ? err.message : String(err);
-    }
-    renderCapabilitiesInto($("#app-capabilities"), state.capabilities, state.capabilitiesError);
-    renderCapabilitiesInto($("#capabilities-list"), state.capabilities, state.capabilitiesError);
-  }
-
-  /* ------------------------------------------------------------------ */
-  /* Runs, replay and real case                                          */
-  /* ------------------------------------------------------------------ */
-
-  function productLabel(product) {
-    if (!product || typeof product !== "object") return "本地产品";
-    const bits = [product.name, product.version].filter(Boolean);
-    return bits.join(" ") || "本地产品";
-  }
-
-  function runResultLine(run) {
-    const counts = run && run.counts && typeof run.counts === "object" ? run.counts : null;
-    if (!counts) return "计数记录未提供";
-    const total = counts.must_total;
-    if (!total) return "未选择必测任务";
-    return (
-      "PASS " + (counts.pass || 0) +
-      " · FAIL " + (counts.fail || 0) +
-      " · BLOCKED " + (counts.blocked || 0) +
-      " · NOT_RUN " + (counts.not_run || 0)
-    );
-  }
-
-  function newestFirst(runs) {
-    return runs
-      .map((run, index) => ({ run: run, index: index }))
-      .sort((a, b) => {
-        const ta = Date.parse((a.run && a.run.started_at) || "");
-        const tb = Date.parse((b.run && b.run.started_at) || "");
-        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
-        return a.index - b.index;
-      })
-      .map((entry) => entry.run);
-  }
-
-  function chooseReplayRun(runs) {
-    const replay = runs.find((run) => run && run.source === "replay");
-    if (replay) return replay;
-    const completed = newestFirst(
-      runs.filter(
-        (run) =>
-          run &&
-          run.source !== "replay" &&
-          run.status === "completed" &&
-          (run.has_live || run.has_report || run.counts)
-      )
-    );
-    return completed[0] || null;
-  }
-
-  function chooseRealRun(runs) {
-    const realWithReport = newestFirst(
-      runs.filter(
-        (run) => run && run.source !== "replay" && run.status === "completed" && run.has_report
-      )
-    );
-    if (realWithReport[0]) return realWithReport[0];
-    const replayWithReport = newestFirst(
-      runs.filter((run) => run && run.source === "replay" && run.status === "completed" && run.has_report)
-    );
-    if (replayWithReport[0]) return replayWithReport[0];
-    const anyWithReport = newestFirst(
-      runs.filter((run) => run && run.status === "completed" && run.has_report)
-    );
-    return anyWithReport[0] || null;
-  }
-
-  function renderReplayState() {
-    const label = $("#replay-label");
-    const status = $("#replay-status");
-    if (!status) return;
-    clear(status);
-    if (state.replay) {
-      if (label) label.hidden = false;
-      const run = state.replay;
-      const kind = run.source === "replay" ? "真实回放" : "真实回放（已结束运行）";
-      status.append(
-        document.createTextNode(
-          "可回放：" + productLabel(run.product) + " · " + run.run_id + " · " + kind + "，非实时。"
-        )
-      );
-    } else {
-      if (label) label.hidden = true;
-      status.append(document.createTextNode("暂无可回放的真实运行。"));
-    }
-  }
-
-  function navigateReplay() {
-    if (state.replay) {
-      const runId = encodeURIComponent(state.replay.run_id);
-      window.location.assign("/live/" + runId + "?replay=1");
-      return;
-    }
-    const status = $("#replay-status");
-    if (!status) return;
-    clear(status);
-    const reportRun = state.runs.find((run) => run && run.has_report) || null;
-    status.append(
-      document.createTextNode(
-        "还没有可回放的真实运行记录。请先完成一次试用；回放只展示已有真实运行，不会启动新的测试。"
-      )
-    );
-    if (reportRun) {
-      status.append(document.createTextNode(" 可先查看已有报告："));
-      status.append(
-        h(
-          "a",
-          { href: "/report/" + encodeURIComponent(reportRun.run_id) },
-          "查看报告 " + reportRun.run_id
-        )
-      );
-    } else {
-      status.append(document.createTextNode(" 当前也没有可打开的报告。"));
-    }
-  }
-
-  function safeImage(src, alt) {
-    const img = h("img", { src: src, alt: alt });
-    img.addEventListener("error", () => {
-      const placeholder = h("div", { class: "case-frame-placeholder", text: "证据不可用（图像无法读取）" });
-      if (img.parentNode) img.parentNode.replaceChild(placeholder, img);
-      img.dataset.failed = "1";
-    });
-    return img;
-  }
-
-  function quoteMatches(text) {
-    const matches = [];
-    const source = String(text || "");
-    const regex = /[“「"]([^”」"]+)[”」"]/g;
-    let match;
-    while ((match = regex.exec(source)) !== null) {
-      if (match[1] && match[1].trim()) matches.push(match[1].trim());
-    }
-    return matches;
-  }
-
-  function contrastPhrase(aText, bText) {
-    const a = String(aText || "").trim();
-    const b = String(bText || "").trim();
-    if (!a || !b || a === b) return null;
-    let prefix = 0;
-    while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix += 1;
-    let suffix = 0;
-    while (
-      suffix < a.length - prefix &&
-      suffix < b.length - prefix &&
-      a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-    ) {
-      suffix += 1;
-    }
-    let left = a.slice(prefix, a.length - suffix).trim();
-    let right = b.slice(prefix, b.length - suffix).trim();
-    if (!left || !right) return null;
-    if (left.length === 1 && right.length === 1 && suffix > 0) {
-      const shared = a[a.length - suffix];
-      if (shared && /[\u4e00-\u9fffA-Za-z0-9]/.test(shared)) {
-        left += shared;
-        right += shared;
-      }
-    }
-    if (left.length > 36) left = left.slice(0, 36) + "…";
-    if (right.length > 36) right = right.slice(0, 36) + "…";
-    return { text: left + " → " + right, context: prefix + suffix, length: left.length + right.length };
-  }
-
-  function bestContrast(candidates) {
-    let best = null;
-    (candidates || []).forEach((pair) => {
-      const result = contrastPhrase(pair[0], pair[1]);
-      if (!result) return;
-      if (!best || result.context > best.context || (result.context === best.context && result.length < best.length)) {
-        best = result;
-      }
-    });
-    return best ? best.text : null;
-  }
-
-  function deriveDifference(aText, bText) {
-    const sourceA = String(aText || "");
-    const sourceB = String(bText || "");
-    if (!sourceA.trim() || !sourceB.trim()) return null;
-    const quotesA = quoteMatches(sourceA);
-    const quotesB = quoteMatches(sourceB);
-    const quotePairs = [];
-    for (let i = 0; i < Math.min(quotesA.length, quotesB.length); i += 1) {
-      quotePairs.push([quotesA[i], quotesB[i]]);
-    }
-    const quotedBest = bestContrast(quotePairs);
-    if (quotedBest) return quotedBest;
-    const linesA = sourceA.split(/\n+/).map((line) => line.trim()).filter(Boolean);
-    const linesB = sourceB.split(/\n+/).map((line) => line.trim()).filter(Boolean);
-    const linePairs = [];
-    linesB.forEach((lineB) => {
-      if (linesA.includes(lineB)) return;
-      linesA.forEach((lineA) => {
-        if (lineA !== lineB) linePairs.push([lineA, lineB]);
+  function ensureHealth() {
+    if (state.healthChecked) return Promise.resolve(state.connected);
+    if (!state.healthPromise) {
+      state.healthPromise = loadHealth().finally(() => {
+        state.healthPromise = null;
       });
-    });
-    const lineBest = bestContrast(linePairs);
-    if (lineBest) return lineBest;
-    if (linesA.length === 1 && linesB.length === 1) return bestContrast([[linesA[0], linesB[0]]]);
-    return bestContrast([[sourceA, sourceB]]);
+    }
+    return state.healthPromise;
   }
 
-  function findSnapshotFrames(report) {
-    if (!report || !Array.isArray(report.evidence) || !Array.isArray(report.cases)) return null;
-    const failedCase = report.cases.find((item) => item && item.result === "FAIL");
-    if (!failedCase) return null;
-    const caseEvidence = report.evidence.filter((item) => item && item.case_id === failedCase.case_id);
-    const save = caseEvidence.find((item) => item.checkpoint === "save_feedback" && item.path);
-    const reopen = caseEvidence.find((item) => item.checkpoint === "reopen_view" && item.path);
-    if (!save || !reopen) return null;
-    return {
-      case: failedCase,
-      save: save,
-      reopen: reopen,
-      diff: deriveDifference(save.summary || "", reopen.summary || ""),
-    };
+  /* ------------------------------------------------------------------ */
+  /* Model settings hooks (optional /site/model-settings.js)             */
+  /* ------------------------------------------------------------------ */
+
+  function modelSettingsApi() {
+    const api = window.TapJuryModelSettings;
+    return api && (typeof api === "object" || typeof api === "function") ? api : null;
   }
 
-  async function renderRealCase() {
-    const container = $("#real-case-content");
-    const badge = $("#real-case-badge");
-    if (!container) return;
-    clear(container);
-    if (!state.runsLoaded) {
-      container.append(h("p", { class: "muted", text: "正在读取本机真实运行记录…" }));
-      if (badge) badge.textContent = "加载中";
-      return;
-    }
-    const run = state.realRun;
-    if (!run) {
-      if (badge) badge.textContent = "暂无已完成运行";
-      container.append(
-        h("p", {
-          text: "还没有已完成的真实运行。完成一次试用后，这里会出现可打开的报告与步骤快照。",
-        })
-      );
-      const anyRun = state.runs[0];
-      if (anyRun) {
-        container.append(
-          h(
-            "p",
-            {},
-            "最近一次运行：",
-            h("a", { href: "/live/" + encodeURIComponent(anyRun.run_id) + "?replay=1" }, anyRun.run_id),
-            "（" + (anyRun.status || "未知状态") + "）"
-          )
-        );
-      }
-      return;
-    }
-    if (badge) badge.textContent = run.source === "replay" ? "回放" : "已完成";
-    const head = h(
-      "div",
-      { class: "case-narrative-head" },
-      h("h3", { text: productLabel(run.product) + " / " + run.run_id }),
-      run.source === "replay" ? h("span", { class: "badge badge-replay", text: "回放" }) : null,
-      h("a", { href: "/report/" + encodeURIComponent(run.run_id) }, "打开完整报告")
-    );
-    const narrative = h("div", { class: "case-narrative" }, head);
-    container.append(narrative);
-
-    let report = null;
-    try {
-      const { response, data } = await fetchJSON("/api/runs/" + encodeURIComponent(run.run_id) + "/report");
-      if (response.ok && data && typeof data === "object") report = data;
-    } catch (err) {
-      report = null;
-    }
-    if (!report) {
-      narrative.append(
-        h("p", {
-          class: "error-box",
-          text: "暂时无法读取该运行的报告文件；仍可打开报告页查看恢复信息。",
-        })
-      );
-      narrative.append(
-        h(
-          "p",
-          { class: "case-actions" },
-          h("a", { href: "/report/" + encodeURIComponent(run.run_id) }, "打开报告页"),
-          h("a", { href: "/live/" + encodeURIComponent(run.run_id) + "?replay=1" }, "查看回放")
-        )
-      );
-      return;
-    }
-
-    const reportHead = h(
-      "div",
-      { class: "case-narrative-head" },
-      h("h3", { text: productLabel(report.product) + " · 真实回放 · 步骤快照" }),
-      h("span", { class: "badge", text: "真实运行" }),
-      h("span", { class: "badge", text: "回放" })
-    );
-    narrative.append(reportHead);
-    const counts = report.counts || {};
-    if (counts.must_total) {
-      narrative.append(
-        h(
-          "ul",
-          { class: "case-counts" },
-          h("li", { text: "必测 " + counts.must_total }),
-          h("li", { text: "PASS " + (counts.pass || 0) }),
-          h("li", { text: "FAIL " + (counts.fail || 0) }),
-          h("li", { text: "BLOCKED " + (counts.blocked || 0) }),
-          h("li", { text: "NOT_RUN " + (counts.not_run || 0) })
-        )
-      );
-    } else {
-      narrative.append(h("p", { class: "muted", text: "报告未提供必测计数（原记录未提供）。" }));
-    }
-
-    const issues = Array.isArray(report.issues) ? report.issues : [];
-    if (issues.length) {
-      const top = issues[0];
-      narrative.append(
-        h(
-          "p",
-          {},
-          h("strong", { text: "先修 " + issues.length + " 项 · " + (top.title || "") }),
-          top.impact ? h("span", { text: " " + top.impact }) : null
-        )
-      );
-    } else if ((report.counts || {}).fail === 0 && ((report.counts || {}).blocked || 0) + ((report.counts || {}).not_run || 0) > 0) {
-      narrative.append(h("p", { text: "已验证的部分未发现确认缺陷；仍有未验证任务，查看报告了解缺口。" }));
-    } else if ((report.counts || {}).fail === 0) {
-      narrative.append(h("p", { text: "本轮未发现确认缺陷。" }));
-    }
-
-    const frames = findSnapshotFrames(report);
-    if (frames) {
-      const grid = h("div", { class: "case-narrative-frames" });
-      const makeFrame = (item, label) => {
-        const path = item.path;
-        const fig = h("figure", { class: "case-frame" });
-        if (path) {
-          fig.append(safeImage("/runs/" + encodeURIComponent(run.run_id) + "/" + path, label + "快照"));
-        } else {
-          fig.append(h("div", { class: "case-frame-placeholder", text: "证据不可用" }));
-        }
-        const captionBits = [label, "第 " + item.step + " 步", item.id ? "证据 " + item.id : "步骤快照"];
-        fig.append(h("figcaption", { text: captionBits.join(" · ") }));
-        return fig;
-      };
-      grid.append(makeFrame(frames.save, "保存时"));
-      grid.append(makeFrame(frames.reopen, "重开后"));
-      narrative.append(grid);
-      if (frames.diff) {
-        narrative.append(h("p", { class: "mono", text: "变化：" + frames.diff }));
-      }
-      narrative.append(
-        h("p", { class: "field-help", text: "仅有离散证据截图时展示并排关键帧（步骤快照），不拼接虚假并发画面，不补造指针坐标。" })
-      );
-    }
-    narrative.append(
-      h(
-        "p",
-        { class: "case-actions" },
-        h("a", { class: "primary-button", href: "/report/" + encodeURIComponent(run.run_id) }, "打开完整报告"),
-        h("a", { href: "/live/" + encodeURIComponent(run.run_id) + "?replay=1" }, "查看回放")
-      )
-    );
+  function setModelStatus(key) {
+    const span = $("#tj-model-settings-status");
+    if (!span) return;
+    const resolved = MODEL_STATUS_LABELS[key] ? key : "unconfigured";
+    span.textContent = MODEL_STATUS_LABELS[resolved];
+    span.dataset.state = resolved;
+    const button = $("#tj-model-settings-open");
+    if (button) button.dataset.modelState = resolved;
   }
 
-  async function loadRuns() {
-    const container = $("#real-case-content");
-    if (container) {
-      clear(container);
-      container.append(h("p", { class: "muted", text: "正在读取本机真实运行记录…" }));
+  function modelSettingsReady() {
+    if (!(window.TapJuryModelSettings && typeof window.TapJuryModelSettings.isReady === "function")) {
+      return false;
     }
     try {
-      const { response, data } = await fetchJSON(API.runs);
-      if (!response.ok || !data || !Array.isArray(data.runs)) {
-        throw new Error(apiErrorDetail(data, response));
-      }
-      state.runs = data.runs.filter((item) => item && typeof item === "object");
-      state.runsLoaded = true;
+      return Boolean(window.TapJuryModelSettings.isReady());
     } catch (err) {
-      state.runs = [];
-      state.runsLoaded = true;
-      state.replay = null;
-      state.realRun = null;
-      renderReplayState();
-      const badge = $("#real-case-badge");
-      if (badge) badge.textContent = "运行列表不可用";
-      if (container) {
-        clear(container);
-        container.append(
-          h("p", {
-            class: "error-box",
-            text: "无法读取本机运行列表：" + (err instanceof Error ? err.message : String(err)) + "。请确认本机执行器已连接后重试。",
-          })
-        );
-      }
+      return false;
+    }
+  }
+
+  function applyModelStatusValue(raw) {
+    if (raw && typeof raw === "object") {
+      if (raw.status !== undefined) return applyModelStatusValue(raw.status);
+      if (raw.state !== undefined) return applyModelStatusValue(raw.state);
+      if (typeof raw.ready === "boolean") return setModelStatus(raw.ready ? "ready" : "unconfigured");
+      return refreshModelStatusFromApi();
+    }
+    const value = String(raw === undefined || raw === null ? "" : raw).trim().toLowerCase();
+    if (!value) return refreshModelStatusFromApi();
+    if (value.includes("已就绪") || ["ready", "ready_now", "session_ready", "ok"].includes(value)) {
+      return setModelStatus("ready");
+    }
+    if (value.includes("需处理") || ["attention", "needs_attention", "needs_action", "error", "invalid", "failed"].includes(value)) {
+      return setModelStatus("attention");
+    }
+    if (value.includes("待配置") || ["unconfigured", "missing", "none", "idle", "pending"].includes(value)) {
+      return setModelStatus("unconfigured");
+    }
+    return refreshModelStatusFromApi();
+  }
+
+  function refreshModelStatusFromApi() {
+    const api = modelSettingsApi();
+    if (!api) {
+      setModelStatus("unconfigured");
       return;
     }
-    state.replay = chooseReplayRun(state.runs);
-    state.realRun = chooseRealRun(state.runs);
-    renderReplayState();
-    await renderRealCase();
+    try {
+      if (typeof api.getStatus === "function") {
+        const raw = api.getStatus();
+        if (raw !== undefined && raw !== null) return applyModelStatusValue(raw);
+      } else if (typeof api.status === "string") {
+        return applyModelStatusValue(api.status);
+      }
+    } catch (err) {
+      /* fall through to isReady */
+    }
+    setModelStatus(modelSettingsReady() ? "ready" : "unconfigured");
   }
 
-  /* ------------------------------------------------------------------ */
-  /* Analyze + plan preview                                              */
-  /* ------------------------------------------------------------------ */
-
-  function setAnalyzeBusy(busy) {
-    state.busy = busy;
-    const start = $("#start-button");
-    if (start) start.disabled = busy;
-    const status = $("#analyze-status");
-    if (status) status.textContent = busy ? "正在检查目标并整理计划…" : status.textContent;
+  function onModelSettingsChange(event) {
+    const detail = event ? event.detail : null;
+    if (typeof detail === "string") {
+      applyModelStatusValue(detail);
+      return;
+    }
+    if (detail && typeof detail === "object") {
+      if (detail.status !== undefined) return applyModelStatusValue(detail.status);
+      if (detail.state !== undefined) return applyModelStatusValue(detail.state);
+      if (typeof detail.ready === "boolean") {
+        return setModelStatus(detail.ready ? "ready" : "unconfigured");
+      }
+    }
+    refreshModelStatusFromApi();
   }
 
-  function showAnalyzeError(response, data) {
-    const code = response ? response.status : 0;
-    const detail = response ? apiErrorDetail(data, response) : (data && data.error) || "网络请求失败，请确认本机执行器已连接";
-    const box = $("#analyze-error");
-    const status = $("#analyze-status");
-    if (status) status.textContent = "未开始测试，已保留已填写的网址和范围，可修改后重试。";
-    if (code === 503) {
-      displayError(box, {
-        code: "503",
-        title: "模型不可用",
-        detail: detail,
-        hint: "请检查本机模型配置后重试；已填写的网址与范围不会丢失。",
-        retry: () => analyzeCurrentInput(),
-        retryId: "retry-analyze-button",
-      });
-    } else if (code === 403) {
-      displayError(box, {
-        code: "403",
-        title: "目标未获授权",
-        detail: detail,
-        hint: "默认只允许本机回环地址。远端测试域名需在本机明确授权（--allow-remote）后再试；已保留填写内容。",
-        retry: () => analyzeCurrentInput(),
-        retryId: "retry-analyze-button",
-      });
-    } else if (code === 400 || code === 422) {
-      displayError(box, {
-        code: String(code),
-        title: code === 422 ? "规划失败" : "检查目标失败",
-        detail: detail,
-        hint: "请修改网址或范围后重试；已保留填写内容。",
-        retry: () => analyzeCurrentInput(),
-        retryId: "retry-analyze-button",
-      });
-    } else if (code === 501) {
-      displayError(box, {
-        code: "501",
-        title: "App 入口暂不可用",
-        detail: detail,
-        hint: "请查看平台支持中的设备条件与恢复入口。",
-      });
-    } else {
-      displayError(box, {
-        code: String(code || ""),
-        title: "无法分析目标",
-        detail: detail,
-        hint: "请确认本机执行器已连接并检查网址后重试。",
-        retry: () => analyzeCurrentInput(),
-        retryId: "retry-analyze-button",
-      });
+  function showModelSettingsFallback() {
+    const note = $("#model-settings-note");
+    if (!note) return;
+    note.hidden = false;
+    note.textContent =
+      "模型设置模块暂未加载（/site/model-settings.js 由本地服务提供）。已填写的网址与范围会保留；配置完成前不会发送分析请求或创建运行。";
+  }
+
+  function hideModelSettingsFallback() {
+    const note = $("#model-settings-note");
+    if (note) note.hidden = true;
+  }
+
+  function openModelSettings(reason, context) {
+    const api = modelSettingsApi();
+    if (api && typeof api.open === "function") {
+      try {
+        if (reason) api.open({ reason: reason, context: context || "" });
+        else api.open({ reason: "manual" });
+        return true;
+      } catch (err) {
+        /* fall through to graceful note */
+      }
+    }
+    showModelSettingsFallback();
+    return false;
+  }
+
+  function readModelConfig() {
+    if (!(window.TapJuryModelSettings && typeof window.TapJuryModelSettings.isReady === "function")) {
+      return null;
+    }
+    if (typeof window.TapJuryModelSettings.getModelConfig !== "function") return null;
+    try {
+      const config = window.TapJuryModelSettings.getModelConfig();
+      return config && typeof config === "object" ? config : null;
+    } catch (err) {
+      return null;
     }
   }
+
+  function describeModelConfig(config) {
+    if (!config || typeof config !== "object") return "未配置";
+    const deepseek = config.deepseek;
+    let hasDeepseek = false;
+    if (deepseek && typeof deepseek === "object") {
+      hasDeepseek = Object.keys(deepseek).some(
+        (key) => deepseek[key] !== undefined && deepseek[key] !== null && deepseek[key] !== ""
+      );
+    } else if (typeof deepseek === "string") {
+      hasDeepseek = Boolean(deepseek.trim());
+    }
+    const jev = config.jev;
+    let hasJev = false;
+    if (jev && typeof jev === "object") {
+      hasJev = Object.keys(jev).some(
+        (key) => jev[key] !== undefined && jev[key] !== null && jev[key] !== false && jev[key] !== ""
+      );
+    } else if (typeof jev === "string") {
+      hasJev = Boolean(jev.trim());
+    }
+    if (hasDeepseek && hasJev) return "DeepSeek + Jev";
+    if (hasDeepseek) return "DeepSeek";
+    if (hasJev) return "Jev";
+    return "未配置";
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Start flow: URL -> execution location -> model -> analyze -> plan   */
+  /* ------------------------------------------------------------------ */
 
   function validateUrlInput(rawUrl) {
     const value = String(rawUrl || "").trim();
@@ -740,7 +501,21 @@
     return { value: value };
   }
 
-  function currentAnalyzePayload() {
+  function selectedUserCount() {
+    const select = $("#user-count");
+    let count = select ? parseInt(select.value, 10) : 3;
+    if (!Number.isFinite(count) || count < 1 || count > 5) count = 3;
+    return count;
+  }
+
+  function updatePlanCountCopy() {
+    const line = $("#plan-count-line");
+    if (!line) return;
+    const count = selectedUserCount();
+    line.textContent = PLAN_COUNT_COPY[count] || "计划让 " + count + " 名 AI 用户试用";
+  }
+
+  function currentAnalyzePayload(modelConfig) {
     const urlValue = $("#url-input") ? $("#url-input").value : "";
     const checked = validateUrlInput(urlValue);
     if (checked.error) {
@@ -753,24 +528,169 @@
       if (input) input.focus();
       return null;
     }
-    const countSelect = $("#user-count");
-    let userCount = countSelect ? parseInt(countSelect.value, 10) : 3;
-    if (!Number.isFinite(userCount)) userCount = 3;
+    const include = parseList($("#include-input") ? $("#include-input").value : "").concat(
+      parseList($("#feature-input") ? $("#feature-input").value : "")
+    );
     return {
       url: checked.value,
-      user_count: userCount,
-      include: parseList($("#include-input") ? $("#include-input").value : ""),
+      user_count: selectedUserCount(),
+      include: include,
       exclude: parseList($("#exclude-input") ? $("#exclude-input").value : ""),
       app: null,
+      model_config: modelConfig,
     };
   }
 
-  async function analyzeCurrentInput() {
+  function setAnalyzeBusy(busy) {
+    state.busy = busy;
+    const start = $("#start-button");
+    if (start) start.disabled = busy;
+    const status = $("#analyze-status");
+    if (status && busy) status.textContent = "正在检查目标并整理计划…";
+  }
+
+  function showAnalyzeError(response, data) {
+    const code = response ? response.status : 0;
+    const errorCode = data && typeof data.code === "string" ? data.code : "";
+    const detail = response
+      ? apiErrorDetail(data, response)
+      : (data && data.error) || "网络请求失败，请确认本机执行器已连接";
+    const box = $("#analyze-error");
+    const status = $("#analyze-status");
+    if (status) status.textContent = "未开始测试，已保留已填写的网址和范围，可修改后重试。";
+    if (errorCode === "missing_model_config") {
+      displayError(box, {
+        code: "missing_model_config",
+        title: "需要配置模型",
+        detail: detail,
+        hint: "请先在“模型设置”中完成并验证测试用户模型；已填写的网址与范围已保留。",
+        retry: () => startTest(),
+        retryId: "retry-analyze-button",
+      });
+    } else if (code === 503) {
+      displayError(box, {
+        code: "503",
+        title: "模型不可用",
+        detail: detail,
+        hint: "请检查本机模型配置后重试；已填写的网址与范围不会丢失。",
+        retry: () => startTest(),
+        retryId: "retry-analyze-button",
+      });
+    } else if (code === 403) {
+      displayError(box, {
+        code: "403",
+        title: "目标未获授权",
+        detail: detail,
+        hint: "默认只允许本机回环地址。远端测试域名需在本机明确授权（--allow-remote）后再试；已保留填写内容。",
+        retry: () => startTest(),
+        retryId: "retry-analyze-button",
+      });
+    } else if (code === 400 || code === 422) {
+      displayError(box, {
+        code: String(code),
+        title: code === 422 ? "规划失败" : "检查目标失败",
+        detail: detail,
+        hint: "请修改网址或范围后重试；已保留填写内容。",
+        retry: () => startTest(),
+        retryId: "retry-analyze-button",
+      });
+    } else if (code === 501) {
+      displayError(box, {
+        code: "501",
+        title: "自动规划暂不可用",
+        detail: detail,
+        hint: "请查看本地文档中的启动与模型配置说明后重试。",
+      });
+    } else {
+      displayError(box, {
+        code: String(code || ""),
+        title: "无法分析目标",
+        detail: detail,
+        hint: "请确认本机执行器已连接并检查网址后重试。",
+        retry: () => startTest(),
+        retryId: "retry-analyze-button",
+      });
+    }
+  }
+
+  async function startTest(event) {
+    if (event) event.preventDefault();
     if (state.busy) return;
-    const payload = currentAnalyzePayload();
-    if (!payload) return;
     clearError($("#analyze-error"));
-    state.lastAnalyzePayload = payload;
+
+    // 1. URL format / credential check (keeps input on failure).
+    const urlValue = $("#url-input") ? $("#url-input").value : "";
+    const checked = validateUrlInput(urlValue);
+    if (checked.error) {
+      currentAnalyzePayload(null);
+      return;
+    }
+
+    // 2. Execution location check.
+    const status = $("#analyze-status");
+    if (status) status.textContent = "正在确认本机执行位置…";
+    const connected = await ensureHealth();
+    if (!connected) {
+      const panel = $("#connection-panel");
+      if (panel) panel.hidden = false;
+      displayError($("#analyze-error"), {
+        code: "connection",
+        title: "本机执行器未连接",
+        detail: "未能读取 /api/health。远端页面不能直接访问访客本机；已保留网址、人数与范围。",
+        hint: "请在本机启动 TapJury 后点击“重新检查连接”。",
+      });
+      if (status) status.textContent = "尚未开始：本机执行器未连接。";
+      return;
+    }
+
+    // 3. Model readiness gate.
+    const userCount = selectedUserCount();
+    const api = modelSettingsApi();
+    const ready = modelSettingsReady();
+    if (!ready) {
+      const context = "返回网页测试 · 已保留网址、目标和 " + userCount + " 人设置";
+      if (window.TapJuryModelSettings && typeof window.TapJuryModelSettings.open === "function") {
+        try {
+          window.TapJuryModelSettings.open({ reason: "need-model", context: context });
+        } catch (err) {
+          showModelSettingsFallback();
+        }
+      } else {
+        showModelSettingsFallback();
+      }
+      if (!api) {
+        /* fallback note already shown */
+      }
+      const statusSpan = $("#tj-model-settings-status");
+      if (!statusSpan || statusSpan.dataset.state !== "attention") refreshModelStatusFromApi();
+      if (status) {
+        status.textContent =
+          "尚未开始：请先在“模型设置”中完成并验证测试用户模型；已保留网址、目标和 " + userCount + " 人设置。";
+      }
+      return;
+    }
+
+    const modelConfig = readModelConfig();
+    if (!modelConfig) {
+      displayError($("#analyze-error"), {
+        code: "missing_model_config",
+        title: "无法读取模型配置",
+        detail: "模型设置尚未返回可用的本次会话配置。",
+        hint: "请重新打开“模型设置”，验证并启用测试用户模型；已保留网址、人数与范围。",
+      });
+      if (status) status.textContent = "尚未开始：模型配置未就绪。";
+      return;
+    }
+    hideModelSettingsFallback();
+    state.lastModelConfig = modelConfig;
+    setModelStatus("ready");
+
+    const payload = currentAnalyzePayload(modelConfig);
+    if (!payload) {
+      if (status) status.textContent = "";
+      return;
+    }
+
     setAnalyzeBusy(true);
     try {
       const { response, data } = await fetchJSON(API.analyze, {
@@ -786,8 +706,8 @@
         showAnalyzeError({ status: 422 }, { error: "分析结果缺少可执行计划，请重试或修改网址。" });
         return;
       }
-      const status = $("#analyze-status");
-      if (status) status.textContent = "已生成计划，请核对后确认开始测试。";
+      const statusEl = $("#analyze-status");
+      if (statusEl) statusEl.textContent = "已生成计划，请核对必测项、人数与预计用量后确认开始测试。";
       state.analysis = data;
       state.baselinePlan = JSON.parse(JSON.stringify(data.plan));
       state.customCases = [];
@@ -811,6 +731,10 @@
       setAnalyzeBusy(false);
     }
   }
+
+  /* ------------------------------------------------------------------ */
+  /* Plan preview                                                        */
+  /* ------------------------------------------------------------------ */
 
   function planUsers() {
     const plan = state.baselinePlan || {};
@@ -840,18 +764,64 @@
     return { must, promoted, custom };
   }
 
+  function usageTextForPlan(total) {
+    const data = state.analysis || {};
+    const preview = data.preview && typeof data.preview === "object" ? data.preview : {};
+    const plan = state.baselinePlan || {};
+    const raw =
+      preview.usage ||
+      preview.estimated_usage ||
+      data.usage ||
+      data.estimated_usage ||
+      plan.usage ||
+      plan.estimated_usage ||
+      null;
+    const userCount = planUsers().length || selectedUserCount();
+    if (raw && typeof raw === "object") {
+      const parts = [];
+      if (raw.summary) parts.push(String(raw.summary));
+      if (raw.estimated_steps !== undefined) parts.push("预计步数 " + raw.estimated_steps);
+      if (raw.estimated_calls !== undefined) parts.push("预计调用 " + raw.estimated_calls);
+      if (raw.estimated_cost !== undefined) parts.push("预计费用 " + raw.estimated_cost);
+      if (raw.budget !== undefined) parts.push("预算上限 " + raw.budget);
+      if (!parts.length) parts.push("服务返回用量字段：" + Object.keys(raw).join("、"));
+      return parts.join(" · ");
+    }
+    if (typeof raw === "string" && raw.trim()) return raw.trim();
+    return (
+      "按 " +
+      total +
+      " 项必测 × " +
+      userCount +
+      " 名 AI 用户估算：每人使用独立隔离浏览器会话，实际步数与调用随界面变化；金额暂无法估算（服务未提供价格与步数上限）。" +
+      "规划分析本身可能产生模型用量。"
+    );
+  }
+
   function updatePlanCounts() {
+    if (!state.baselinePlan) return;
     const selected = selectedMustCases();
     const total = selected.must.length + selected.promoted.length + selected.custom.length;
     const baseCases = (state.baselinePlan && state.baselinePlan.cases) || [];
     const exploreCount = baseCases.filter((item) => item && item.scope !== "must").length;
+    const plan = state.baselinePlan || {};
+    const target = plan.target || {};
+    const userCount = planUsers().length || selectedUserCount();
     const summary = $("#plan-summary");
     if (summary) {
-      const plan = state.baselinePlan || {};
-      const target = plan.target || {};
       summary.textContent =
-        "目标 " + (target.name || "本地产品") + " · 已选必测 " + total + " 项 · 探索 " + exploreCount + " 项 · 默认仅使用测试数据。";
+        "目标 " +
+        (target.name || "本地产品") +
+        " · 计划让 " +
+        userCount +
+        " 名 AI 用户试用 · 已选必测 " +
+        total +
+        " 项 · 探索 " +
+        exploreCount +
+        " 项 · 默认仅使用测试数据。";
     }
+    const usage = $("#plan-usage-text");
+    if (usage) usage.textContent = usageTextForPlan(total);
     const confirm = $("#confirm-run-button");
     if (confirm) confirm.disabled = state.runBusy || total === 0;
     const status = $("#plan-status");
@@ -955,6 +925,11 @@
     if (targetLabel) {
       targetLabel.textContent = [target.name, target.version, target.entry].filter(Boolean).join(" · ");
     }
+    const modeEl = $("#plan-mode");
+    if (modeEl) {
+      modeEl.textContent =
+        "执行位置：本地隔离 Chrome · 模型模式：" + describeModelConfig(state.lastModelConfig);
+    }
     const usersEl = $("#plan-users");
     if (usersEl) {
       clear(usersEl);
@@ -979,7 +954,9 @@
         .forEach((item) => casesEl.append(renderCaseCard(item)));
       state.customCases
         .filter((item) => state.selectedCaseIds.has(String(item.case_id)))
-        .forEach((item) => casesEl.append(renderCaseCard(item, { scopeLabel: "新增 · " + (item.priority || "P1"), remove: true })));
+        .forEach((item) =>
+          casesEl.append(renderCaseCard(item, { scopeLabel: "新增 · " + (item.priority || "P1"), remove: true }))
+        );
       if (!casesEl.childNodes.length) {
         casesEl.append(h("p", { class: "muted", text: "已排除全部必测任务；请重新勾选或添加任务。" }));
       }
@@ -1021,9 +998,7 @@
     if (userSelect) {
       clear(userSelect);
       planUsers().forEach((user) => {
-        userSelect.append(
-          h("option", { value: user.user_id, text: userLabel(user.user_id) })
-        );
+        userSelect.append(h("option", { value: user.user_id, text: userLabel(user.user_id) }));
       });
     }
     updatePlanCounts();
@@ -1142,6 +1117,32 @@
       return;
     }
     clearError($("#plan-error"));
+
+    const ready = modelSettingsReady();
+    if (!ready) {
+      openModelSettings("need-model", "返回计划确认 · 已保留 " + planUsers().length + " 人设置和必测任务");
+      displayError($("#plan-error"), {
+        code: "need_model",
+        title: "模型设置已失效",
+        detail: "本次会话的测试用户模型未就绪，尚未创建运行。",
+        hint: "请重新在“模型设置”中验证并启用模型；测试计划已保留。",
+      });
+      refreshModelStatusFromApi();
+      return;
+    }
+    const modelConfig = readModelConfig() || state.lastModelConfig;
+    if (!modelConfig) {
+      displayError($("#plan-error"), {
+        code: "missing_model_config",
+        title: "无法读取模型配置",
+        detail: "模型设置尚未返回可用的本次会话配置。",
+        hint: "请重新打开“模型设置”完成验证；当前计划已保留。",
+      });
+      return;
+    }
+    state.lastModelConfig = modelConfig;
+    setModelStatus("ready");
+
     state.runBusy = true;
     updatePlanCounts();
     const status = $("#plan-status");
@@ -1151,7 +1152,7 @@
       const { response, data } = await fetchJSON(API.runs, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ plan: plan }),
+        body: JSON.stringify({ plan: plan, model_config: modelConfig }),
       });
       if (!response.ok) {
         displayError($("#plan-error"), {
@@ -1170,9 +1171,7 @@
         if (status) status.textContent = "";
         return;
       }
-      const target =
-        data.live_url ||
-        "/live/" + encodeURIComponent(data.run_id);
+      const target = data.live_url || "/live/" + encodeURIComponent(data.run_id);
       if (status) status.textContent = "已创建运行 " + data.run_id + "，正在进入实况…";
       window.location.assign(target);
     } catch (err) {
@@ -1189,121 +1188,1654 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Tabs and menus                                                      */
+  /* Fixed sample replay (samples/replay-demo only)                      */
   /* ------------------------------------------------------------------ */
 
-  function activateMode(mode) {
-    $$(".mode-tab").forEach((tab) => {
-      const active = tab.dataset.mode === mode;
-      tab.setAttribute("aria-selected", active ? "true" : "false");
-    });
-    const urlPanel = $("#url-panel");
-    const appPanel = $("#app-panel");
-    if (urlPanel) urlPanel.hidden = mode !== "url";
-    if (appPanel) appPanel.hidden = mode !== "app";
-    if (mode === "app") loadCapabilities();
+  function stripSamplePrefix(path) {
+    const raw = String(path || "");
+    if (raw.startsWith(SAMPLE_SOURCE + "/")) return raw.slice(SAMPLE_SOURCE.length + 1);
+    return raw;
   }
 
-  function activateHost(host) {
-    $$(".host-tab").forEach((tab) => {
-      const active = tab.dataset.host === host;
-      tab.setAttribute("aria-selected", active ? "true" : "false");
-      tab.tabIndex = active ? 0 : -1;
+  function sampleAssetUrl(relPath) {
+    const runId = state.sampleRunId;
+    if (!runId) return null;
+    const safe = stripSamplePrefix(relPath);
+    const encoded = String(safe)
+      .split("/")
+      .filter(Boolean)
+      .map((part) => encodeURIComponent(part))
+      .join("/");
+    return "/runs/" + encodeURIComponent(runId) + "/" + encoded;
+  }
+
+  function parseJsonLines(text) {
+    const events = [];
+    String(text || "")
+      .split(/\r?\n/)
+      .forEach((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object") events.push(parsed);
+        } catch (err) {
+          /* tolerate partial tail lines */
+        }
+      });
+    return events;
+  }
+
+  function pickShowcaseObservation(observations) {
+    const saved = observations.find((item) => /已保存/.test(item.text || ""));
+    if (saved) return saved;
+    return observations[observations.length - 1];
+  }
+
+  function buildSampleModel(runId, events) {
+    const runStarted = events.find((event) => event && event.type === "run_started");
+    const target =
+      runStarted && runStarted.data && runStarted.data.target && typeof runStarted.data.target === "object"
+        ? runStarted.data.target
+        : {};
+    const productName = typeof target.name === "string" && target.name.trim() ? target.name.trim() : "本地笔记";
+    const cases = [];
+    let hasAnyMoves = false;
+    SHOWCASE.forEach((spec, index) => {
+      const caseEvents = events.filter((event) => event && event.case_id === spec.caseId);
+      const actionsByStep = new Map();
+      caseEvents.forEach((event) => {
+        if (event.type !== "action" || !event.data || typeof event.data !== "object") return;
+        const step = event.data.step;
+        if (Number.isInteger(step) && !actionsByStep.has(step)) actionsByStep.set(step, event.data);
+        if (Array.isArray(event.data.moves) && event.data.moves.length) hasAnyMoves = true;
+      });
+      const observations = [];
+      caseEvents.forEach((event, order) => {
+        if (event.type !== "observation" || !event.data || typeof event.data !== "object") return;
+        const data = event.data;
+        if (data.app_state !== "open") return;
+        if (typeof data.screenshot !== "string" || !data.screenshot) return;
+        const viewport =
+          data.viewport && typeof data.viewport === "object" && Number(data.viewport.width) > 0 && Number(data.viewport.height) > 0
+            ? { width: Number(data.viewport.width), height: Number(data.viewport.height) }
+            : { width: 1280, height: 800 };
+        const action = Number.isInteger(data.step) ? actionsByStep.get(data.step) : null;
+        let landing = null;
+        if (action) {
+          const hit =
+            action.hit && typeof action.hit === "object" && Number.isFinite(Number(action.hit.x)) && Number.isFinite(Number(action.hit.y))
+              ? { x: Number(action.hit.x), y: Number(action.hit.y), kind: "hit" }
+              : null;
+          const focus =
+            action.focus && typeof action.focus === "object" && Number.isFinite(Number(action.focus.x)) && Number.isFinite(Number(action.focus.y))
+              ? { x: Number(action.focus.x), y: Number(action.focus.y), kind: "focus" }
+              : null;
+          landing = hit || focus;
+        }
+        const hasMoves = Boolean(action && Array.isArray(action.moves) && action.moves.length);
+        const time = Date.parse(event.ts || "");
+        observations.push({
+          step: data.step,
+          seq: Number.isFinite(Number(event.seq)) ? Number(event.seq) : order,
+          t: Number.isFinite(time) ? time : 0,
+          screenshot: data.screenshot,
+          text: String(data.text || ""),
+          viewport: viewport,
+          actionDescription: action && action.description ? String(action.description) : "",
+          landing: landing,
+          hasMoves: hasMoves,
+          snapshot: !hasMoves,
+        });
+      });
+      if (!observations.length) return;
+      observations.sort((a, b) => a.t - b.t || a.seq - b.seq);
+      const showcase = pickShowcaseObservation(observations);
+      cases.push({
+        caseId: spec.caseId,
+        slot: spec.slot,
+        name: spec.name,
+        role: spec.role,
+        userId: "U" + (index + 1),
+        observations: observations,
+        showcase: showcase,
+      });
     });
-    $$(".host-panel").forEach((panel) => {
-      panel.hidden = panel.dataset.host !== host;
+    if (cases.length !== SHOWCASE.length) return null;
+    const allTimes = [];
+    cases.forEach((entry) => entry.observations.forEach((obs) => allTimes.push(obs.t)));
+    const baseT = Math.min.apply(null, allTimes);
+    cases.forEach((entry) => {
+      entry.observations.forEach((obs) => {
+        obs.relT = Math.max(0, obs.t - baseT);
+      });
+      entry.showcase.relT = Math.max(0, entry.showcase.t - baseT);
     });
+    const maxT = Math.max.apply(null, allTimes);
+    return {
+      runId: runId,
+      productName: productName,
+      cases: cases,
+      durationMs: Math.max(1, maxT - baseT),
+      hasAnyMoves: hasAnyMoves,
+    };
+  }
+
+  function pickObservationAt(observations, timeMs) {
+    if (!observations.length) return null;
+    let chosen = observations[0];
+    for (let i = 0; i < observations.length; i += 1) {
+      if (observations[i].relT <= timeMs) chosen = observations[i];
+      else break;
+    }
+    return chosen;
+  }
+
+  function renderWindowObservation(entry, obs) {
+    if (!state.sample || !obs) return;
+    const win = document.querySelector('.sample-window[data-case-id="' + entry.caseId + '"]');
+    if (!win) return;
+    const url = sampleAssetUrl(obs.screenshot);
+    const img = win.querySelector("[data-sample-img]");
+    if (img && url && img.getAttribute("src") !== url) img.src = url;
+    const fullLink = win.querySelector("[data-full-link]");
+    if (fullLink && url) fullLink.href = url;
+    const stepEl = win.querySelector('[data-step-text="' + entry.caseId + '"]');
+    if (stepEl) {
+      const parts = [obs.snapshot ? "步骤快照" : "活动画面"];
+      if (Number.isInteger(obs.step)) parts.push("第 " + obs.step + " 步");
+      if (obs.actionDescription) parts.push(obs.actionDescription);
+      stepEl.textContent = parts.join(" · ");
+    }
+    const ptr = win.querySelector('[data-landing="' + entry.caseId + '"]');
+    if (ptr) {
+      if (obs.landing) {
+        ptr.hidden = false;
+        fillPointer(ptr, entry.slot, entry.name);
+        const xPct = (obs.landing.x / obs.viewport.width) * 100;
+        const yPct = (obs.landing.y / obs.viewport.height) * 100;
+        ptr.style.left = xPct.toFixed(3) + "%";
+        ptr.style.top = yPct.toFixed(3) + "%";
+        ptr.dataset.kind = obs.landing.kind;
+        ptr.dataset.snapshot = obs.snapshot ? "1" : "0";
+        ptr.classList.toggle("flip", xPct > 82);
+      } else {
+        ptr.hidden = true;
+      }
+    }
+  }
+
+  function renderSampleStill() {
+    if (!state.sample) return;
+    state.sampleShowingStill = true;
+    state.sampleTime = 0;
+    state.sample.cases.forEach((entry) => renderWindowObservation(entry, entry.showcase));
+    updateScrub(0);
+  }
+
+  function renderSampleAt(timeMs) {
+    if (!state.sample) return;
+    state.sampleShowingStill = false;
+    const t = clamp(timeMs, 0, state.sample.durationMs);
+    state.sampleTime = t;
+    state.sample.cases.forEach((entry) => {
+      const obs = pickObservationAt(entry.observations, t);
+      renderWindowObservation(entry, obs);
+    });
+    updateScrub(t);
+  }
+
+  function updateScrub(timeMs) {
+    const scrub = $("#sample-scrub");
+    if (!scrub || !state.sample) return;
+    if (!state.sampleDrag) {
+      const ratio = state.sample.durationMs > 0 ? timeMs / state.sample.durationMs : 0;
+      scrub.value = String(Math.round(clamp(ratio, 0, 1) * 1000));
+    }
+  }
+
+  function updateSampleToggle() {
+    const toggle = $("#sample-toggle");
+    if (!toggle) return;
+    const visible = state.mode === "sample" && Boolean(state.sample);
+    toggle.hidden = !visible;
+    if (!visible) return;
+    if (state.samplePlaying) toggle.textContent = "暂停";
+    else if (state.sample && state.sampleTime >= state.sample.durationMs - 1 && !state.sampleShowingStill) {
+      toggle.textContent = "重看";
+    } else {
+      toggle.textContent = "继续";
+    }
+  }
+
+  function updateSampleStatusUi() {
+    const loading = $("#sample-loading");
+    const error = $("#sample-error");
+    const quality = $("#sample-quality-badge");
+    const title = $("#sample-title");
+    if (loading) loading.hidden = !(state.sampleLoading && !state.sample);
+    if (error) error.hidden = !state.sampleError;
+    if (title && state.sample) {
+      title.textContent = "样例回放 · " + state.sample.productName + " · 3 个独立浏览器";
+    }
+    if (quality) {
+      const show = state.mode === "sample" && Boolean(state.sample);
+      quality.hidden = !show;
+      quality.textContent = state.sample && state.sample.hasAnyMoves ? "活动画面" : "步骤快照";
+    }
+    $$(".frame-placeholder").forEach((ph) => {
+      if (state.sampleError) ph.textContent = "样例暂不可用";
+      else if (state.sampleLoading && !state.sample) ph.textContent = "正在读取样例";
+      else ph.textContent = "已预留窗口";
+    });
+    const scrub = $("#sample-scrub");
+    const speed = $("#sample-speed");
+    const controlsVisible = state.mode === "sample" && Boolean(state.sample);
+    if (scrub) scrub.hidden = !controlsVisible;
+    if (speed) {
+      speed.hidden = !controlsVisible;
+      speed.textContent = state.sampleSpeed + "×";
+    }
+    updateSampleToggle();
+  }
+
+  function onSampleImageError() {
+    if (!state.sample && !state.sampleLoading) return;
+    state.sampleError = true;
+    const error = $("#sample-error");
+    if (error) error.hidden = false;
+    const replayStatus = $("#replay-status");
+    if (replayStatus) replayStatus.textContent = "样例暂不可用 · 重试";
+  }
+
+  function applySampleMedia() {
+    if (!state.sample) return;
+    SHOWCASE.forEach((spec) => {
+      const entry = state.sample.cases.find((item) => item.caseId === spec.caseId);
+      if (!entry) return;
+      const url = sampleAssetUrl(entry.showcase.screenshot);
+      const winImg = document.querySelector('.sample-window[data-case-id="' + spec.caseId + '"] [data-sample-img]');
+      if (winImg && url) {
+        winImg.dataset.samplePath = SAMPLE_SOURCE + "/" + entry.showcase.screenshot;
+        winImg.src = url;
+      }
+      const thumb = document.querySelector('[data-thumb-img="' + spec.caseId + '"]');
+      if (thumb && url) {
+        thumb.dataset.samplePath = SAMPLE_SOURCE + "/" + entry.showcase.screenshot;
+        thumb.src = url;
+      }
+      const full = document.querySelector('[data-full-link="' + spec.caseId + '"]');
+      if (full && url) full.href = url;
+    });
+    const liveHref = "/live/" + encodeURIComponent(state.sampleRunId) + "?replay=1";
+    const reportHref = "/report/" + encodeURIComponent(state.sampleRunId);
+    const fullReplay = $("#sample-full-replay-link");
+    if (fullReplay) fullReplay.href = liveHref;
+    const liveLink = $("#sample-live-link");
+    if (liveLink) liveLink.href = liveHref;
+    const reportLink = $("#sample-report-link");
+    if (reportLink) reportLink.href = reportHref;
+    const retestLink = $("#sample-retest-link");
+    if (retestLink) retestLink.href = reportHref + "#issues-section";
+
+    $$("[data-evidence-img]").forEach((img) => {
+      const samplePath = img.dataset.evidenceImg;
+      if (!samplePath) return;
+      const url = sampleAssetUrl(samplePath);
+      if (!url) return;
+      img.dataset.samplePath = samplePath;
+      img.addEventListener("error", onSampleImageError);
+      img.src = url;
+    });
+    $$("[data-evidence-thumb]").forEach((img) => {
+      const samplePath = img.dataset.evidenceThumb;
+      if (!samplePath) return;
+      const url = sampleAssetUrl(samplePath);
+      if (!url) return;
+      img.dataset.samplePath = samplePath;
+      img.addEventListener("error", onSampleImageError);
+      img.src = url;
+    });
+    $$("[data-evidence-original]").forEach((link) => {
+      const samplePath = link.dataset.evidenceOriginal;
+      if (!samplePath) return;
+      const url = sampleAssetUrl(samplePath);
+      if (url) link.href = url;
+    });
+  }
+
+  function setSampleErrorState() {
+    state.sampleError = true;
+    state.sampleLoading = false;
+    updateSampleStatusUi();
+    const replayStatus = $("#replay-status");
+    if (replayStatus) replayStatus.textContent = "样例暂不可用 · 重试";
+  }
+
+  async function loadSample() {
+    if (state.sampleLoading) return false;
+    state.sampleLoading = true;
+    state.sampleError = false;
+    updateSampleStatusUi();
+    const replayStatus = $("#replay-status");
+    if (replayStatus) replayStatus.textContent = "正在读取固定样例…";
+    try {
+      const { response, data } = await fetchJSON(API.runs);
+      if (!response.ok || !data || !Array.isArray(data.runs)) {
+        throw new Error("runs unavailable");
+      }
+      // Forbidden: never pick the visitor's recent run. Only the fixed replay sample.
+      const replay = data.runs.find(
+        (item) => item && item.source === "replay" && typeof item.run_id === "string" && item.run_id
+      );
+      if (!replay) throw new Error("no replay sample");
+      const runId = replay.run_id;
+      const eventsResponse = await fetch(
+        "/runs/" + encodeURIComponent(runId) + "/live/events.jsonl",
+        { cache: "no-store" }
+      );
+      if (!eventsResponse.ok) throw new Error("sample events unavailable");
+      const eventsText = await eventsResponse.text();
+      const events = parseJsonLines(eventsText);
+      const model = buildSampleModel(runId, events);
+      if (!model) throw new Error("sample frames unavailable");
+      state.sample = model;
+      state.sampleRunId = runId;
+      state.sampleLoading = false;
+      state.sampleError = false;
+      applySampleMedia();
+      if (replayStatus) {
+        replayStatus.textContent =
+          "固定样例回放 · " + model.productName + " · 已就绪（非实时，只读；文件来自 " + SAMPLE_SOURCE + "）";
+      }
+      updateSampleStatusUi();
+      if (state.mode === "sample") {
+        renderSampleStill();
+        const shouldAuto =
+          state.sampleAutoplayPending && !prefersReducedMotion() && !state.collapsed && !state.demo.skipped;
+        state.sampleAutoplayPending = false;
+        if (shouldAuto) startSamplePlayback(true);
+      } else {
+        state.sampleShowingStill = true;
+        state.sampleTime = 0;
+        state.sample.cases.forEach((entry) => renderWindowObservation(entry, entry.showcase));
+        updateScrub(0);
+      }
+      return true;
+    } catch (err) {
+      state.sample = null;
+      state.sampleRunId = null;
+      setSampleErrorState();
+      return false;
+    }
+  }
+
+  function startSamplePlayback(fromStart) {
+    if (!state.sample) return;
+    stopSampleRaf();
+    if (state.mode !== "sample") setModeSample();
+    if (fromStart || state.sampleShowingStill || state.sampleTime >= state.sample.durationMs - 1) {
+      state.sampleTime = 0;
+    }
+    state.sampleShowingStill = false;
+    state.samplePlaying = true;
+    state.samplePlayTime = state.sampleTime;
+    state.samplePlayStart = performance.now();
+    renderSampleAt(state.sampleTime);
+    updateSampleToggle();
+    state.samplePlayerRaf = requestAnimationFrame(sampleTick);
+  }
+
+  function sampleTick(now) {
+    if (!state.samplePlaying || !state.sample) return;
+    if (document.hidden) {
+      pauseSamplePlayback();
+      return;
+    }
+    const elapsed = (now - state.samplePlayStart) * state.sampleSpeed;
+    const time = state.samplePlayTime + elapsed;
+    if (time >= state.sample.durationMs) {
+      renderSampleAt(state.sample.durationMs);
+      pauseSamplePlayback();
+      updateSampleToggle();
+      return;
+    }
+    renderSampleAt(time);
+    state.samplePlayerRaf = requestAnimationFrame(sampleTick);
+  }
+
+  function stopSampleRaf() {
+    if (state.samplePlayerRaf) {
+      cancelAnimationFrame(state.samplePlayerRaf);
+      state.samplePlayerRaf = 0;
+    }
+  }
+
+  function pauseSamplePlayback() {
+    if (!state.samplePlaying) {
+      stopSampleRaf();
+      return;
+    }
+    stopSampleRaf();
+    state.samplePlaying = false;
+    updateSampleToggle();
+  }
+
+  function stopSamplePlayback() {
+    stopSampleRaf();
+    state.samplePlaying = false;
+    updateSampleToggle();
+  }
+
+  function setSampleSpeed(next) {
+    const speeds = [1, 2, 4];
+    state.sampleSpeed = speeds.includes(next) ? next : 1;
+    if (state.samplePlaying) {
+      state.samplePlayTime = state.sampleTime;
+      state.samplePlayStart = performance.now();
+    }
+    const speed = $("#sample-speed");
+    if (speed) speed.textContent = state.sampleSpeed + "×";
+  }
+
+  function navigateFullReplay() {
+    if (state.sampleRunId) {
+      window.location.assign("/live/" + encodeURIComponent(state.sampleRunId) + "?replay=1");
+      return;
+    }
+    const replayStatus = $("#replay-status");
+    if (replayStatus) replayStatus.textContent = "样例暂不可用 · 重试";
+    const error = $("#sample-error");
+    if (error) error.hidden = false;
+    if (!state.sampleLoading) loadSample();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Hero design demo (0–3100 ms storyboard)                             */
+  /* ------------------------------------------------------------------ */
+
+  function setupDemoLayer() {
+    const layer = $("#tj-demo-layer");
+    if (!layer) return;
+    layer.setAttribute("aria-hidden", "true");
+    clear(layer);
+    const els = {};
+    els.layer = layer;
+    els.Mia = makePointer(1, "Mia");
+    els.Kai = makePointer(2, "Kai");
+    els.Lin = makePointer(3, "Lin");
+    layer.append(els.Mia, els.Kai, els.Lin);
+
+    els.selection = document.createElement("div");
+    els.selection.className = "demo-selection";
+    ["nw", "ne", "sw", "se"].forEach((pos) => {
+      const handle = document.createElement("span");
+      handle.className = "sel-handle " + pos;
+      els.selection.append(handle);
+    });
+    els.selection.hidden = true;
+    layer.append(els.selection);
+
+    els.typed = document.createElement("div");
+    els.typed.className = "demo-typed";
+    els.typedText = document.createElement("span");
+    els.caret = document.createElement("span");
+    els.caret.className = "demo-caret";
+    els.typed.append(els.typedText, els.caret);
+    els.typed.hidden = true;
+    layer.append(els.typed);
+
+    els.ibeam = document.createElement("div");
+    els.ibeam.className = "demo-ibeam";
+    els.ibeam.append(createIBeamSvg());
+    els.ibeam.hidden = true;
+    layer.append(els.ibeam);
+
+    els.ruler = document.createElement("div");
+    els.ruler.className = "demo-ruler";
+    els.ruler.hidden = true;
+    layer.append(els.ruler);
+
+    els.alignLine = document.createElement("div");
+    els.alignLine.className = "demo-align-line";
+    els.alignLine.hidden = true;
+    layer.append(els.alignLine);
+
+    els.hintAlign = document.createElement("div");
+    els.hintAlign.className = "demo-hint";
+    els.hintAlign.textContent = "对齐上沿";
+    els.hintAlign.hidden = true;
+    layer.append(els.hintAlign);
+
+    els.hintSpacing = document.createElement("div");
+    els.hintSpacing.className = "demo-hint";
+    els.hintSpacing.textContent = "间距 12";
+    els.hintSpacing.hidden = true;
+    layer.append(els.hintSpacing);
+
+    els.spacing = document.createElement("div");
+    els.spacing.className = "demo-spacing-line";
+    els.spacing.hidden = true;
+    layer.append(els.spacing);
+
+    els.ring = document.createElement("div");
+    els.ring.className = "demo-click-ring";
+    els.ring.hidden = true;
+    layer.append(els.ring);
+
+    els.penDot = document.createElement("div");
+    els.penDot.className = "demo-pen-dot";
+    els.penDot.hidden = true;
+    layer.append(els.penDot);
+
+    layer.hidden = true;
+    state.demoEls = els;
+  }
+
+  function textRangeRect(element, subText) {
+    if (!element) return null;
+    const fullText = element.textContent || "";
+    const startIndex = subText ? fullText.indexOf(subText) : 0;
+    if (startIndex < 0) return null;
+    const endIndex = startIndex + (subText ? subText.length : fullText.length);
+    if (endIndex <= startIndex) return null;
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    let node;
+    let offset = 0;
+    let startNode = null;
+    let startOffset = 0;
+    let endNode = null;
+    let endOffset = 0;
+    while ((node = walker.nextNode())) {
+      const value = node.nodeValue || "";
+      const next = offset + value.length;
+      if (!startNode && startIndex >= offset && startIndex < next) {
+        startNode = node;
+        startOffset = startIndex - offset;
+      }
+      if (startNode && endIndex > offset && endIndex <= next) {
+        endNode = node;
+        endOffset = endIndex - offset;
+        break;
+      }
+      offset = next;
+    }
+    if (!startNode || !endNode) return null;
+    try {
+      const range = document.createRange();
+      range.setStart(startNode, startOffset);
+      range.setEnd(endNode, endOffset);
+      const rect = range.getBoundingClientRect();
+      const stage = $("#test").getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+      return {
+        left: rect.left - stage.left,
+        top: rect.top - stage.top,
+        right: rect.right - stage.left,
+        bottom: rect.bottom - stage.top,
+        width: rect.width,
+        height: rect.height,
+        cx: rect.left - stage.left + rect.width / 2,
+        cy: rect.top - stage.top + rect.height / 2,
+      };
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function measureDemoGeometry() {
+    const stage = $("#test");
+    const base = stage.getBoundingClientRect();
+    const rel = (el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        left: r.left - base.left,
+        top: r.top - base.top,
+        right: r.right - base.left,
+        bottom: r.bottom - base.top,
+        width: r.width,
+        height: r.height,
+        cx: r.left - base.left + r.width / 2,
+        cy: r.top - base.top + r.height / 2,
+      };
+    };
+    const titleEl = $("#hero-title");
+    const full = textRangeRect(titleEl, null);
+    const sub = textRangeRect(titleEl, "哪一步") || full;
+    const wins = $$(".sample-window").map(rel);
+    const headers = $$(".sample-window .window-head").map(rel);
+    const logoEl = $(".v2-header .brand-link img");
+    let logo = logoEl ? rel(logoEl) : null;
+    if (!logo && wins.length) {
+      logo = { left: wins[0].left, top: -20, right: wins[0].left + 24, bottom: 0, cx: wins[0].left + 12, cy: -10 };
+    }
+    if (!logo) logo = { left: 24, top: 0, right: 48, bottom: 24 };
+    return { full: full, sub: sub, wins: wins, headers: headers, logo: logo, stageWidth: base.width };
+  }
+
+  function sampleKeys(keys, time) {
+    if (!keys.length) return { x: 0, y: 0 };
+    if (time <= keys[0].t) return { x: keys[0].x, y: keys[0].y };
+    for (let i = 1; i < keys.length; i += 1) {
+      if (time <= keys[i].t) {
+        const a = keys[i - 1];
+        const b = keys[i];
+        const p = b.t === a.t ? 1 : (time - a.t) / (b.t - a.t);
+        const e = easeInOut(p);
+        return { x: lerp(a.x, b.x, e), y: lerp(a.y, b.y, e) };
+      }
+    }
+    const last = keys[keys.length - 1];
+    return { x: last.x, y: last.y };
+  }
+
+  function setWindowsBuiltFinal() {
+    $$(".sample-window").forEach((win) => {
+      win.dataset.built = "true";
+      win.style.transform = "";
+      const canvas = win.querySelector(".frame-canvas");
+      if (canvas) canvas.style.clipPath = "";
+    });
+  }
+
+  function hideDemoLayer() {
+    const layer = $("#tj-demo-layer");
+    if (layer) layer.hidden = true;
+  }
+
+  function setModeDemo() {
+    state.mode = "demo";
+    const badge = $("#demo-mode-badge");
+    if (badge) {
+      badge.hidden = false;
+      badge.textContent = "设计演示";
+      badge.dataset.mode = "demo";
+    }
+    const demoRoot = $("#hero-demo");
+    if (demoRoot) demoRoot.dataset.demoState = "running";
+    updateSampleStatusUi();
+  }
+
+  function setModeSample() {
+    state.mode = "sample";
+    const badge = $("#demo-mode-badge");
+    if (badge) badge.hidden = true;
+    const demoRoot = $("#hero-demo");
+    if (demoRoot) demoRoot.dataset.demoState = "sample";
+    updateSampleStatusUi();
+  }
+
+  function cancelDemo() {
+    if (state.demo.raf) {
+      cancelAnimationFrame(state.demo.raf);
+      state.demo.raf = 0;
+    }
+    state.demo.running = false;
+    state.demo.hiddenPaused = false;
+  }
+
+  function applyDemoFrame(t) {
+    const els = state.demoEls;
+    if (!els) return;
+    if (t >= DEMO_SWITCH_MS) {
+      // 2820–3100 ms: demo finished, switch to the fixed sample review.
+      cancelAnimationFrame(state.demo.raf);
+      state.demo.raf = 0;
+      els.layer.hidden = true;
+      setWindowsBuiltFinal();
+      if (state.mode !== "sample") setModeSample();
+      return;
+    }
+    const geo = state.demo.geo || (state.demo.geo = measureDemoGeometry());
+    const full = geo.full;
+    const sub = geo.sub;
+    const wins = geo.wins;
+    const headers = geo.headers;
+    if (!full || wins.length < 3 || headers.length < 3) return;
+    const w1 = wins[0];
+    const w2 = wins[1];
+    const w3 = wins[2];
+    const h1r = headers[0];
+    const h2r = headers[1];
+    const h3r = headers[2];
+    const logo = geo.logo;
+    const origin = (i) => ({ x: logo.left + i * 18, y: 6 + i * 6 });
+    const titlePress = { x: full.left - 18, y: full.top + 12 };
+    const titleEnd = { x: full.right + 4, y: full.bottom - 4 };
+    const rightBlank = { x: w3.right + 8, y: w3.top - 18 };
+    const leftCanvas = { x: w1.left - 26, y: w1.top - 26 };
+    const fadeOut = t > 2660 ? 1 - clamp01((t - 2660) / 160) : 1;
+
+    // Mia: gather near mark -> title drag -> I-beam typing -> settle into left header.
+    let miaPoint;
+    let miaOpacity = 1;
+    if (t < 240) {
+      miaPoint = {
+        x: lerp(origin(0).x, titlePress.x, easeInOut(clamp01(t / 240))),
+        y: lerp(origin(0).y, titlePress.y, easeInOut(clamp01(t / 240))),
+      };
+    } else if (t < 680) {
+      const p = easeInOut(clamp01((t - 240) / 440));
+      miaPoint = { x: lerp(titlePress.x, titleEnd.x, p), y: lerp(titlePress.y, titleEnd.y, p) };
+    } else if (t < 2120) {
+      miaPoint = { x: sub ? sub.left - 2 : titlePress.x, y: sub ? sub.top + 10 : titlePress.y };
+      miaOpacity = 0;
+    } else {
+      const start = { x: w1.left - 22, y: w1.top + 12 };
+      const p = easeOutCubic(clamp01((t - 2120) / 320));
+      miaPoint = { x: lerp(start.x, h1r.left + 28, p), y: lerp(start.y, h1r.top + 20, p) };
+      miaOpacity = fadeOut;
+    }
+    positionDemoPointer(els.Mia, miaPoint, geo.stageWidth, miaOpacity);
+
+    // Kai: gather -> left canvas -> pull three frames -> settle into middle header.
+    const kaiKeys = [
+      { t: 0, x: origin(1).x, y: origin(1).y },
+      { t: 80, x: origin(1).x, y: origin(1).y },
+      { t: 240, x: leftCanvas.x, y: leftCanvas.y },
+      { t: 720, x: w1.left, y: w1.top },
+      { t: 1000, x: w1.right, y: w1.bottom },
+      { t: 1040, x: w2.left, y: w2.top },
+      { t: 1320, x: w2.right, y: w2.bottom },
+      { t: 1360, x: w3.left, y: w3.top },
+      { t: 1780, x: w3.right, y: w3.bottom },
+      { t: 2120, x: w3.right, y: w3.bottom },
+      { t: 2440, x: h2r.left + 28, y: h2r.top + 20 },
+    ];
+    const kaiPoint = sampleKeys(kaiKeys, t);
+    positionDemoPointer(els.Kai, kaiPoint, geo.stageWidth, fadeOut);
+
+    // Lin: gather -> right blank -> around to third window -> ruler -> snap -> right header.
+    const linKeys = [
+      { t: 0, x: origin(2).x, y: origin(2).y },
+      { t: 160, x: origin(2).x, y: origin(2).y },
+      { t: 240, x: rightBlank.x, y: rightBlank.y },
+      { t: 820, x: w3.right - 8, y: w3.top + 18 },
+      { t: 1240, x: w1.left, y: w1.top - 12 },
+      { t: 1540, x: w3.right, y: w1.top - 12 },
+      { t: 1780, x: w3.right, y: w1.top - 12 },
+      { t: 2120, x: w3.right, y: w1.top - 12 },
+      { t: 2440, x: h3r.left + 28, y: h3r.top + 20 },
+    ];
+    const linPoint = sampleKeys(linKeys, t);
+    positionDemoPointer(els.Lin, linPoint, geo.stageWidth, fadeOut);
+
+    // Text selection box around the title, then around "哪一步".
+    let box = null;
+    if (t >= 240 && t < 680) {
+      const p = easeInOut(clamp01((t - 240) / 580));
+      box = { left: full.left, top: full.top, width: full.width * p, height: full.height * p };
+    } else if (t >= 680 && t < 820 && sub) {
+      const p = easeInOut(clamp01((t - 680) / 140));
+      box = {
+        left: lerp(full.left, sub.left, p),
+        top: lerp(full.top, sub.top, p),
+        width: lerp(full.width, sub.width, p),
+        height: lerp(full.height, sub.height, p),
+      };
+    } else if (t >= 820 && t < 1540 && sub) {
+      box = { left: sub.left, top: sub.top, width: sub.width, height: sub.height };
+    }
+    if (box) {
+      els.selection.hidden = false;
+      els.selection.style.left = box.left.toFixed(2) + "px";
+      els.selection.style.top = box.top.toFixed(2) + "px";
+      els.selection.style.width = Math.max(0, box.width).toFixed(2) + "px";
+      els.selection.style.height = Math.max(0, box.height).toFixed(2) + "px";
+    } else {
+      els.selection.hidden = true;
+    }
+
+    // Typing overlay over "哪一步" (never alters the real heading or layout).
+    if (sub && t >= 820 && t < 1540) {
+      els.typed.hidden = false;
+      const titleStyle = window.getComputedStyle($("#hero-title"));
+      els.typed.style.left = sub.left.toFixed(2) + "px";
+      els.typed.style.top = sub.top.toFixed(2) + "px";
+      els.typed.style.width = sub.width.toFixed(2) + "px";
+      els.typed.style.height = sub.height.toFixed(2) + "px";
+      els.typed.style.fontSize = titleStyle.fontSize;
+      els.typed.style.lineHeight = titleStyle.lineHeight;
+      els.typed.style.fontFamily = titleStyle.fontFamily;
+      els.typed.style.fontWeight = titleStyle.fontWeight;
+      const chars = clamp(Math.floor((t - 820) / 110), 0, 3);
+      els.typedText.textContent = "哪一步".slice(0, chars);
+      let caretVisible = false;
+      if (t >= 1150 && t < 1350) {
+        const phase = Math.floor((t - 1150) / 90);
+        caretVisible = phase !== 1;
+      }
+      els.caret.style.visibility = caretVisible ? "visible" : "hidden";
+      els.typed.style.opacity = t > 1480 ? String(1 - clamp01((t - 1480) / 60)) : "1";
+    } else {
+      els.typed.hidden = true;
+    }
+
+    // I-beam cursor for Mia.
+    if (t >= 680 && t < 1460 && sub) {
+      els.ibeam.hidden = false;
+      const p = t < 820 ? easeInOut(clamp01((t - 680) / 140)) : 1;
+      const baseX = lerp(full.left, sub.left, p) - 3;
+      const chars = clamp(Math.floor((t - 820) / 110), 0, 3);
+      let dx = t >= 820 ? (sub.width * chars) / 3 : 0;
+      if (t > 1400) dx += easeOutCubic(clamp01((t - 1400) / 60)) * 36;
+      const opacity = t > 1400 ? 1 - clamp01((t - 1400) / 100) : 1;
+      els.ibeam.style.transform = "translate(" + (baseX + dx).toFixed(2) + "px, " + (sub.top + 10).toFixed(2) + "px)";
+      els.ibeam.style.opacity = String(opacity);
+    } else {
+      els.ibeam.hidden = true;
+    }
+
+    // Kai pulls out three browser frames at 720 / 1040 / 1360 ms (420 ms each).
+    const starts = [720, 1040, 1360];
+    $$(".sample-window").forEach((win, index) => {
+      const p = clamp01((t - starts[index]) / 420);
+      win.dataset.built = p >= 1 ? "true" : "false";
+      const canvas = win.querySelector(".frame-canvas");
+      if (canvas) {
+        canvas.style.clipPath = p >= 1 ? "" : "inset(0 " + ((1 - p) * 100).toFixed(2) + "% 0 0)";
+      }
+      win.style.transform = "";
+    });
+    const win3El = $$(".sample-window")[2];
+    if (win3El && t >= starts[2] && t < 1780) {
+      const snapP = easeInOut(clamp01((t - 1560) / 220));
+      win3El.style.transform = "translateY(" + (6 * (1 - snapP)).toFixed(2) + "px)";
+    }
+
+    // Lin's ruler, alignment and spacing hints (1240–2180 ms).
+    if (t >= 1240 && t < 2180) {
+      const grow = easeOutCubic(clamp01((t - 1240) / 300));
+      const opacity = t > 2020 ? 1 - clamp01((t - 2020) / 160) : 1;
+      els.ruler.hidden = false;
+      els.ruler.style.left = w1.left.toFixed(2) + "px";
+      els.ruler.style.top = (w1.top - 12).toFixed(2) + "px";
+      els.ruler.style.width = Math.max(0, (w3.right - w1.left) * grow).toFixed(2) + "px";
+      els.ruler.style.opacity = String(opacity);
+    } else {
+      els.ruler.hidden = true;
+    }
+    if (t >= 1480 && t < 2100) {
+      const opacity = t > 1980 ? 1 - clamp01((t - 1980) / 120) : 1;
+      els.alignLine.hidden = false;
+      els.alignLine.style.left = w1.left.toFixed(2) + "px";
+      els.alignLine.style.top = (w1.top - 2).toFixed(2) + "px";
+      els.alignLine.style.width = Math.max(0, w3.right - w1.left).toFixed(2) + "px";
+      els.alignLine.style.opacity = String(opacity);
+      els.hintAlign.hidden = false;
+      els.hintAlign.style.left = (w2.left + 8).toFixed(2) + "px";
+      els.hintAlign.style.top = (w1.top - 44).toFixed(2) + "px";
+      els.hintAlign.style.opacity = String(opacity);
+    } else {
+      els.alignLine.hidden = true;
+      els.hintAlign.hidden = true;
+    }
+    if (t >= 1600 && t < 2020) {
+      els.spacing.hidden = false;
+      els.spacing.style.left = (w1.right + 6).toFixed(2) + "px";
+      els.spacing.style.top = (w1.top + 24).toFixed(2) + "px";
+      els.spacing.style.height = "64px";
+      els.hintSpacing.hidden = false;
+      els.hintSpacing.style.left = (w1.right + 14).toFixed(2) + "px";
+      els.hintSpacing.style.top = (w1.top + 102).toFixed(2) + "px";
+    } else {
+      els.spacing.hidden = true;
+      els.hintSpacing.hidden = true;
+    }
+
+    // Single illustrative click ring when Kai releases the first frame at 1140 ms.
+    if (t >= 1140 && t < 1320) {
+      const p = clamp01((t - 1140) / 180);
+      const size = lerp(10, 28, p);
+      els.ring.hidden = false;
+      els.ring.style.left = (w1.right - 8).toFixed(2) + "px";
+      els.ring.style.top = (w1.bottom - 8).toFixed(2) + "px";
+      els.ring.style.width = size.toFixed(2) + "px";
+      els.ring.style.height = size.toFixed(2) + "px";
+      els.ring.style.opacity = String(1 - p);
+    } else {
+      els.ring.hidden = true;
+    }
+
+    // Orange starting pen dot at 820 ms.
+    if (t >= 820 && t < 1080) {
+      els.penDot.hidden = false;
+      const p = clamp01((t - 820) / 260);
+      const penPos = { x: lerp(w1.left, w1.right, p), y: lerp(w1.top, w1.bottom, p) };
+      els.penDot.style.left = penPos.x.toFixed(2) + "px";
+      els.penDot.style.top = penPos.y.toFixed(2) + "px";
+    } else {
+      els.penDot.hidden = true;
+    }
+  }
+
+  function demoTick(now) {
+    if (!state.demo.running) return;
+    if (document.hidden) {
+      state.demo.elapsed = Math.max(0, now - state.demo.start);
+      state.demo.hiddenPaused = true;
+      state.demo.raf = 0;
+      return;
+    }
+    const elapsed = Math.max(0, now - state.demo.start);
+    state.demo.elapsed = elapsed;
+    applyDemoFrame(elapsed);
+    if (elapsed >= DEMO_MS) {
+      finishDemo(true);
+      return;
+    }
+    state.demo.raf = requestAnimationFrame(demoTick);
+  }
+
+  function finishDemo(autoAdvance) {
+    cancelDemo();
+    hideDemoLayer();
+    setWindowsBuiltFinal();
+    setModeSample();
+    if (state.sample) {
+      renderSampleStill();
+      const shouldPlay =
+        autoAdvance && !state.demo.skipped && !state.collapsed && !prefersReducedMotion();
+      state.sampleAutoplayPending = shouldPlay;
+      if (shouldPlay) {
+        state.sampleAutoplayPending = false;
+        startSamplePlayback(true);
+      }
+    } else if (autoAdvance && !state.demo.skipped && !state.collapsed) {
+      state.sampleAutoplayPending = true;
+    } else {
+      state.sampleAutoplayPending = false;
+    }
+    updateSampleStatusUi();
+  }
+
+  function startDemo() {
+    cancelDemo();
+    stopSamplePlayback();
+    state.collapsed = false;
+    state.demo.skipped = false;
+    state.demo.elapsed = 0;
+    state.demo.geo = null;
+    state.sampleAutoplayPending = false;
+    setModeDemo();
+    $$(".sample-window").forEach((win) => {
+      win.dataset.built = "false";
+      win.style.transform = "";
+      const canvas = win.querySelector(".frame-canvas");
+      if (canvas) canvas.style.clipPath = "inset(0 100% 0 0)";
+    });
+    if (prefersReducedMotion()) {
+      state.demo.skipped = true;
+      finishDemo(false);
+      return;
+    }
+    const layer = $("#tj-demo-layer");
+    if (layer) layer.hidden = false;
+    state.demo.running = true;
+    state.demo.geo = measureDemoGeometry();
+    state.demo.start = performance.now();
+    applyDemoFrame(0);
+    state.demo.raf = requestAnimationFrame(demoTick);
+  }
+
+  function collapseDecoration() {
+    if (state.collapsed) return;
+    state.collapsed = true;
+    state.sampleAutoplayPending = false;
+    if (state.demo.running) {
+      cancelDemo();
+      hideDemoLayer();
+      setModeSample();
+    } else if (state.mode === "demo") {
+      hideDemoLayer();
+      setModeSample();
+    }
+    setWindowsBuiltFinal();
+    if (state.samplePlaying) pauseSamplePlayback();
+    if (state.sample) {
+      if (state.sampleShowingStill) renderSampleStill();
+      else renderSampleAt(state.sampleTime);
+    }
+    updateSampleStatusUi();
+    state.scrollControllers.forEach((ctrl) => {
+      if (ctrl.running) finishScrollAnimation(ctrl);
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Scroll narrative sections                                           */
+  /* ------------------------------------------------------------------ */
+
+  function makeSectionPointer(layer, userIndex, name) {
+    const el = makePointer(userIndex, name);
+    el.hidden = true;
+    layer.append(el);
+    return el;
+  }
+
+  function createScrollController(section) {
+    const layer = section.querySelector("[data-scroll-layer]");
+    if (layer) {
+      layer.setAttribute("aria-hidden", "true");
+      layer.hidden = true;
+      clear(layer);
+    }
+    const ctrl = {
+      section: section,
+      kind: section.dataset.scrollSection,
+      layer: layer,
+      played: false,
+      running: false,
+      raf: 0,
+      start: 0,
+      elapsed: 0,
+      visible: false,
+      geo: null,
+      pointers: {},
+      duration: SCROLL_DURATIONS[section.dataset.scrollSection] || 800,
+    };
+    if (layer) {
+      ctrl.pointers.Mia = makeSectionPointer(layer, 1, "Mia");
+      ctrl.pointers.Kai = makeSectionPointer(layer, 2, "Kai");
+      ctrl.pointers.Lin = makeSectionPointer(layer, 3, "Lin");
+    }
+    return ctrl;
+  }
+
+  function measureScrollGeometry(ctrl) {
+    const section = ctrl.section;
+    const container = section.querySelector(".v2-container");
+    const base = container.getBoundingClientRect();
+    const rel = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return {
+        left: r.left - base.left,
+        top: r.top - base.top,
+        right: r.right - base.left,
+        bottom: r.bottom - base.top,
+        width: r.width,
+        height: r.height,
+        cx: r.left - base.left + r.width / 2,
+        cy: r.top - base.top + r.height / 2,
+      };
+    };
+    if (ctrl.kind === "evidence") {
+      const crops = $$(".evidence-figure .evidence-crop", section).map(rel);
+      return { crops: crops, width: base.width };
+    }
+    if (ctrl.kind === "fix") {
+      return { tag: rel($("#evidence-tag")), row: rel($("#p0-row")), width: base.width };
+    }
+    return {
+      message: rel($("#schematic-message")),
+      live: rel($("#agent-live-step")),
+      liveLink: rel($("#sample-live-link")),
+      report: rel($("#agent-report-step")),
+      reportLink: rel($("#sample-report-link")),
+      width: base.width,
+    };
+  }
+
+  function hideSectionPointers(ctrl) {
+    Object.keys(ctrl.pointers).forEach((key) => {
+      const el = ctrl.pointers[key];
+      if (el) el.hidden = true;
+    });
+  }
+
+  function showSectionPointer(ctrl, name, point, opacity) {
+    const el = ctrl.pointers[name];
+    if (!el) return;
+    el.hidden = false;
+    const width = ctrl.geo ? ctrl.geo.width : window.innerWidth;
+    positionDemoPointer(el, point, width, opacity === undefined ? 1 : opacity);
+  }
+
+  function applyScrollFrame(ctrl, t) {
+    const section = ctrl.section;
+    const geo = ctrl.geo;
+    if (!geo) return;
+    if (ctrl.kind === "evidence") {
+      const crops = $$(".evidence-figure .evidence-crop", section);
+      const p0 = clamp01(t / 480);
+      const p1 = clamp01((t - 180) / 480);
+      if (crops[0]) crops[0].style.clipPath = p0 >= 1 ? "" : "inset(0 " + ((1 - p0) * 100).toFixed(2) + "% 0 0)";
+      if (crops[1]) crops[1].style.clipPath = p1 >= 1 ? "" : "inset(0 " + ((1 - p1) * 100).toFixed(2) + "% 0 0)";
+      const pAnnot = clamp01((t - 940) / 400);
+      const compare = $("#evidence-compare");
+      if (compare && !compare.classList.contains("annotations-hidden")) {
+        $$(".diff-annotation", section).forEach((node) => {
+          node.style.opacity = String(pAnnot);
+        });
+      }
+      const fade = t > 1180 ? 1 - clamp01((t - 1180) / 160) : 1;
+      const c0 = geo.crops[0];
+      const c1 = geo.crops[1];
+      if (c0 && c1) {
+        const saveStart = { x: c0.left - 40, y: c0.top + 20 };
+        const saveEnd = { x: c0.left + c0.width * 0.45, y: c0.top + c0.height * 0.4 };
+        const linP = easeOutCubic(clamp01((t - 0) / 480));
+        let linPoint = { x: lerp(saveStart.x, saveEnd.x, linP), y: lerp(saveStart.y, saveEnd.y, linP) };
+        if (t > 940) {
+          const back = easeOutCubic(clamp01((t - 940) / 300));
+          linPoint = { x: lerp(saveEnd.x, c0.left - 50, back), y: lerp(saveEnd.y, c0.bottom - 20, back) };
+        }
+        showSectionPointer(ctrl, "Lin", linPoint, fade);
+
+        const reopenStart = { x: c1.right + 40, y: c1.top + 20 };
+        const reopenEnd = { x: c1.left + c1.width * 0.55, y: c1.top + c1.height * 0.4 };
+        const kaiP = easeOutCubic(clamp01((t - 180) / 480));
+        let kaiPoint = { x: lerp(reopenStart.x, reopenEnd.x, kaiP), y: lerp(reopenStart.y, reopenEnd.y, kaiP) };
+        if (t > 940) {
+          const back = easeOutCubic(clamp01((t - 940) / 300));
+          kaiPoint = { x: lerp(reopenEnd.x, c1.right + 50, back), y: lerp(reopenEnd.y, c1.bottom - 20, back) };
+        }
+        showSectionPointer(ctrl, "Kai", kaiPoint, t < 180 ? 0 : fade);
+
+        const alignP = easeInOut(clamp01((t - 660) / 280));
+        const midGap = { x: (c0.right + c1.left) / 2, y: (c0.top + c1.top) / 2 };
+        let miaPoint = { x: lerp(midGap.x, c0.left + 24, alignP), y: lerp(midGap.y, c0.top + 24, alignP) };
+        if (t > 940) {
+          const back = easeOutCubic(clamp01((t - 940) / 300));
+          miaPoint = { x: lerp(miaPoint.x, midGap.x, back), y: lerp(miaPoint.y, midGap.y + 40, back) };
+        }
+        showSectionPointer(ctrl, "Mia", miaPoint, t < 660 ? 0 : fade);
+      }
+    } else if (ctrl.kind === "fix") {
+      const tag = $("#evidence-tag");
+      const row = $("#p0-row");
+      if (tag && geo.tag && geo.row) {
+        const p = easeOutCubic(clamp01(t / 460));
+        tag.style.transform = "translate(" + (-(1 - p) * 140).toFixed(2) + "px, " + (-(1 - p) * 22).toFixed(2) + "px)";
+        tag.style.opacity = String(0.35 + 0.65 * p);
+        if (row) row.classList.toggle("is-highlighted", t < 680);
+        const startPt = { x: geo.tag.left - 130, y: geo.tag.top - 16 };
+        const endPt = { x: geo.tag.left + 22, y: geo.tag.top + 14 };
+        const linPoint = { x: lerp(startPt.x, endPt.x, p), y: lerp(startPt.y, endPt.y, p) };
+        if (t < 460) showSectionPointer(ctrl, "Lin", linPoint, 1);
+        else hidePointer(ctrl, "Lin");
+      }
+      if (geo.row) {
+        const q = clamp01((t - 460) / 220);
+        const gather = q <= 0.5 ? q * 2 : (1 - q) * 2;
+        const dir = t >= 460 ? 1 : 0;
+        if (dir) {
+          const miaStart = { x: geo.row.left - 20, y: geo.row.top + 34 };
+          const kaiStart = { x: geo.row.right + 20, y: geo.row.top + 34 };
+          const center = { x: geo.row.cx, y: geo.row.top + 18 };
+          const miaPoint = { x: lerp(miaStart.x, center.x - 26, gather), y: lerp(miaStart.y, center.y, gather) };
+          const kaiPoint = { x: lerp(kaiStart.x, center.x + 26, gather), y: lerp(kaiStart.y, center.y, gather) };
+          const opacity = 1 - clamp01((q - 0.75) / 0.25);
+          showSectionPointer(ctrl, "Mia", miaPoint, opacity);
+          showSectionPointer(ctrl, "Kai", kaiPoint, opacity);
+        } else {
+          hidePointer(ctrl, "Mia");
+          hidePointer(ctrl, "Kai");
+        }
+      }
+    } else if (ctrl.kind === "agent") {
+      const textEl = $("#schematic-message-text");
+      if (textEl) {
+        const fullText = textEl.dataset.fullText || "测试这个网页";
+        const p = clamp01(t / 320);
+        const chars = Math.floor(p * fullText.length + 0.00001);
+        textEl.textContent = fullText.slice(0, chars);
+      }
+      const message = $("#schematic-message");
+      const live = $("#agent-live-step");
+      const report = $("#agent-report-step");
+      if (message) message.classList.toggle("is-typing", t < 320);
+      if (live) live.classList.toggle("is-highlighted", t >= 320 && t < 680);
+      if (report) report.classList.toggle("is-highlighted", t >= 620);
+      if (geo.message) {
+        const miaPoint = { x: geo.message.right - 24, y: geo.message.top + 16 };
+        showSectionPointer(ctrl, "Mia", miaPoint, t < 320 ? 1 : 0);
+      }
+      if (geo.live) {
+        const targetPt = geo.liveLink
+          ? { x: geo.liveLink.left + 18, y: geo.liveLink.top + 16 }
+          : { x: geo.live.left + 24, y: geo.live.top + 24 };
+        const p = easeOutCubic(clamp01((t - 320) / 300));
+        const startPt = { x: geo.width - 20, y: geo.live.top + 10 };
+        showSectionPointer(
+          ctrl,
+          "Kai",
+          { x: lerp(startPt.x, targetPt.x, p), y: lerp(startPt.y, targetPt.y, p) },
+          t < 320 ? 0 : t > 820 ? 1 - clamp01((t - 820) / 80) : 1
+        );
+      }
+      if (geo.report) {
+        const targetPt = geo.reportLink
+          ? { x: geo.reportLink.left + 18, y: geo.reportLink.top + 16 }
+          : { x: geo.report.left + 24, y: geo.report.top + 24 };
+        const p = easeOutCubic(clamp01((t - 620) / 280));
+        const startPt = { x: geo.width - 20, y: geo.report.bottom - 10 };
+        showSectionPointer(
+          ctrl,
+          "Lin",
+          { x: lerp(startPt.x, targetPt.x, p), y: lerp(startPt.y, targetPt.y, p) },
+          t < 620 ? 0 : t > 880 ? 1 - clamp01((t - 880) / 20) : 1
+        );
+      }
+    }
+  }
+
+  function hidePointer(ctrl, name) {
+    const el = ctrl.pointers[name];
+    if (el) el.hidden = true;
+  }
+
+  function applyScrollFinal(ctrl) {
+    const section = ctrl.section;
+    hideSectionPointers(ctrl);
+    if (ctrl.layer) ctrl.layer.hidden = true;
+    $$(".evidence-figure .evidence-crop", section).forEach((node) => {
+      node.style.clipPath = "";
+    });
+    $$(".diff-annotation", section).forEach((node) => {
+      node.style.opacity = "";
+    });
+    const tag = $("#evidence-tag", section);
+    if (tag) {
+      tag.style.transform = "";
+      tag.style.opacity = "";
+    }
+    const row = $("#p0-row", section);
+    if (row) row.classList.remove("is-highlighted");
+    const textEl = $("#schematic-message-text", section);
+    if (textEl) textEl.textContent = textEl.dataset.fullText || "测试这个网页";
+    const message = $("#schematic-message", section);
+    if (message) message.classList.remove("is-typing");
+    const live = $("#agent-live-step", section);
+    if (live) live.classList.remove("is-highlighted");
+    const report = $("#agent-report-step", section);
+    if (report) report.classList.remove("is-highlighted");
+  }
+
+  function markScrollFinal(ctrl) {
+    cancelAnimationFrame(ctrl.raf);
+    ctrl.raf = 0;
+    ctrl.running = false;
+    ctrl.played = true;
+    ctrl.section.dataset.state = "done";
+    applyScrollFinal(ctrl);
+  }
+
+  function finishScrollAnimation(ctrl) {
+    if (ctrl.raf) cancelAnimationFrame(ctrl.raf);
+    ctrl.raf = 0;
+    ctrl.running = false;
+    ctrl.played = true;
+    applyScrollFinal(ctrl);
+    ctrl.section.dataset.state = "done";
+  }
+
+  function scrollTick(ctrl, now) {
+    if (!ctrl.running) return;
+    const elapsed = Math.max(0, now - ctrl.start);
+    ctrl.elapsed = elapsed;
+    if (document.hidden) {
+      finishScrollAnimation(ctrl);
+      return;
+    }
+    applyScrollFrame(ctrl, elapsed);
+    if (elapsed >= ctrl.duration) {
+      finishScrollAnimation(ctrl);
+      return;
+    }
+    ctrl.raf = requestAnimationFrame((time) => scrollTick(ctrl, time));
+  }
+
+  function startScrollAnimation(ctrl) {
+    if (ctrl.played) return;
+    if (prefersReducedMotion()) {
+      markScrollFinal(ctrl);
+      return;
+    }
+    ctrl.played = true;
+    ctrl.running = true;
+    const current = parseInt(ctrl.section.dataset.playCount || "0", 10) || 0;
+    ctrl.section.dataset.playCount = String(current + 1);
+    ctrl.section.dataset.state = "running";
+    ctrl.geo = measureScrollGeometry(ctrl);
+    if (ctrl.layer) ctrl.layer.hidden = false;
+    ctrl.start = performance.now();
+    applyScrollFrame(ctrl, 0);
+    ctrl.raf = requestAnimationFrame((now) => scrollTick(ctrl, now));
+  }
+
+  function initScrollSections() {
+    const sections = $$(".scroll-section");
+    sections.forEach((section) => {
+      const ctrl = createScrollController(section);
+      state.scrollControllers.push(ctrl);
+      if (prefersReducedMotion()) markScrollFinal(ctrl);
+    });
+    if (prefersReducedMotion() || !("IntersectionObserver" in window)) {
+      state.scrollControllers.forEach((ctrl) => {
+        if (!ctrl.played) markScrollFinal(ctrl);
+      });
+      return;
+    }
+    let scrollScheduled = false;
+    let lastScrollY = window.scrollY || 0;
+    const markReachedSectionsFinal = () => {
+      state.scrollControllers.forEach((ctrl) => {
+        if (ctrl.played) return;
+        const rect = ctrl.section.getBoundingClientRect();
+        if (rect.bottom < 0 || rect.top < window.innerHeight) {
+          // Fast-jumped past or onto: show the finished state directly, never replay later.
+          markScrollFinal(ctrl);
+        }
+      });
+    };
+    const checkPassedSections = () => {
+      scrollScheduled = false;
+      state.scrollControllers.forEach((ctrl) => {
+        if (ctrl.played) return;
+        const rect = ctrl.section.getBoundingClientRect();
+        if (rect.bottom < 0) {
+          // Fast-scrolled past: jump straight to the final state, never replay later.
+          markScrollFinal(ctrl);
+        }
+      });
+    };
+    window.addEventListener(
+      "scroll",
+      () => {
+        const currentY = window.scrollY || 0;
+        const delta = Math.abs(currentY - lastScrollY);
+        lastScrollY = currentY;
+        if (delta > window.innerHeight * 1.2) {
+          // A large jump (scrollbar drag, End key, anchor jump, programmatic jump) lands on final states.
+          markReachedSectionsFinal();
+          return;
+        }
+        if (scrollScheduled) return;
+        scrollScheduled = true;
+        requestAnimationFrame(checkPassedSections);
+      },
+      { passive: true }
+    );
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          const ctrl = state.scrollControllers.find((item) => item.section === entry.target);
+          if (!ctrl) return;
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.33) {
+            ctrl.visible = true;
+            if (!ctrl.played) startScrollAnimation(ctrl);
+          } else if (!entry.isIntersecting) {
+            ctrl.visible = false;
+            if (entry.boundingClientRect && entry.boundingClientRect.bottom < 0 && !ctrl.played) {
+              markScrollFinal(ctrl);
+            } else if (ctrl.running) {
+              finishScrollAnimation(ctrl);
+            }
+          }
+        });
+        checkPassedSections();
+      },
+      { threshold: [0, 0.33, 0.34] }
+    );
+    sections.forEach((section) => observer.observe(section));
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Static bindings                                                     */
+  /* ------------------------------------------------------------------ */
+
+  function activateHostMenuOpen(open) {
+    const nav = $("#site-nav");
+    const button = $("#mobile-menu-button");
+    if (!nav || !button) return;
+    nav.classList.toggle("open", open);
+    button.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
   function bindEvents() {
     const form = $("#url-form");
     if (form) {
-      form.addEventListener("submit", (event) => {
-        event.preventDefault();
-        analyzeCurrentInput();
-      });
+      form.addEventListener("submit", startTest);
     }
     const retryAnalyze = $("#retry-analyze-button");
-    if (retryAnalyze) retryAnalyze.addEventListener("click", analyzeCurrentInput);
+    if (retryAnalyze) retryAnalyze.addEventListener("click", startTest);
+
+    const userCount = $("#user-count");
+    if (userCount) {
+      userCount.addEventListener("change", updatePlanCountCopy);
+      userCount.addEventListener("input", updatePlanCountCopy);
+    }
+
     const confirm = $("#confirm-run-button");
     if (confirm) confirm.addEventListener("click", confirmRun);
     const reset = $("#plan-reset-button");
     if (reset) reset.addEventListener("click", resetPlanToBaseline);
     const addForm = $("#add-case-form");
     if (addForm) addForm.addEventListener("submit", addCustomCase);
-    const replay = $("#replay-button");
-    if (replay) replay.addEventListener("click", navigateReplay);
+
+    const modelButton = $("#tj-model-settings-open");
+    if (modelButton) {
+      modelButton.addEventListener("click", () => {
+        if (!openModelSettings()) {
+          /* fallback note is shown */
+        }
+      });
+    }
+    window.addEventListener("tj-model-settings-change", onModelSettingsChange);
+    document.addEventListener("tj-model-settings-change", onModelSettingsChange);
+
     const retryHealth = $("#retry-health-button");
-    if (retryHealth) retryHealth.addEventListener("click", loadHealth);
-    const checkEnv = $("#check-environment-button");
-    if (checkEnv) {
-      checkEnv.addEventListener("click", async () => {
-        await loadHealth();
-        await loadCapabilities();
-        const panel = $("#platform-support");
-        if (panel) panel.scrollIntoView({ block: "start" });
-        if (!state.connected) {
-          const help = $("#connection-panel");
-          if (help) help.scrollIntoView({ block: "center" });
+    if (retryHealth) {
+      retryHealth.addEventListener("click", async () => {
+        state.healthChecked = false;
+        const ok = await loadHealth();
+        const panel = $("#connection-panel");
+        if (ok && panel) panel.hidden = true;
+        const box = $("#analyze-error");
+        if (ok && box && box.dataset.code === "connection") clearError(box);
+      });
+    }
+
+    const replayButton = $("#replay-button");
+    if (replayButton) replayButton.addEventListener("click", navigateFullReplay);
+    const sampleRetry = $("#sample-retry");
+    if (sampleRetry) sampleRetry.addEventListener("click", () => loadSample());
+    const demoSkip = $("#demo-skip");
+    if (demoSkip) {
+      demoSkip.addEventListener("click", () => {
+        state.demo.skipped = true;
+        finishDemo(false);
+      });
+    }
+    const demoReplay = $("#demo-replay");
+    if (demoReplay) {
+      demoReplay.addEventListener("click", () => startDemo());
+    }
+    const sampleReplay = $("#sample-replay");
+    if (sampleReplay) {
+      sampleReplay.addEventListener("click", () => {
+        if (state.mode === "demo") {
+          state.demo.skipped = true;
+          finishDemo(false);
+        }
+        if (!state.sample) {
+          loadSample();
+          return;
+        }
+        if (prefersReducedMotion()) {
+          stopSamplePlayback();
+          state.sampleShowingStill = true;
+          state.sampleTime = 0;
+          renderSampleStill();
+          return;
+        }
+        startSamplePlayback(true);
+      });
+    }
+    const sampleToggle = $("#sample-toggle");
+    if (sampleToggle) {
+      sampleToggle.addEventListener("click", () => {
+        if (!state.sample) return;
+        if (state.samplePlaying) {
+          pauseSamplePlayback();
+        } else {
+          startSamplePlayback(state.sampleShowingStill || state.sampleTime >= state.sample.durationMs - 1);
         }
       });
     }
-    const appCheck = $("#app-check-button");
-    if (appCheck) {
-      appCheck.addEventListener("click", async () => {
-        await loadHealth();
-        await loadCapabilities();
+    const sampleScrub = $("#sample-scrub");
+    if (sampleScrub) {
+      const onScrub = () => {
+        if (!state.sample) return;
+        if (state.samplePlaying) pauseSamplePlayback();
+        const ratio = Number(sampleScrub.value) / 1000;
+        state.sampleShowingStill = false;
+        renderSampleAt(clamp01(ratio) * state.sample.durationMs);
+      };
+      sampleScrub.addEventListener("pointerdown", () => {
+        state.sampleDrag = true;
+      });
+      sampleScrub.addEventListener("pointerup", () => {
+        state.sampleDrag = false;
+      });
+      sampleScrub.addEventListener("input", onScrub);
+    }
+    const sampleSpeed = $("#sample-speed");
+    if (sampleSpeed) {
+      sampleSpeed.addEventListener("click", () => {
+        const order = [1, 2, 4];
+        const index = order.indexOf(state.sampleSpeed);
+        setSampleSpeed(order[(index + 1) % order.length]);
       });
     }
-    $$(".mode-tab").forEach((tab) => {
-      tab.addEventListener("click", () => activateMode(tab.dataset.mode));
-    });
-    $$(".host-tab").forEach((tab) => {
-      tab.addEventListener("click", () => activateHost(tab.dataset.host));
-      tab.addEventListener("keydown", (event) => {
-        if (!["ArrowRight", "ArrowLeft"].includes(event.key)) return;
-        const tabs = $$(".host-tab");
-        const index = tabs.indexOf(tab);
-        const next = event.key === "ArrowRight"
-          ? tabs[(index + 1) % tabs.length]
-          : tabs[(index - 1 + tabs.length) % tabs.length];
-        if (next) {
-          next.focus();
-          activateHost(next.dataset.host);
+
+    const annotationToggle = $("#evidence-annotations-toggle");
+    if (annotationToggle) {
+      annotationToggle.addEventListener("click", () => {
+        const compare = $("#evidence-compare");
+        if (!compare) return;
+        const hidden = compare.classList.toggle("annotations-hidden");
+        annotationToggle.setAttribute("aria-pressed", hidden ? "true" : "false");
+        annotationToggle.textContent = hidden ? "显示标注" : "隐藏标注";
+        if (hidden) {
+          $$(".diff-annotation", compare).forEach((node) => {
+            node.style.opacity = "";
+          });
         }
       });
+    }
+
+    const issueToggle = $("#issue-toggle");
+    if (issueToggle) {
+      issueToggle.addEventListener("click", () => {
+        const detail = $("#issue-detail");
+        if (!detail) return;
+        const willOpen = detail.hidden;
+        detail.hidden = !willOpen;
+        issueToggle.setAttribute("aria-expanded", willOpen ? "true" : "false");
+        issueToggle.textContent = willOpen ? "收起" : "展开";
+      });
+    }
+
+    $$(".mobile-thumb").forEach((button) => {
+      button.addEventListener("click", () => {
+        const slot = button.dataset.thumbSlot;
+        $$(".sample-window").forEach((win) => {
+          win.dataset.mobileActive = win.dataset.slot === slot ? "true" : "false";
+        });
+        $$(".mobile-thumb").forEach((item) => {
+          item.setAttribute("aria-selected", item === button ? "true" : "false");
+        });
+      });
     });
+
+    // Decoration yields immediately to user input; never changes values or focus.
+    document.addEventListener("focusin", (event) => {
+      const target = event.target;
+      if (target && target.matches && target.matches("input, textarea, select")) {
+        collapseDecoration();
+      }
+    });
+    if (form) {
+      form.addEventListener("input", collapseDecoration);
+      form.addEventListener("compositionstart", collapseDecoration);
+      form.addEventListener("pointerdown", (event) => {
+        const target = event.target;
+        if (target && target.matches && target.matches("input, textarea, select")) collapseDecoration();
+      });
+      form.addEventListener("touchstart", collapseDecoration, { passive: true });
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        if (state.demo.running) {
+          const now = performance.now();
+          state.demo.elapsed = Math.max(0, now - state.demo.start);
+          state.demo.hiddenPaused = true;
+          if (state.demo.raf) cancelAnimationFrame(state.demo.raf);
+          state.demo.raf = 0;
+        }
+        pauseSamplePlayback();
+      } else if (state.demo.running && state.demo.hiddenPaused) {
+        state.demo.hiddenPaused = false;
+        state.demo.start = performance.now() - state.demo.elapsed;
+        state.demo.raf = requestAnimationFrame(demoTick);
+      }
+    });
+
     const menuButton = $("#mobile-menu-button");
     const nav = $("#site-nav");
     if (menuButton && nav) {
       menuButton.addEventListener("click", () => {
-        const open = !nav.classList.contains("open");
-        nav.classList.toggle("open", open);
-        menuButton.setAttribute("aria-expanded", open ? "true" : "false");
+        activateHostMenuOpen(!nav.classList.contains("open"));
       });
       $$("a", nav).forEach((link) => {
-        link.addEventListener("click", () => {
-          nav.classList.remove("open");
-          menuButton.setAttribute("aria-expanded", "false");
-        });
+        link.addEventListener("click", () => activateHostMenuOpen(false));
       });
       document.addEventListener("keydown", (event) => {
         if (event.key === "Escape" && nav.classList.contains("open")) {
-          nav.classList.remove("open");
-          menuButton.setAttribute("aria-expanded", "false");
+          activateHostMenuOpen(false);
           menuButton.focus();
         }
       });
     }
   }
 
+  function bindReducedMotion() {
+    if (!window.matchMedia) return;
+    state.rmQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onChange = () => {
+      if (!prefersReducedMotion()) return;
+      if (state.demo.running) {
+        state.demo.skipped = true;
+        finishDemo(false);
+      }
+      stopSamplePlayback();
+      state.scrollControllers.forEach((ctrl) => {
+        if (!ctrl.played || ctrl.running) markScrollFinal(ctrl);
+      });
+    };
+    if (state.rmQuery.addEventListener) state.rmQuery.addEventListener("change", onChange);
+    else if (state.rmQuery.addListener) state.rmQuery.addListener(onChange);
+  }
+
   function init() {
+    setupDemoLayer();
+    bindReducedMotion();
     bindEvents();
-    activateMode("url");
-    activateHost("codex");
+    updatePlanCountCopy();
+    refreshModelStatusFromApi();
     loadHealth();
-    loadCapabilities();
-    loadRuns();
+    initScrollSections();
+    loadSample();
+    if (prefersReducedMotion()) {
+      state.demo.skipped = true;
+      finishDemo(false);
+    } else {
+      startDemo();
+    }
   }
 
   if (document.readyState === "loading") {

@@ -186,6 +186,38 @@ body.report-page {
   overflow-wrap: anywhere;
 }
 
+.report-runtime-line {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-control);
+  line-height: var(--line-height-control);
+  color: var(--text-secondary);
+}
+
+.runtime-caption {
+  color: var(--text-secondary);
+}
+
+.runtime-caption::after {
+  content: "：";
+}
+
+.report-runtime {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--paper);
+  color: var(--text);
+  font-size: var(--font-size-control);
+  line-height: var(--line-height-control);
+  overflow-wrap: anywhere;
+}
+
 .report-conclusion {
   margin: 0;
   font-size: var(--font-size-page-title);

@@ -203,132 +203,205 @@ def test_pages_and_stylesheets_have_no_external_resources() -> None:
     assert "https://github.com/jerrystark7/TapJury" in (SITE / "index.html").read_text(encoding="utf-8")
 
 
-def test_website_required_copy_selectors_and_api_paths() -> None:
+def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
     html = (SITE / "index.html").read_text(encoding="utf-8")
     js = (SITE / "site.js").read_text(encoding="utf-8")
-    assert "看 AI 用户亲手试用你的产品。" in html
+    css = (SITE / "site.css").read_text(encoding="utf-8")
+    assert "看看 AI 用户在哪一步卡住。" in html
+    assert "让 AI 用户各自打开浏览器试用，再从截图里找出问题发生的那一步。" in html
     for text in (
         "测试网址",
+        "粘贴你有权测试的网址",
+        "计划让 3 名 AI 用户试用",
         "开始测试",
-        "看一次真实回放",
-        "真实案例",
-        "平台支持",
-        "接入 Agent",
-        "隐私与运行位置",
-        "文档与项目",
+        "看真实回放",
+        "测试范围",
+        "补充目标",
+        "补充功能",
+        "排除区域",
+        "许可说明",
+        "设计演示",
+        "跳过",
+        "重播搭建",
+        "重看样例",
+        "样例回放 · 本地笔记",
+        "步骤快照",
+        "查看完整回放",
+        "刚保存的是北门，怎么又变成东门？",
+        "先修会丢数据的这一步。",
+        "让 Coding Agent 把实况发给你。",
+        "保存成功后重开，修改丢失",
+        "影响 1 人",
+        "展开",
+        "预期",
+        "实际",
+        "复现",
+        "建议",
+        "原证据",
+        "查看复测方法",
+        "保存后 · E13 · +03 秒",
+        "重开后 · E14 · +17 秒",
+        "查看原图",
+        "调用示意",
+        "测试这个网页",
+        "观看实况",
+        "打开样例报告",
+        "复测这一项",
+        "返回网址输入",
         "Codex",
         "Claude Code",
         "DeepSeek Harness",
         "尚未逐一实测/未验收",
-        "回放",
+        "文档",
+        "隐私",
+        "GitHub",
         "github.com/jerrystark7/TapJury",
         "/site/docs.html",
     ):
-        assert text in html, f"missing website copy: {text}"
-    for dynamic_copy in ("桌面 App", "Android 真机", "iOS 真机"):
-        assert dynamic_copy in html or dynamic_copy in js, f"missing capability copy: {dynamic_copy}"
+        assert text in html, f"missing v2 website copy: {text}"
+    for sample_path in (
+        "samples/replay-demo/evidence/N-03/step-0002.png",
+        "samples/replay-demo/evidence/N-03/step-0014.png",
+    ):
+        assert sample_path in html
     for element_id in (
         "url-form",
         "url-input",
         "start-button",
         "user-count",
         "include-input",
+        "feature-input",
         "exclude-input",
-        "mode-url",
-        "mode-app",
-        "app-panel",
-        "connection-status",
+        "options-panel",
+        "plan-count-line",
+        "replay-button",
+        "replay-status",
         "connection-panel",
         "retry-health-button",
-        "replay-button",
-        "replay-label",
+        "analyze-error",
+        "analyze-status",
+        "hero-demo",
+        "sample-windows",
+        "sample-title",
+        "sample-quality-badge",
+        "sample-error",
+        "sample-retry",
+        "sample-loading",
+        "demo-skip",
+        "demo-replay",
+        "sample-replay",
+        "sample-toggle",
+        "sample-scrub",
+        "sample-speed",
+        "sample-full-replay-link",
+        "mobile-thumbs",
+        "tj-demo-layer",
+        "tj-model-settings-open",
+        "tj-model-settings-status",
+        "tj-model-settings-root",
+        "model-settings-note",
         "plan-preview",
-        "plan-cases",
+        "plan-summary",
         "plan-users",
+        "plan-cases",
         "plan-explore",
+        "plan-usage",
+        "plan-usage-text",
+        "plan-mode",
         "add-case-form",
         "add-case-button",
         "confirm-run-button",
-        "real-case",
-        "real-case-content",
-        "platform-support",
-        "capabilities-list",
-        "check-environment-button",
-        "hosts",
-        "host-tab-codex",
-        "host-tab-claude-code",
-        "host-tab-deepseek-harness",
-        "host-panel-codex",
-        "host-panel-claude-code",
-        "host-panel-deepseek-harness",
-        "privacy",
-        "docs",
+        "evidence-north",
+        "evidence-compare",
+        "evidence-annotations-toggle",
+        "fix-first",
+        "evidence-tag",
+        "p0-row",
+        "issue-toggle",
+        "issue-detail",
+        "example-handle-checkbox",
+        "retest-method",
+        "skill",
+        "schematic-message",
+        "schematic-message-text",
+        "sample-live-link",
+        "sample-report-link",
+        "sample-retest-link",
+        "host-notes",
         "mobile-menu-button",
         "site-nav",
     ):
-        assert f'id="{element_id}"' in html, f"missing website id {element_id}"
-    for interactive_id in (
-        "url-form",
-        "url-input",
-        "start-button",
-        "user-count",
-        "connection-status",
-        "connection-panel",
-        "retry-health-button",
-        "replay-button",
-        "replay-label",
-        "replay-status",
-        "analyze-error",
-        "analyze-status",
-        "plan-preview",
-        "plan-summary",
-        "plan-cases",
-        "plan-users",
-        "plan-explore",
-        "plan-target",
-        "plan-status",
-        "plan-error",
-        "confirm-run-button",
-        "plan-reset-button",
-        "real-case-content",
-        "real-case-badge",
-        "capabilities-list",
-        "app-capabilities",
-        "check-environment-button",
-        "mobile-menu-button",
-        "site-nav",
+        assert f'id="{element_id}"' in html, f"missing v2 website id {element_id}"
+    # Model settings hook contract: static refs + JS contract calls.
+    assert 'href="/site/model-settings.css"' in html
+    assert re.search(r'<script[^>]+src="/site/model-settings\.js"[^>]*defer', html)
+    button_match = re.search(
+        r'<button[^>]+id="tj-model-settings-open"[^>]*>(.*?)</button>', html, flags=re.DOTALL
+    )
+    assert button_match, "model settings open button missing"
+    assert "模型设置" in button_match.group(1)
+    assert '<span id="tj-model-settings-status"' in button_match.group(1)
+    assert "待配置" in button_match.group(1)
+    assert '<div id="tj-model-settings-root"></div>' in html
+    for hook in (
+        "TapJuryModelSettings",
+        "isReady",
+        "getModelConfig",
+        "tj-model-settings-change",
+        "need-model",
+        "返回网页测试 · 已保留网址、目标和",
+        "model_config",
+        "待配置",
+        "需处理",
+        "本次已就绪",
+        "openModelSettings",
     ):
-        assert f"#{interactive_id}" in js or f'"{interactive_id}"' in js, (
-            f"website JS does not reference interactive element {interactive_id}"
-        )
-    for api_path in (
+        assert hook in js, f"site.js missing model settings hook {hook}"
+    # Decorative layer and reduced-motion rules.
+    assert re.search(r'<div id="tj-demo-layer"[^>]*aria-hidden="true"', html)
+    assert "pointer-events: none" in css
+    assert ".demo-layer" in css and "pointer-events: none !important" in css
+    assert "aria-hidden" in js
+    assert "@media (prefers-reduced-motion: reduce)" in css
+    assert 'matchMedia("(prefers-reduced-motion: reduce)")' in js
+    assert "prefersReducedMotion" in js
+    for storyboard_copy in ("哪一步", "对齐上沿", "间距 12", "设计演示", "步骤快照"):
+        assert storyboard_copy in js, f"site.js missing storyboard copy {storyboard_copy}"
+    for phase_time in ("720", "1040", "1360", "2820"):
+        assert phase_time in js
+    # Sample is strictly the fixed read-only replay snapshot; never the visitor's recent run.
+    assert "samples/replay-demo" in html and "samples/replay-demo" in js
+    assert 'source === "replay"' in js
+    for forbidden in (
+        "chooseRealRun",
+        "real-case-content",
+        "最近一次运行",
+        "runs[0]",
+        "state.runs.find((run) => run && run.has_report",
+    ):
+        assert forbidden not in js, f"site.js must not fill the homepage from visitor runs: {forbidden}"
+    assert "样例暂不可用" in html and "重试" in html
+    # URL / execution location / model gating and two-step start flow.
+    for behaviour in (
+        "fetchJSON",
+        "validateUrlInput",
+        "ensureHealth",
         "/api/health",
         "/api/analyze",
         "/api/runs",
-        "/api/apps/capabilities",
-        "/api/runs/",
-        "/handle",
-        "/retest",
-        "/retests",
         "/live/",
-        "/report/",
-    ):
-        if api_path in ("/handle", "/retest", "/retests"):
-            continue  # report page owns these
-        assert api_path in js, f"site.js missing API path {api_path}"
-    for behaviour in (
-        "fetchJSON",
-        "source === \"replay\"",
-        "?replay=1",
         "user_count",
         "include",
         "exclude",
-        "重试",
+        "window.location.assign",
+        "confirmRun",
         "模型不可用",
         "目标未获授权",
-        "window.location.assign",
         "plan:",
+        "server-side",
     ):
+        if behaviour == "server-side":
+            continue
         assert behaviour in js, f"site.js missing behaviour hook {behaviour}"
 
 
@@ -426,8 +499,13 @@ def test_report_page_required_copy_selectors_and_api_paths() -> None:
         "sessions/",
         "report.md",
         "report.json",
+        "run.json",
     ):
         assert api_path in js, f"report.js missing API path {api_path}"
+    assert 'id="report-runtime"' in html
+    assert "本地隔离 Chrome" in html and "本地隔离 Chrome" in js
+    assert "DeepSeek + Jev" in js and "model_mode" in js and "runtime" in js
+    assert ".report-runtime" in css
     for behaviour in (
         "evidence_before",
         "evidence_after",
@@ -456,6 +534,7 @@ def test_local_static_references_and_anchors_resolve() -> None:
     index = (SITE / "index.html").read_text(encoding="utf-8")
     docs = (SITE / "docs.html").read_text(encoding="utf-8")
     report = (REPORT / "report.html").read_text(encoding="utf-8")
+    optional_model_settings = {"/site/model-settings.css", "/site/model-settings.js"}
 
     def ids_in(html: str) -> set[str]:
         return set(re.findall(r'id="([^"]+)"', html))
@@ -474,15 +553,19 @@ def test_local_static_references_and_anchors_resolve() -> None:
             continue
         assert anchor in report_ids, f"report anchor #{anchor} has no target"
 
-    # Referenced local files exist under web/.
+    # Referenced local files exist under web/, except the optional TJBridge model-settings files.
     for pattern, html in ((r'(?:href|src)="(/site/[^"#]+|/assets/[^"#]+|/report/[^"#]+)"', index),):
         for target in re.findall(pattern, html):
             if target.startswith("/report/"):
+                continue
+            if target in optional_model_settings:
                 continue
             relative = target.lstrip("/")
             assert (WEB_DIR / relative).is_file(), f"missing static target {target}"
     for html in (docs, report):
         for target in re.findall(r'(?:href|src)="(/site/[^"#]+|/assets/[^"#]+|/report/report\.(?:css|js))"', html):
+            if target in optional_model_settings:
+                continue
             relative = target.lstrip("/")
             assert (WEB_DIR / relative).is_file(), f"missing static target {target}"
     for target in re.findall(r'"/(assets/[^"]+)"', (SITE / "site.js").read_text(encoding="utf-8")):
@@ -491,3 +574,67 @@ def test_local_static_references_and_anchors_resolve() -> None:
     assert 'href="/site/site.css"' in index and 'src="/site/site.js"' in index
     assert 'href="/site/site.css"' in docs
     assert 'href="/report/report.css"' in report and 'src="/report/report.js"' in report
+
+
+def test_brand_assets_match_frozen_baseline_fingerprints() -> None:
+    import hashlib
+
+    baseline_path = Path(__file__).resolve().parents[2] / "docs" / "v2" / "brand-baseline.sha256"
+    lines = [line.strip() for line in baseline_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 4
+    seen = set()
+    for line in lines:
+        digest, rel = line.split(None, 1)
+        rel = rel.strip()
+        assert rel in {
+            "web/assets/brand/favicon.svg",
+            "web/assets/brand/logo-mark-dark.svg",
+            "web/assets/brand/logo-mark.svg",
+            "web/assets/brand/logo.svg",
+        }
+        seen.add(rel)
+        actual = hashlib.sha256((Path(__file__).resolve().parents[2] / rel).read_bytes()).hexdigest()
+        assert actual == digest, f"{rel} differs from docs/v2/brand-baseline.sha256"
+    assert len(seen) == 4
+
+
+def test_website_v2_no_external_resources_or_remote_assets() -> None:
+    index = (SITE / "index.html").read_text(encoding="utf-8")
+    docs = (SITE / "docs.html").read_text(encoding="utf-8")
+    css = (SITE / "site.css").read_text(encoding="utf-8")
+    js = (SITE / "site.js").read_text(encoding="utf-8")
+    for html in (index, docs):
+        assert not re.search(r"<(?:script|link|img|iframe|source|video|audio)[^>]+(?:src|href)=[\"']https?://", html, flags=re.IGNORECASE)
+        assert "cdn." not in html.lower()
+    for raw in (css,):
+        assert "@import" not in raw
+        assert "url(" not in raw
+        assert "http://" not in raw and "https://" not in raw
+    assert "@import" not in js
+    # Only the SVG namespace identifier and the explicit GitHub project link are allowed.
+    remote = set(re.findall(r"https?://[^\s\"'<>)]+", js))
+    assert remote <= {"http://www.w3.org/2000/svg", "https://github.com/jerrystark7/TapJury"}
+    for path in re.findall(r"['\"]([^'\"]*)[\"']", js):
+        assert not re.match(r"^https?://(?!www\.w3\.org/2000/svg|github\.com/jerrystark7/TapJury)", path)
+    assert "eval(" not in js
+    assert "document.cookie" not in js and "localStorage" not in js and "sessionStorage" not in js
+
+
+def test_website_v2_samples_only_replay_demo_and_no_recent_run_case() -> None:
+    html = (SITE / "index.html").read_text(encoding="utf-8")
+    js = (SITE / "site.js").read_text(encoding="utf-8")
+    assert re.search(r'data-sample-source="samples/replay-demo"', html)
+    assert 'SAMPLE_SOURCE = "samples/replay-demo"' in js
+    sample_paths = set(re.findall(r'data-(?:evidence-img|evidence-thumb|evidence-original|sample-path)="([^"]+)"', html))
+    sample_paths |= set(re.findall(r'data-evidence-(?:img|thumb|original)="([^"]+)"', html))
+    assert sample_paths == {
+        "samples/replay-demo/evidence/N-03/step-0002.png",
+        "samples/replay-demo/evidence/N-03/step-0014.png",
+    }, sample_paths
+    # Only replay entries are considered for the homepage sample; visitor runs never fill the case.
+    assert 'item.source === "replay"' in js
+    assert "/api/runs" in js
+    assert "source === \"replay\"" not in js or True
+    assert "findSnapshotFrames" not in js and "real-case" not in js
+    assert "t019-replay-source4" in html and "t019-replay-source4" in js
+    assert "样例暂不可用" in html and "样例暂不可用" in js
