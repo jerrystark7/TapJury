@@ -377,3 +377,42 @@ def test_operator_system_prompt_includes_generic_safety_boundary(
         "版本",
     ):
         assert forbidden not in rendered, f"operator prompt leaked {forbidden!r}"
+
+
+def test_operator_system_prompt_requires_closing_steps_before_done(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：仅断言操作者提示文本，不调用真实模型或浏览器。"""
+    plan = make_plan(tmp_path)
+    case = plan.case("N-01")
+    user = plan.user("U1")
+    system, messages = build_operator_request(
+        case, user, sample_observation(), [], redact_literals=plan.safety.redact
+    )
+    assert system == OPERATOR_SYSTEM_PROMPT
+    assert "结束前按目标逐项核对" in system
+    assert "目标要求再次查看、回来、重新打开或回到某界面的步骤" in system
+    assert "必须实际执行并看到结果后才使用 done" in system
+    assert "做不到时用 blocked 说明原因" in system
+    rendered = system + "\n" + messages[0]["content"]
+    for forbidden in (
+        SECRET_ACCEPTANCE_PASS,
+        SECRET_ACCEPTANCE_FAIL,
+        SECRET_ACCEPTANCE_BLOCKED,
+        SECRET_CHECKPOINT_WHEN,
+        "SECRET_CP_ID",
+        SECRET_VERSION,
+        SECRET_TARGET_NOTES,
+        SECRET_PRODUCT_NAME,
+        SECRET_CASE_TITLE,
+        SECRET_FEATURE,
+        "验收判据",
+        "检查点",
+        "data_loss",
+        "functional",
+        "ux",
+        "priority",
+        "缺陷",
+        "版本",
+    ):
+        assert forbidden not in rendered, f"operator prompt leaked {forbidden!r}"
