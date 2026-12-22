@@ -422,9 +422,9 @@ def test_site_v2_demo_controls_sample_frames_and_error_state_real_chrome(
             srcs = page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
             # 跳过 goes straight to the sample start state (step 0), not a later saved frame.
             assert srcs == [
-                "/runs/r-20261222T112158Z-97db/evidence/N-01/step-0000.png",
-                "/runs/r-20261222T112158Z-97db/evidence/N-02/step-0000.png",
-                "/runs/r-20261222T112158Z-97db/evidence/N-03/step-0000.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-01/step-0000.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-02/step-0000.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-03/step-0000.png",
             ]
             assert page.locator("#sample-scrub").input_value() == "0"
             assert _normalize(page.locator("#sample-toggle").inner_text()) == "继续"
@@ -755,13 +755,13 @@ def test_site_v2_scroll_sections_final_states_evidence_and_issue_real_chrome(
                 img.get_attribute("data-sample-path") for img in page.locator("#evidence-north [data-evidence-img]").all()
             ]
             assert ev_srcs == [
-                "/runs/r-20261222T112158Z-97db/evidence/N-03/step-0007.png",
-                "/runs/r-20261222T112158Z-97db/evidence/N-03/step-0009.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-03/step-0007.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-03/step-0009.png",
             ]
             save_proof_srcs = page.locator("#evidence-north .save-proof img").evaluate_all(
                 "imgs => imgs.map(i => i.getAttribute('src'))"
             )
-            assert save_proof_srcs == ["/runs/r-20261222T112158Z-97db/evidence/N-03/step-0007.png"]
+            assert save_proof_srcs == ["/runs/r-20261222T123852Z-b13f/evidence/N-03/step-0007.png"]
             page.wait_for_function(
                 "() => [...document.querySelectorAll('#evidence-north [data-evidence-img]')].every(i => i.complete && i.naturalWidth === 1280 && i.naturalHeight === 800)"
             )
@@ -769,11 +769,13 @@ def test_site_v2_scroll_sections_final_states_evidence_and_issue_real_chrome(
                 "links => links.map(a => a.getAttribute('href'))"
             )
             assert orig_hrefs == [
-                "/runs/r-20261222T112158Z-97db/evidence/N-03/step-0007.png",
-                "/runs/r-20261222T112158Z-97db/evidence/N-03/step-0009.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-03/step-0007.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-03/step-0009.png",
             ]
             cap_text = _normalize(page.locator("#evidence-compare").inner_text())
-            assert "保存后" in cap_text and "重开后" in cap_text
+            assert "保存后 · E09 · 第 7 步 · +15 秒" in cap_text, cap_text
+            assert "重开后 · E10 · 第 9 步 · +17 秒" in cap_text, cap_text
+            assert "E11" not in cap_text and "+11 秒" not in cap_text and "+13 秒" not in cap_text, cap_text
             assert "北门" in page.locator(".diff-tag").first.inner_text()
             assert "东门" in page.locator(".diff-tag").nth(1).inner_text()
             assert page.locator("#evidence-compare .diff-annotation").first.is_visible()
@@ -812,8 +814,11 @@ def test_site_v2_scroll_sections_final_states_evidence_and_issue_real_chrome(
             for word in ("预期", "实际", "复现", "建议", "原证据", "查看复测方法", "示例只读，不代勾选"):
                 assert word in detail_text, word
             assert "周六在北门集合" in detail_text and "周六在东门集合" in detail_text
-            assert "E09 · 第 7 步" in detail_text and "step-0007.png" in detail_text
-            assert "E11 · 第 9 步" in detail_text and "step-0009.png" in detail_text
+            assert "E08" in detail_text and "第 0 步" in detail_text and "+04 秒" in detail_text
+            assert "E09 · 第 7 步" in detail_text and "+15 秒" in detail_text and "step-0007.png" in detail_text
+            assert "E10 · 第 9 步" in detail_text and "+17 秒" in detail_text and "step-0009.png" in detail_text
+            assert "第 8 步（+16 秒）关闭应用" in detail_text
+            assert "E11" not in detail_text
             assert page.locator("#issue-detail a[data-evidence-original]").count() == 2
             assert page.locator("#example-handle-checkbox").is_checked() is False
             page.locator("#retest-method summary").click()
@@ -826,9 +831,9 @@ def test_site_v2_scroll_sections_final_states_evidence_and_issue_real_chrome(
             assert "调用示意" in agent_text
             assert _normalize(page.locator("#schematic-message-text").inner_text()) == "测试这个网页"
             assert "不会执行真实命令" in agent_text
-            assert page.locator("#sample-live-link").get_attribute("href") == "/live/r-20261222T112158Z-97db?replay=1"
-            assert page.locator("#sample-report-link").get_attribute("href") == "/report/r-20261222T112158Z-97db"
-            assert page.locator("#sample-retest-link").get_attribute("href") == "/report/r-20261222T112158Z-97db#issues-section"
+            assert page.locator("#sample-live-link").get_attribute("href") == "/live/r-20261222T123852Z-b13f?replay=1"
+            assert page.locator("#sample-report-link").get_attribute("href") == "/report/r-20261222T123852Z-b13f"
+            assert page.locator("#sample-retest-link").get_attribute("href") == "/report/r-20261222T123852Z-b13f#issues-section"
             hosts_text = _normalize(page.locator("#host-notes").inner_text())
             assert "Codex" in hosts_text and "Claude Code" in hosts_text and "DeepSeek Harness" in hosts_text
             assert "尚未实测/未验收" in hosts_text
@@ -1027,13 +1032,13 @@ def test_site_v2_frame_crop_pointer_label_bounds_and_mobile_evidence_real_chrome
                 assert ratio > 1.4, f"expected zoomed local crop at {width}px, got {ratio}"
                 srcs = page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
                 assert srcs == [
-                    "/runs/r-20261222T112158Z-97db/evidence/N-01/step-0004.png",
-                    "/runs/r-20261222T112158Z-97db/evidence/N-02/step-0003.png",
-                    "/runs/r-20261222T112158Z-97db/evidence/N-03/step-0007.png",
+                    "/runs/r-20261222T123852Z-b13f/evidence/N-01/step-0004.png",
+                    "/runs/r-20261222T123852Z-b13f/evidence/N-02/step-0003.png",
+                    "/runs/r-20261222T123852Z-b13f/evidence/N-03/step-0007.png",
                 ]
                 full_link = page.locator('.sample-window[data-case-id="N-03"] [data-full-link]')
                 assert "局部 · 查看全图" in _normalize(full_link.inner_text())
-                assert full_link.get_attribute("href") == "/runs/r-20261222T112158Z-97db/evidence/N-03/step-0007.png"
+                assert full_link.get_attribute("href") == "/runs/r-20261222T123852Z-b13f/evidence/N-03/step-0007.png"
                 assert full_link.get_attribute("target") == "_blank"
                 for cid in ("N-01", "N-02", "N-03"):
                     win = page.locator(f'.sample-window[data-case-id="{cid}"]')
@@ -1187,9 +1192,9 @@ def test_site_v2_sample_moves_dynamic_pointer_path_and_snapshot_fallback_real_ch
             # Observation arrives at ~0.9 s: frame switches and the action is labelled 活动画面.
             _set_sample_time(page, 1000)
             assert page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))") == [
-                "/runs/r-20261222T112158Z-97db/evidence/N-01/step-0004.png",
-                "/runs/r-20261222T112158Z-97db/evidence/N-02/step-0003.png",
-                "/runs/r-20261222T112158Z-97db/evidence/N-03/step-0007.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-01/step-0004.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-02/step-0003.png",
+                "/runs/r-20261222T123852Z-b13f/evidence/N-03/step-0007.png",
             ]
             for text in page.locator(".window-step").all_inner_texts():
                 assert "活动画面" in text and "第 1 步" in text and "点击「保存」" in text
@@ -1254,7 +1259,7 @@ def test_site_v2_sample_moves_dynamic_pointer_path_and_snapshot_fallback_real_ch
                 assert "活动画面" in end_geo["stepText"] and "第 7 步" in end_geo["stepText"] and "点击「保存」" in end_geo["stepText"], (width, end_geo)
                 end = end_geo["pointer"]
                 assert end["visible"] is True and end["kind"] == "hit", (width, end)
-                assert abs(end["dataX"] - 486.0) <= 1 and abs(end["dataY"] - 567.125) <= 1, (width, end)
+                assert abs(end["dataX"] - 486.0) <= 1 and abs(end["dataY"] - 569.375) <= 1, (width, end)
                 ripples = page.locator('.sample-window[data-case-id="N-03"] .sample-ripple[data-step="7"]')
                 assert ripples.count() == 1, (width, ripples.count())
                 # Step 9 reopens the app (no moves/landing): no fabricated pointer.
@@ -1352,7 +1357,7 @@ def test_site_v2_sample_replay_order_action_frames_observation_real_chrome(
             assert n01["src"].endswith("/step-0000.png") and "第 0 步" in n01["stepText"], n01
             assert n01["ripples"] == [], n01
             assert n01["pointer"]["moving"] == "0" and n01["pointer"]["kind"] == "focus", n01
-            assert abs(n01["pointer"]["x"] - 800.0) <= 1 and abs(n01["pointer"]["y"] - 145.0) <= 1, n01
+            assert abs(n01["pointer"]["x"] - 800.0) <= 1 and abs(n01["pointer"]["y"] - 146.0) <= 1, n01
             n02 = window_state("N-02")
             assert n02["focusVisible"] is True and n02["focusStep"] == "1", n02
             assert n02["src"].endswith("/step-0000.png") and "第 0 步" in n02["stepText"], n02
@@ -1362,7 +1367,7 @@ def test_site_v2_sample_replay_order_action_frames_observation_real_chrome(
             assert "第 0 步" in n03["stepText"], n03
             assert len(n03["ripples"]) == 1 and n03["ripples"][0]["step"] == "1", n03
             assert n03["pointer"]["moving"] == "0" and n03["pointer"]["kind"] == "hit", n03
-            assert abs(n03["pointer"]["x"] - 264.0) <= 1 and abs(n03["pointer"]["y"] - 256.5) <= 1, n03
+            assert abs(n03["pointer"]["x"] - 264.0) <= 1 and abs(n03["pointer"]["y"] - 258.75) <= 1, n03
 
             # t=780: new frames/text appear only after their observation time
             # (650 ms for N-03, 700 ms for N-01). N-02's step-1 observation is
@@ -1418,7 +1423,7 @@ def test_site_v2_sample_replay_order_action_frames_observation_real_chrome(
             assert "第 1 步" in n01["stepText"] and "第 2 步" not in n01["stepText"], n01
             assert len(n01["ripples"]) == 1 and n01["ripples"][0]["step"] == "2", n01
             assert n01["pointer"]["moving"] == "0" and n01["pointer"]["kind"] == "hit", n01
-            assert abs(n01["pointer"]["x"] - 486.0) <= 1 and abs(n01["pointer"]["y"] - 567.125) <= 1, n01
+            assert abs(n01["pointer"]["x"] - 486.0) <= 1 and abs(n01["pointer"]["y"] - 569.375) <= 1, n01
             n02 = window_state("N-02")
             assert n02["step"] == "2" and n02["src"].endswith("/N-02/step-0006.png"), n02
             assert "第 2 步" in n02["stepText"] and "保存" in n02["stepText"], n02
@@ -1448,7 +1453,7 @@ def test_site_v2_sample_replay_order_action_frames_observation_real_chrome(
             # t=1900: final no-moves done step for N-03; pointer hidden.
             _set_sample_time(page, 1900)
             n03 = window_state("N-03")
-            assert n03["step"] == "2" and n03["src"].endswith("/N-03/step-0012.png"), n03
+            assert n03["step"] == "2" and n03["src"].endswith("/N-03/step-0010.png"), n03
             assert "步骤快照" in n03["stepText"] and "第 2 步" in n03["stepText"] and "完成" in n03["stepText"], n03
             assert n03["pointer"]["hidden"] is True, n03
             assert n03["ripples"] == [], n03
@@ -1650,16 +1655,16 @@ def test_site_v2_sample_crop_follows_target_title_tag_and_steps_three_viewports_
 ) -> None:
     state = _site_state()
     steps = [
-        (1, "点击「新建笔记」", "N-01/step-0001.png", (131.0, 172.0, 397.0, 212.0), (264.0, 192.0)),
-        (2, "在「标题」输入：出门清单", "N-01/step-0002.png", (455.0, 126.0, 1145.0, 164.0), (800.0, 145.0)),
+        (1, "点击「新建笔记」", "N-01/step-0001.png", (131.0, 173.5, 397.0, 214.0), (264.0, 193.75)),
+        (2, "在「标题」输入：出门清单", "N-01/step-0002.png", (455.0, 126.5, 1145.0, 165.5), (800.0, 146.0)),
         (
             3,
             "在「正文」输入：带钥匙、雨伞和水杯",
             "N-01/step-0003.png",
-            (455.0, 204.0, 1145.0, 531.125),
-            (800.0, 367.5625),
+            (455.0, 206.0, 1145.0, 533.125),
+            (800.0, 369.5625),
         ),
-        (4, "点击「保存」", "N-01/step-0004.png", (455.0, 547.125, 517.0, 587.125), (486.0, 567.125)),
+        (4, "点击「保存」", "N-01/step-0004.png", (455.0, 549.125, 517.0, 589.625), (486.0, 569.375)),
     ]
     with StubServer(state) as srv:
         for width, height in ((1440, 900), (1280, 800), (390, 844)):
@@ -1726,8 +1731,8 @@ def test_site_v2_hero_sample_autoplay_title_step_crop_follows_target_real_chrome
             _assert_target_visible(
                 geo,
                 viewport=(1280, 800),
-                box=(455.0, 126.0, 1145.0, 164.0),
-                point=(800.0, 145.0),
+                box=(455.0, 126.5, 1145.0, 165.5),
+                point=(800.0, 146.0),
                 tag_text="Mia",
             )
             assert_clean(errors)
@@ -2776,7 +2781,7 @@ def test_report_identity_short_names_roles_and_legacy_fallback_real_chrome(
     # without those fields still fall back to shared resolution for the same chips.
     legacy_state = StubState()
     legacy_report = json.loads((SAMPLE_REPLAY_DIR / "report.json").read_text(encoding="utf-8"))
-    assert legacy_report["run_id"] == "r-20261222T112158Z-97db"
+    assert legacy_report["run_id"] == "r-20261222T123852Z-b13f"
     expected_legacy_chips = {
         "N-01": ("小禾", "新手"),
         "N-02": ("阿迅", "高频用户"),
