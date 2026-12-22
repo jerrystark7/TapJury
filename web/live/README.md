@@ -107,7 +107,7 @@
   只按帧间 `seq`/采集 `ts_ms` 与 step 过期判断，不再拿 observation 的更大
   `seq` 判活动帧过期），随后显示新 step 的最新可信帧/快照；
   `finishObservationPreload`/`cancelInFlightAnimation`/关闭占位同样清理
-  `pendingActivity` 与呆留计时器。
+  `pendingActivity` 与停留计时器。
   `data-frame-ts`/`data-frame-interval-ms`/`data-frame-display-latency-ms`/
   `data-last-hit-ts` 在帧实际显示时写入（延迟 = 实际显示时刻 − 采集
   `ts_ms`，包含等待动画的时间）。

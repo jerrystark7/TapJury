@@ -83,7 +83,7 @@
 
 | 编号 | 严重级别 | 类型/位置 | 现象与影响 | 建议 |
 | --- | --- | --- | --- | --- |
-| **N-05** | Minor（非阻断，文档卫生） | `docs/qa/T-064-final-r9-acceptance.md:44` | 新增 T-064 QA 文档写入本机绝对路径 `cd /Users/jerrystark/orca/workspaces/TapJury/tjqa && ...`（仓库跟踪的非测试文件中唯一 `/Users/` 命中）；不含凭据/密钥，非脱敏样例问题，但暴露本机工作树路径且与同文档 §1 的 `~/orca/workspaces/TapJury/tjqa` 写法不一致 | 发布前顺手改为 `~/orca/workspaces/TapJury/tjqa`（或 `<worktree>`）；不影响发布门禁 |
+| **N-05** | Minor（非阻断，文档卫生） | `docs/qa/T-064-final-r9-acceptance.md:44` | 新增 T-064 QA 文档写入本机用户主目录绝对路径（形如 `/Users/<本机用户>/orca/...`，仓库跟踪的非测试文件中唯一命中）；不含凭据/密钥，非脱敏样例问题，但暴露本机工作树路径且与同文档 §1 的 `~/orca/workspaces/TapJury/tjqa` 写法不一致 | 发布前顺手改为 `~/orca/workspaces/TapJury/tjqa`（或 `<worktree>`）；已清理；不影响发布门禁 |
 | **N-06** | Nit（非阻断，文档准确性） | `docs/web/live-b1-b4.md:144`、`web/live/README.md:110`、`docs/qa/T-064-final-r9-acceptance.md` | (a) `live-b1-b4.md:144` 仍写 `test_live_page.py -q → 42 passed`，T-066 净增 3 条后该文件收集 45 项（全量 926）；(b) `web/live/README.md:110` 错别字“呆留计时器”应为“停留计时器”；(c) T-064 历史 QA 记录（对象 `d3d60a7`）无类似 T-061 的“F-03 已由 T-066 关闭”后续状态注记 | 发布前顺手修正数字/错别字，并可在 T-064 文档加一行 F-03 后续状态注记 |
 | **N-07** | Nit（非阻断，测试覆盖边界） | `tests/web/test_live_page.py:2693-3008,3125-3268` | 自动化内容级真实样例用例只在回放模式；直播 SSE 突发顺序由合成占位图用例覆盖（同一 `presentObservation`/dwell 路径，本轮真实样例直播突发探针已通过）；内容级用例在快照出现后 250ms 暂停，长静置保持由 `test_live_t062` 跨步断言与本轮 2.2s 探针覆盖 | 可选：将真实样例内容断言扩到一次直播 SSE 突发用例，并把内容级用例静置窗口延长到 ≥1s；不阻断 |
 

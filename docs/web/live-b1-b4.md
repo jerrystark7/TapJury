@@ -141,7 +141,7 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
   40ms DOM 采样占比/持续时长/帧序号/涟漪时序/轨迹）；更新 `test_live_r2_frame_events_*`、
   `test_live_r2_replay_advances_frames_*` 与 `test_live_r9_*` 中“observation
   覆盖活动帧”的旧断言为新语义。`TAPJURY_HEADLESS=1 uv run pytest
-  tests/web/test_live_page.py -q` → 42 passed；`tests/web -q` → 149 passed,
+  tests/web/test_live_page.py -q` → 45 passed；`tests/web -q` → 152 passed,
   1 skipped。
 
 
