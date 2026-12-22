@@ -42,7 +42,7 @@
 
 ## 3. 全量 pytest
 
-- 命令：`cd /Users/jerrystark/orca/workspaces/TapJury/tjqa && TAPJURY_HEADLESS=1 ~/.local/bin/uv run pytest -q`
+- 命令：`cd ~/orca/workspaces/TapJury/tjqa && TAPJURY_HEADLESS=1 ~/.local/bin/uv run pytest -q`
 - 日志：`.tapjury/t067/logs/pytest-final.log` → 尾行 **`926 passed, 5 skipped in 305.87s (0:05:05)`**，`EXIT=0`（一次通过，无失败、无抖动）。
 - 说明：5 项 skip 为既有 live/真实 Jev 门控（无凭据）。收集总数 931；任务预估 ~928–930 passed 略高于实际，已核实全量用例执行完毕、0 失败、无 deselected。
 
