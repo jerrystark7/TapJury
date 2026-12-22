@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "run_id": "t019-replay-source4",
+  "run_id": "r-20261222T112158Z-97db",
   "plan_id": "notes-local-B",
   "tapjury_version": "0.1.0",
   "product": {
@@ -10,11 +10,12 @@
     "entry": "http://127.0.0.1:8765/",
     "environment": "local"
   },
-  "started_at": "2026-12-22T04:08:11Z",
-  "finished_at": "2026-12-22T04:08:37Z",
+  "started_at": "2026-12-22T11:21:58Z",
+  "finished_at": "2026-12-22T11:22:28Z",
   "status": "completed",
   "stop_reason": null,
   "retest_of": null,
+  "model_mode": "deepseek",
   "cases_planned": [
     "N-01",
     "N-02",

@@ -4,7 +4,7 @@
   "status": "finished",
   "finish_reason": "done",
   "steps": 6,
-  "started_at": "2026-12-22T04:08:11Z",
-  "finished_at": "2026-12-22T04:08:19Z",
-  "operator_summary": "《行程》已改为“周六去灵隐”，《采购》清单为“茶叶”；当前行程页面显示标题“行程”、正文“周六去灵隐”，状态已保存。"
+  "started_at": "2026-12-22T11:21:58Z",
+  "finished_at": "2026-12-22T11:22:10Z",
+  "operator_summary": "行程已保存为“周六去灵隐”；采购清单正文是“茶叶”；回到行程后显示标题“行程”、正文“周六去灵隐”。"
 }
