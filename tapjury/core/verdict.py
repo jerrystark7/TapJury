@@ -92,24 +92,36 @@ _NEGATIVE_SUMMARY_META_PHRASES = (
     "缺少正面证据",
     "缺乏正面证据",
     "无任何正面证据",
+    "无正面观察",
+    "没有正面观察",
+    "缺少正面观察",
     "无证据可引用",
     "无可引用证据",
     "没有可引用的证据",
     "无有效证据",
     "没有有效证据",
+    "证据不足",
     "无合法证据",
     "无法作为证据",
     "不能作为证据",
     "不能作为有效证据",
     "不构成证据",
     "无法提供证据",
+    "无法提供有效证据",
+    "无法提供任何证据",
     "未提供证据",
     "无证据支持",
     "没有证据支持",
     "指向不存在的",
+    "未满足",
+    "无法满足",
+    "未达成",
     "no positive evidence",
+    "no positive observation",
     "no evidence available",
+    "insufficient evidence",
     "cannot be used as evidence",
+    "cannot be observed",
     "not valid evidence",
 )
 
@@ -119,13 +131,18 @@ _NEGATIVE_SUMMARY_META_PHRASES = (
 _NEGATED_OBSERVATION_ZH_RE = re.compile(
     r"(?:"
     r"(?:均|都|始终|一直|全程|全部|从未|从没|并|也|却|仍|仍未|尚未|还未|还)?未(?:曾)?(?:能|可)?"
-    r"(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现)"
-    r"|(?:没有|没)(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现)"
+    r"(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现|渲染(?:出)?|弹出|出现过)"
+    r"|(?:没有|没)(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现|渲染(?:出)?|弹出)"
     r"|不存在"
     r"|未见(?:到)?"
-    r"|无法(?:观察到|观察|看到|看见|查看|确认到)"
-    r"|未能(?:观察到|观察|看到|看见|确认到)"
-    r"|(?:看|找)不到|看不见"
+    r"|不可见|看不见|看不到|缺席"
+    r"|不可(?:观察到|观察|看到|看见|确认)"
+    r"|无法(?:观察到|观察|看到|看见|查看|确认到|确认)"
+    r"|未能(?:观察到|观察|看到|看见|确认到|确认)"
+    r"|(?:看|找)不到"
+    r"|(?:均|都|始终|一直|全程|全部|从未|从没|并|也|却|仍|尚未|还未|还)?"
+    r"(?:未|没(?:有)?)[^，。；;,\n]{0,4}?"
+    r"(?:报错|出错|错误|异常|失败|崩溃|闪退|乱码|截断|丢失|卡死|白屏|黑屏|弹窗|警告|告警)"
     r"|(?:(?:没有|没|并无)(?:任何|该|此|这个|那个)?"
     r"|无(?!需|须|论|疑|比|限|关|误|穷|缘|视|线|声|形|色|数|尽|止|瑕|缝))"
     r"[^，。；;,\n]{0,12}"
@@ -134,12 +151,13 @@ _NEGATED_OBSERVATION_ZH_RE = re.compile(
 )
 _NEGATED_OBSERVATION_EN_RE = re.compile(
     r"(?:"
-    r"\bnot\s+(?:observed|seen|visible|found|shown|displayed|present)\b"
-    r"|\bnever\s+(?:appeared|shown|displayed|observed)\b"
-    r"|\bdid\s+not\s+(?:appear|show|display)\b"
-    r"|\bdoes\s+not\s+exist\b|\bnon-?existent\b"
-    r"|\bcannot\s+be\s+(?:observed|seen)\b"
-    r"|\bunable\s+to\s+observe\b"
+    r"\bnot\s+(?:observed|seen|visible|found|shown|displayed|present|rendered)\b"
+    r"|\bnever\s+(?:appeared|shown|displayed|observed|rendered)\b"
+    r"|\bdid\s+not\s+(?:appear|show|display|render)\b"
+    r"|\bdoes\s+not\s+(?:exist|appear|show|display|render)\b"
+    r"|\bnon-?existent\b|\babsent\b|\bmissing\s+from\b"
+    r"|\bcannot\s+be\s+(?:observed|seen|found|located|confirmed)\b"
+    r"|\bunable\s+to\s+(?:observe|see|find|locate|confirm)\b"
     r")",
     re.IGNORECASE,
 )
@@ -149,6 +167,7 @@ _NEGATED_OBSERVATION_EN_RE = re.compile(
 _ABSENCE_SAFE_DEFECT_TERMS = (
     "报错",
     "错误",
+    "出错",
     "异常",
     "失败",
     "崩溃",
@@ -181,24 +200,36 @@ _ABSENCE_SAFE_DEFECT_TERMS = (
     "data loss",
 )
 
-# Checkpoint obligations that are about the absence of something.
+# Checkpoint obligations that are about the absence of something, including
+# "should not error / no crash / normal / succeeds" style conditions whose
+# positive observation is itself a statement of absence ("未出现报错").
 _NEGATIVE_CONDITION_RE = re.compile(
     r"(?:"
-    r"未出现|没有出现|不出现|未显示|不显示|未发现|未找到|未见|"
+    r"未出现|没有出现|不出现|"
+    r"不应(?:该)?(?:出现|发生|弹出|显示|报错|崩溃)|"
+    r"不会(?:出现|发生|弹出|显示|报错|崩溃|丢失)|"
+    r"不能(?:出现|发生|弹出|显示|报错|崩溃|丢失)|"
+    r"不得(?:出现|发生|弹出|显示|报错|崩溃|丢失)|"
+    r"不要(?:出现|发生|弹出|显示|报错|崩溃)|"
+    r"不弹出|不崩溃|不闪退|不报错|不出错|不丢失|不截断|不乱码|不卡死|不白屏|"
+    r"未显示|不显示|未发现|未找到|未见|"
     r"不包含|不含|不再(?:出现|显示)|消失|不可见|"
-    r"未报错|不出错|没有报错|没有错误|没有异常|"
+    r"未报错|没有报错|没有错误|没有异常|"
     r"无(?:报错|错误|异常|失败|乱码|截断|警告|告警|问题|缺陷|故障|白屏|空白|弹窗|残留|丢失|重复)|"
     r"无误|不存在(?!的)|"
     r"未(?:发生|触发)|没有(?:发生|触发)|无任何|"
-    r"\bno\s+(?:errors?|exceptions?|failures?|warnings?|issues?)\b|"
-    r"\bwithout\s+(?:errors?|exceptions?|failures?|warnings?)\b|"
-    r"\bnot\s+(?:shown|displayed|visible|present)\b"
+    r"正常|成功|"
+    r"\bno\s+(?:errors?|exceptions?|failures?|warnings?|issues?|crashes?)\b|"
+    r"\bwithout\s+(?:errors?|exceptions?|failures?|warnings?|crashing?)\b|"
+    r"\bnot\s+(?:shown|displayed|visible|present)\b|"
+    r"\bshould\s+not\s+(?:appear|show|display|crash|error|fail)\b|"
+    r"\b(?:does|must)\s+not\s+(?:appear|show|display|crash|error|fail)\b"
     r")",
     re.IGNORECASE,
 )
 
 _NEGATIVE_SUMMARY_META_RE = re.compile(
-    r"(?:无|没有|缺少|缺乏|未提供|无法提供)[^，。；;,\n]{0,12}正面证据"
+    r"(?:无|没有|缺少|缺乏|未提供|无法提供|未能提供)[^，。；;,\n]{0,12}正面(?:证据|观察)"
     r"|(?:无|没有)[^，。；;,\n]{0,10}可引用[^，。；;,\n]{0,10}证据"
     r"|指向不存在的"
 )
