@@ -26,6 +26,8 @@ from fakes import (
     plan_dict,
 )
 from tapjury.core.prompts import (
+    JUDGE_SYSTEM_PROMPT,
+    OPERATOR_SYSTEM_PROMPT,
     build_judge_request,
     build_operator_request,
     render_judge_user_content,
@@ -271,3 +273,71 @@ def test_prompt_redaction_applies_to_observation_history_and_trace(tmp_path: Pat
     )
     for secret in ("/Users/alice", "bob@example.com", "LITERAL_SECRET"):
         assert secret not in judge_content
+
+
+def test_operator_system_prompt_has_generic_behavior_guidance(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：仅断言渲染的提示文本，不调用真实模型或浏览器。"""
+    plan = make_plan(tmp_path)
+    case = plan.case("N-01")
+    user = plan.user("U1")
+    system, messages = build_operator_request(
+        case, user, sample_observation(), [], redact_literals=plan.safety.redact
+    )
+    assert system == OPERATOR_SYSTEM_PROMPT
+    assert "以先后顺序描述多个改动或步骤" in system
+    assert "拆成独立动作依次完成" in system
+    assert "不要合并成一次输入或一次操作" in system
+    assert "完成目标要求的检查并看到结果后，用 done 结束并简述实际所见" in system
+    assert "同一结果已确认后不要反复重试" in system
+
+    # 新指引保持通用，不引入判据、类别、版本或缺陷提示。
+    rendered = system + "\n" + messages[0]["content"]
+    for forbidden in (
+        SECRET_ACCEPTANCE_PASS,
+        SECRET_ACCEPTANCE_FAIL,
+        SECRET_ACCEPTANCE_BLOCKED,
+        SECRET_CHECKPOINT_WHEN,
+        "SECRET_CP_ID",
+        SECRET_VERSION,
+        SECRET_TARGET_NOTES,
+        SECRET_PRODUCT_NAME,
+        SECRET_CASE_TITLE,
+        SECRET_FEATURE,
+        "验收判据",
+        "检查点",
+        "data_loss",
+        "functional",
+        "ux",
+        "priority",
+        "缺陷",
+        "版本",
+    ):
+        assert forbidden not in rendered, f"operator prompt leaked {forbidden!r}"
+
+
+def test_judge_system_prompt_defines_issue_categories_without_overriding_priority() -> None:
+    """非实机证据：仅断言判定器系统提示文本，不调用真实模型或浏览器。"""
+    system = JUDGE_SYSTEM_PROMPT
+    assert "data_loss：已保存的用户数据丢失、回退或不可见" in system
+    assert "界面提示成功后重开/刷新读回旧内容" in system
+    assert "functional：关键任务无法完成或结果错误，但无数据丢失" in system
+    assert "ux：可完成但有明确额外成本" in system
+    assert "依据轨迹中的可见事实选择最贴切的一项" in system
+    assert "不要自行填写 priority" in system
+    assert "优先级由系统按 category 映射" in system
+
+    # 判定器提示不会带入操作者侧的角色/目标/产品元数据。
+    for forbidden in (
+        SECRET_USER_NAME,
+        SECRET_PERSONA,
+        SECRET_GOAL,
+        SECRET_PRECONDITIONS,
+        SECRET_PRODUCT_NAME,
+        SECRET_VERSION,
+        SECRET_TARGET_NOTES,
+        SECRET_CASE_TITLE,
+        SECRET_FEATURE,
+    ):
+        assert forbidden not in system

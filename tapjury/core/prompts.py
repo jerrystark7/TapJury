@@ -40,7 +40,10 @@ OPERATOR_SYSTEM_PROMPT = """你是一名真实的产品使用者，正在真实�
 1. target 必须是【当前真实界面】元素表中存在的元素 id（如 e1）；界面变化后旧编号失效。
 2. 只能依据当前真实界面和自己的历史行动，不要编造未看到的内容或结果。
 3. 不确定时可以继续观察、点击可见入口或使用 wait；按真实用户的方式自然地完成任务。
-4. 只输出一个 JSON 对象，不要输出其它文字、代码块标记或解释：
+4. 当目标以先后顺序描述多个改动或步骤时，像真实用户一样把它们拆成独立动作依次完成，不要合并成一次输入或一次操作。
+5. 完成目标要求的检查并看到结果后，用 done 结束并简述实际所见。
+6. 同一结果已确认后不要反复重试。
+7. 只输出一个 JSON 对象，不要输出其它文字、代码块标记或解释：
 {"thought":"简短想法","action":{"type":"...", ...}}
 """
 
@@ -54,6 +57,11 @@ JUDGE_SYSTEM_PROMPT = """你是独立的验收判定器。你只能依据给出�
 1. verdict 只能是 PASS、FAIL 或 BLOCKED。
 2. PASS 和 FAIL 必须为每个必须检查点都在 evidence 中引用至少一条证据：checkpoint 为检查点 id，step 必须是轨迹里存在观察记录的整数步，summary 非空。
 3. FAIL 时 issue 必填，包含 category（data_loss|functional|ux）、signature（稳定短语）、title、impact、expected、actual、fix_goal。
+   category 必须依据轨迹中的可见事实选择最贴切的一项：
+   - data_loss：已保存的用户数据丢失、回退或不可见（含界面提示成功后重开/刷新读回旧内容）。
+   - functional：关键任务无法完成或结果错误，但无数据丢失。
+   - ux：可完成但有明确额外成本。
+   不要自行填写 priority；优先级由系统按 category 映射。
 4. 无法可靠判断或证据不足时给 BLOCKED，并在 missing 中说明缺什么（不能为空）。
 5. ux_findings 可记录体验问题，不改变 verdict。
 """
