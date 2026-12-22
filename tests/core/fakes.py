@@ -232,6 +232,9 @@ class FakeSession:
             ],
             screenshot=f"evidence/{self.case_id}/step-{step:04d}.png",
             ts=utc_now(),
+            viewport=dict(self.executor.viewport)
+            if isinstance(self.executor.viewport, dict)
+            else None,
         )
 
     def observe(self, step: int) -> Observation:
@@ -285,7 +288,10 @@ class FakeSession:
             )
         elif action.type == "wait":
             self.state["revision"] += 1
-        return ActionResult(ok=True, observation=self._observe(step))
+        meta = None
+        if self.executor.meta_hook is not None:
+            meta = self.executor.meta_hook(self, action, step)
+        return ActionResult(ok=True, observation=self._observe(step), meta=meta)
 
     def stop(self) -> None:
         self.stop_called = True
@@ -318,6 +324,8 @@ class FakeExecutor:
         start_delay: float = 0.0,
         work_delay: float = 0.0,
         save_feedback: bool = True,
+        viewport: dict[str, int] | None = None,
+        meta_hook: Callable[[FakeSession, Action, int], dict[str, Any] | None] | None = None,
     ) -> None:
         self.entry = entry
         self.start_hook = start_hook
@@ -329,6 +337,8 @@ class FakeExecutor:
         self.start_delay = start_delay
         self.work_delay = work_delay
         self.save_feedback = save_feedback
+        self.viewport = dict(viewport) if isinstance(viewport, dict) else None
+        self.meta_hook = meta_hook
         self.lock = threading.Lock()
         self.started: list[str] = []
         self.closed: list[str] = []

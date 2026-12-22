@@ -1058,4 +1058,12 @@ def test_core_exports_and_llm_client_constructor() -> None:
     assert core.RunOutcome is RunOutcome
     assert core.LLMClient is LLMClient
     assert core.LLMError is LLMError
-    assert set(core.__all__) == {"run_plan", "RunOutcome", "LLMClient", "LLMError"}
+    assert set(core.__all__) == {
+        "run_plan",
+        "RunOutcome",
+        "LLMClient",
+        "LLMError",
+        "auto_plan",
+        "PlannerError",
+        "PlannerBlocked",
+    }
