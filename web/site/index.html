@@ -115,7 +115,7 @@
           <div class="sample-bar" id="sample-bar">
             <div class="sample-bar-main">
               <span id="demo-mode-badge" class="mode-badge" data-mode="demo">设计演示</span>
-              <span id="sample-title" class="sample-title">样例回放 · 本地笔记 · 3 个独立浏览器</span>
+              <span id="sample-title" class="sample-title" hidden>样例回放 · 本地笔记 · 3 个独立浏览器</span>
               <span id="sample-quality-badge" class="quality-badge" hidden>步骤快照</span>
               <span id="sample-loading" class="field-help sample-loading" role="status">正在读取样例</span>
               <span id="sample-error" class="sample-error" role="status" hidden><button id="sample-retry" class="text-button inline-retry" type="button">样例暂不可用 · 重试</button></span>
@@ -125,7 +125,7 @@
               <button id="demo-replay" class="text-button" type="button">重播搭建</button>
               <button id="sample-replay" class="text-button" type="button">重看样例</button>
               <button id="sample-toggle" class="text-button" type="button" hidden>暂停</button>
-              <label class="sr-only" for="sample-scrub">样例回放时间线</label>
+              <label class="sr-only" for="sample-scrub">样例时间线</label>
               <input id="sample-scrub" class="sample-scrub" type="range" min="0" max="1000" value="0" step="1" hidden>
               <button id="sample-speed" class="text-button" type="button" hidden>1×</button>
               <a id="sample-full-replay-link" class="text-button sample-full-link" href="/live/t019-replay-source4?replay=1">查看完整回放</a>
@@ -306,6 +306,14 @@
                 </div>
               </div>
             </div>
+            <div class="save-proof">
+              <div class="save-proof-crop">
+                <div class="save-proof-canvas">
+                  <img data-evidence-img="samples/replay-demo/evidence/N-03/step-0002.png" data-evidence-case="N-03" alt="同帧局部：保存按钮旁显示已保存" width="1280" height="800">
+                </div>
+              </div>
+              <p class="save-proof-caption">同帧局部 · 已保存（取自 step-0002 原图）</p>
+            </div>
             <figcaption>
               <strong>保存后 · E13 · +03 秒</strong>
               <span>周六在<strong>北门</strong>集合，同帧底部可见“已保存”。</span>
@@ -329,14 +337,6 @@
             </figcaption>
           </figure>
         </div>
-        <figure class="save-proof">
-          <div class="save-proof-crop">
-            <div class="save-proof-canvas">
-              <img data-evidence-img="samples/replay-demo/evidence/N-03/step-0002.png" data-evidence-case="N-03" alt="同帧局部：保存按钮旁显示已保存" width="1280" height="800">
-            </div>
-          </div>
-          <figcaption>同帧局部 · 已保存（取自 step-0002 原图）</figcaption>
-        </figure>
         <div class="section-pointer-layer" data-scroll-layer aria-hidden="true"></div>
       </div>
     </section>

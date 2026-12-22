@@ -25,12 +25,23 @@ import pytest
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, sync_playwright
 
+from report_fixtures import (
+    ev,
+    make_issue,
+    make_run,
+    make_verdict,
+    standard_buggy_run,
+    three_case_plan,
+)
+from tapjury.report import build_run_report
 from web_fixtures import (
     MODEL_SETTINGS_STUB_JS,
     SAMPLE_REPLAY_DIR,
     StubServer,
     StubState,
     default_analyze_result,
+    minimal_png,
+    moves_replay_events_jsonl,
     prepare_smoke2_run,
     register_replay_sample,
     report_list_entry,
@@ -190,6 +201,22 @@ def _wait_sample_ready(page: Page) -> None:
     )
 
 
+def _set_sample_time(page: Page, ms: float) -> None:
+    duration = float(page.locator("#hero-demo").get_attribute("data-sample-duration") or "0")
+    assert duration > 0
+    value = max(0, min(1000, round(ms / duration * 1000)))
+    page.locator("#sample-scrub").evaluate(
+        "(el, v) => { el.value = String(v); el.dispatchEvent(new Event('input', {bubbles: true})); }",
+        value,
+    )
+    page.wait_for_timeout(60)
+
+
+def _use_moves_sample(state: StubState) -> None:
+    run_id = register_replay_sample(state)
+    state.run_file_overrides[(run_id, "live/events.jsonl")] = moves_replay_events_jsonl()
+
+
 # ---------------------------------------------------------------------------
 # Website v2
 # ---------------------------------------------------------------------------
@@ -259,43 +286,59 @@ def test_site_v2_demo_controls_sample_frames_and_error_state_real_chrome(
             page.locator("#demo-skip").click()
             assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
             assert page.locator("#demo-mode-badge").is_hidden()
+            assert page.locator("#sample-title").is_visible()
             assert "样例回放 · 本地笔记" in page.locator("#sample-title").inner_text()
             assert _normalize(page.locator("#sample-quality-badge").inner_text()) == "步骤快照"
             _wait_sample_ready(page)
             srcs = page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
+            # 跳过 goes straight to the sample start state (step 0), not a later saved frame.
             assert srcs == [
-                "/runs/t019-replay-source4/evidence/N-01/step-0004.png",
-                "/runs/t019-replay-source4/evidence/N-02/step-0003.png",
-                "/runs/t019-replay-source4/evidence/N-03/step-0002.png",
+                "/runs/t019-replay-source4/evidence/N-01/step-0000.png",
+                "/runs/t019-replay-source4/evidence/N-02/step-0000.png",
+                "/runs/t019-replay-source4/evidence/N-03/step-0000.png",
             ]
+            assert page.locator("#sample-scrub").input_value() == "0"
+            assert _normalize(page.locator("#sample-toggle").inner_text()) == "继续"
             dims = page.locator("[data-sample-img]").evaluate_all(
                 "imgs => imgs.map(i => [i.complete, i.naturalWidth, i.naturalHeight])"
             )
             assert all(d == [True, 1280, 800] for d in dims), dims
-            assert all("步骤快照" in t for t in page.locator(".window-step").all_inner_texts())
-            assert "点击「保存」" in page.locator(".window-step").first.inner_text()
-            # Old events have no moves: only the real landing point is drawn, never a path.
-            ptr_info = page.locator('.sample-window[data-case-id="N-03"] [data-landing="N-03"]').evaluate(
-                "el => ({hidden: el.hidden, left: el.style.left, top: el.style.top, kind: el.dataset.kind, snap: el.dataset.snapshot})"
-            )
-            assert ptr_info["hidden"] is False and ptr_info["snap"] == "1" and ptr_info["kind"] == "hit"
-            assert ptr_info["left"].startswith("37.9") and ptr_info["top"].startswith("70.8")
+            assert all("步骤快照" in t and "第 0 步" in t for t in page.locator(".window-step").all_inner_texts())
+            assert page.locator(".sample-pointer:visible").count() == 0
             assert page.locator(".sample-window[data-built='true']").count() == 3
-            # Scrub/step through real events: scrubbing to 0 shows step-0000 and no landing pointer.
-            page.locator("#sample-scrub").evaluate(
-                "el => { el.value = '0'; el.dispatchEvent(new Event('input', {bubbles: true})); }"
+            # Old events have no moves: only the real landing point is shown, statically.
+            found = page.evaluate(
+                "() => { const el = document.querySelector('#sample-scrub');"
+                " for (let v = 10; v <= 1000; v += 10) { el.value = String(v);"
+                " el.dispatchEvent(new Event('input', {bubbles: true}));"
+                " const p = document.querySelector('[data-landing=\"N-03\"]');"
+                " if (p && !p.hidden) return {v: v, data: {x: p.dataset.x, y: p.dataset.y, snap: p.dataset.snapshot, moving: p.dataset.moving, kind: p.dataset.kind}}; }"
+                " return null; }"
             )
-            page.wait_for_function(
-                "() => document.querySelector('.sample-window[data-case-id=\"N-03\"] [data-sample-img]').getAttribute('src').endsWith('/evidence/N-03/step-0000.png')"
-            )
+            assert found is not None, "expected a real landing point in the old sample"
+            assert found["data"]["snap"] == "1" and found["data"]["moving"] == "0"
+            assert found["data"]["kind"] in ("hit", "focus")
+            assert all("步骤快照" in t for t in page.locator(".window-step").all_inner_texts())
+            # Back to start: no landing pointer at step 0.
+            _set_sample_time(page, 0)
             assert page.locator('.sample-window[data-case-id="N-03"] [data-landing="N-03"]').is_hidden()
-            # Replay controls never overlap; rapid clicks stay error-free.
+            # Replaying the build clears sample pointers/steps/frames first.
+            page.locator("#sample-replay").click()
+            page.wait_for_timeout(150)
             page.locator("#demo-replay").click()
             assert page.locator("#hero-demo").get_attribute("data-demo-state") == "running"
             assert page.locator("#tj-demo-layer").is_visible()
+            assert page.locator("#sample-title").is_hidden()
+            assert page.locator("#sample-quality-badge").is_hidden()
+            assert page.locator(".sample-pointer:visible").count() == 0
+            assert page.locator(".window-step").all_inner_texts() == ["", "", ""]
+            assert page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))") == [None, None, None]
             page.locator("#demo-skip").click()
+            assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
+            assert page.locator("#sample-scrub").input_value() == "0"
+            # Rapid switching never overlaps replays or throws.
             page.locator("#sample-replay").click()
-            page.wait_for_timeout(150)
+            page.wait_for_timeout(120)
             page.locator("#sample-toggle").click()
             page.locator("#sample-replay").click()
             page.locator("#demo-replay").click()
@@ -456,6 +499,7 @@ def test_site_v2_model_settings_gating_analyze_plan_and_confirm_real_chrome(
             assert "金额暂无法估算" in plan_text
             assert "本地隔离 Chrome" in page.locator("#plan-mode").inner_text()
             assert "DeepSeek" in page.locator("#plan-mode").inner_text()
+            assert "拟使用" in page.locator("#plan-mode").inner_text()
             # Secret never rendered into the page.
             assert "test-key" not in page.locator("body").inner_text()
 
@@ -578,14 +622,20 @@ def test_site_v2_scroll_sections_final_states_evidence_and_issue_real_chrome(
             page.locator("#evidence-north").scroll_into_view_if_needed()
             page.wait_for_function("() => document.querySelector('#evidence-north').dataset.state === 'done'")
             assert page.locator("#evidence-north").get_attribute("data-play-count") == "1"
-            ev_srcs = page.locator("#evidence-north [data-evidence-img]").evaluate_all(
+            ev_srcs = page.locator("#evidence-compare .evidence-canvas > img[data-evidence-img]").evaluate_all(
                 "imgs => imgs.map(i => i.getAttribute('src'))"
             )
             assert "samples/replay-demo/evidence/N-03/step-0002.png" in [
                 img.get_attribute("data-sample-path") for img in page.locator("#evidence-north [data-evidence-img]").all()
             ]
-            assert ev_srcs[0] == "/runs/t019-replay-source4/evidence/N-03/step-0002.png"
-            assert ev_srcs[1] == "/runs/t019-replay-source4/evidence/N-03/step-0014.png"
+            assert ev_srcs == [
+                "/runs/t019-replay-source4/evidence/N-03/step-0002.png",
+                "/runs/t019-replay-source4/evidence/N-03/step-0014.png",
+            ]
+            save_proof_srcs = page.locator("#evidence-north .save-proof img").evaluate_all(
+                "imgs => imgs.map(i => i.getAttribute('src'))"
+            )
+            assert save_proof_srcs == ["/runs/t019-replay-source4/evidence/N-03/step-0002.png"]
             page.wait_for_function(
                 "() => [...document.querySelectorAll('#evidence-north [data-evidence-img]')].every(i => i.complete && i.naturalWidth === 1280 && i.naturalHeight === 800)"
             )
@@ -689,6 +739,508 @@ def test_site_v2_fast_scroll_and_background_pause_real_chrome(chrome_browser: An
             page.wait_for_timeout(120)
             assert _normalize(page.locator("#sample-toggle").inner_text()) in ("继续", "重看")
             assert_clean(errors)
+
+
+def test_site_v2_demo_handoff_single_label_placeholders_and_ordered_start_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.evaluate(
+                """() => {
+                  window.__tjHistory = { demoStates: [], steps: {}, pointerNames: {} };
+                  const hero = document.querySelector('#hero-demo');
+                  const record = () => {
+                    const state = hero.dataset.demoState;
+                    if (state && window.__tjHistory.demoStates[window.__tjHistory.demoStates.length - 1] !== state) {
+                      window.__tjHistory.demoStates.push(state);
+                    }
+                    document.querySelectorAll('.sample-window').forEach((w) => {
+                      const cid = w.dataset.caseId;
+                      const step = w.dataset.step;
+                      const stateNow = hero.dataset.demoState;
+                      if (step !== undefined && step !== '') {
+                        const arr = window.__tjHistory.steps[cid] || (window.__tjHistory.steps[cid] = []);
+                        const last = arr[arr.length - 1];
+                        if (!last || last.step !== Number(step)) {
+                          arr.push({ step: Number(step), state: stateNow });
+                        }
+                      }
+                    });
+                    const counts = {};
+                    document.querySelectorAll('.ptr-tag').forEach((tag) => {
+                      const el = tag.closest('.demo-pointer, .sample-pointer');
+                      if (!el) return;
+                      const rect = el.getBoundingClientRect();
+                      const cs = getComputedStyle(el);
+                      if (rect.width <= 0 || cs.visibility === 'hidden' || cs.display === 'none') return;
+                      const name = tag.textContent.trim();
+                      counts[name] = (counts[name] || 0) + 1;
+                    });
+                    Object.keys(counts).forEach((name) => {
+                      const arr = window.__tjHistory.pointerNames[name] || (window.__tjHistory.pointerNames[name] = []);
+                      arr.push(counts[name]);
+                    });
+                  };
+                  const observer = new MutationObserver(record);
+                  observer.observe(document.querySelector('#hero-demo'), {
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['data-step', 'data-demo-state', 'src'],
+                  });
+                  observer.observe(document.querySelector('#tj-demo-layer'), {
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['style', 'hidden', 'class'],
+                  });
+                  window.__tjRecord = record;
+                  record();
+                }"""
+            )
+            # During the 0–3100 ms design demo: placeholders only, one nature label, one pointer per persona.
+            for _ in range(3):
+                page.wait_for_timeout(420)
+                if page.locator("#hero-demo").get_attribute("data-demo-state") == "sample":
+                    break
+                assert page.locator("#demo-mode-badge").is_visible()
+                assert _normalize(page.locator("#demo-mode-badge").inner_text()) == "设计演示"
+                assert page.locator("#sample-title").is_hidden()
+                assert "样例回放" not in page.locator("#hero-demo").inner_text()
+                assert "已保存" not in page.locator("#hero-demo").inner_text()
+                assert page.locator("#sample-quality-badge").is_hidden()
+                assert page.locator(".sample-pointer:visible").count() == 0
+                assert page.locator(".sample-window .frame-canvas").evaluate_all(
+                    "els => els.every(el => getComputedStyle(el).visibility === 'hidden')"
+                )
+                assert page.locator("[data-sample-img]").evaluate_all(
+                    "imgs => imgs.every(img => !img.getAttribute('src'))"
+                )
+                assert page.locator(".window-step").all_inner_texts() == ["", "", ""]
+                assert page.locator(".sample-window[data-built='false']").count() >= 1 or page.locator(
+                    ".sample-window .frame-placeholder:visible"
+                ).count() == 3
+                assert page.locator(".sample-window .frame-placeholder:visible").count() == 3
+                visible_tags = page.locator(".ptr-tag:visible").all_inner_texts()
+                for name in ("Mia", "Kai", "Lin"):
+                    assert visible_tags.count(name) <= 1, visible_tags
+                history_during = page.evaluate("() => window.__tjHistory")
+                assert all(
+                    entry["state"] != "demo"
+                    for arr in history_during["steps"].values()
+                    for entry in arr
+                )
+
+            page.wait_for_function("() => document.querySelector('#hero-demo').dataset.demoState === 'sample'", timeout=6000)
+            assert page.locator("#demo-mode-badge").is_hidden()
+            assert page.locator("#sample-title").is_visible()
+            assert "样例回放 · 本地笔记" in page.locator("#sample-title").inner_text()
+            assert "设计演示" not in page.locator("#hero-demo").inner_text()
+            # Sample timeline starts from step 0 and later events advance in order (never backwards).
+            page.wait_for_function(
+                "() => Object.values(window.__tjHistory.steps).some(arr => arr.some(e => e.step >= 1))",
+                timeout=4000,
+            )
+            history = page.evaluate("() => window.__tjHistory")
+            assert "sample" in history["demoStates"] and "running" in history["demoStates"]
+            for cid in ("N-01", "N-02", "N-03"):
+                entries = history["steps"].get(cid) or []
+                assert entries, cid
+                assert all(e["state"] == "sample" for e in entries), (cid, entries)
+                steps = [e["step"] for e in entries]
+                assert steps[0] == 0, (cid, steps)
+                assert steps == sorted(steps), (cid, steps)
+            for name, counts in history["pointerNames"].items():
+                assert max(counts) <= 1, (name, counts)
+
+            # 重播搭建 hides sample pointers/steps again before replaying the build; 跳过 returns to step 0.
+            page.locator("#demo-replay").click()
+            page.wait_for_timeout(120)
+            assert page.locator("#hero-demo").get_attribute("data-demo-state") == "running"
+            assert page.locator("#demo-mode-badge").is_visible()
+            assert page.locator("#sample-title").is_hidden()
+            assert page.locator(".sample-pointer:visible").count() == 0
+            assert page.locator(".window-step").all_inner_texts() == ["", "", ""]
+            assert page.locator("[data-sample-img]").evaluate_all(
+                "imgs => imgs.every(img => !img.getAttribute('src'))"
+            )
+            page.locator("#demo-skip").click()
+            assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
+            assert page.locator("#sample-scrub").input_value() == "0"
+            assert _normalize(page.locator("#sample-toggle").inner_text()) == "继续"
+            _wait_sample_ready(page)
+            srcs = page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
+            assert all(src.endswith("/step-0000.png") for src in srcs), srcs
+            assert page.locator(".sample-pointer:visible").count() == 0
+            page.wait_for_timeout(350)
+            assert page.locator("[data-sample-img]").evaluate_all(
+                "imgs => imgs.map(i => i.getAttribute('src'))"
+            ) == srcs, "skip must land on the paused sample start state"
+            assert_clean(errors)
+
+
+def test_site_v2_frame_crop_pointer_label_bounds_and_mobile_evidence_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state(with_replay=False)
+    _use_moves_sample(state)
+    with StubServer(state) as srv:
+        for width, height in ((1440, 900), (1280, 800)):
+            with open_page(chrome_browser, width=width, height=height, reduced_motion="reduce") as (page, errors):
+                page.goto(srv.url("/"), wait_until="domcontentloaded")
+                _wait_sample_ready(page)
+                _set_sample_time(page, 1000)
+                ratio = page.evaluate(
+                    "() => { const f = document.querySelector('.sample-window[data-case-id=\"N-03\"] .sample-frame').getBoundingClientRect();"
+                    " const c = document.querySelector('.sample-window[data-case-id=\"N-03\"] .frame-canvas').getBoundingClientRect();"
+                    " return c.width / f.width; }"
+                )
+                assert ratio > 1.4, f"expected zoomed local crop at {width}px, got {ratio}"
+                srcs = page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
+                assert srcs == [
+                    "/runs/t019-replay-source4/evidence/N-01/step-0004.png",
+                    "/runs/t019-replay-source4/evidence/N-02/step-0003.png",
+                    "/runs/t019-replay-source4/evidence/N-03/step-0002.png",
+                ]
+                full_link = page.locator('.sample-window[data-case-id="N-03"] [data-full-link]')
+                assert "局部 · 查看全图" in _normalize(full_link.inner_text())
+                assert full_link.get_attribute("href") == "/runs/t019-replay-source4/evidence/N-03/step-0002.png"
+                assert full_link.get_attribute("target") == "_blank"
+                for cid, expected_flip in (("N-01", "flip-x"), ("N-02", "flip-y"), ("N-03", "flip-y")):
+                    win = page.locator(f'.sample-window[data-case-id="{cid}"]')
+                    frame_box = win.locator(".sample-frame").bounding_box()
+                    tag_box = win.locator(".ptr-tag").bounding_box()
+                    ptr = win.locator(".sample-pointer")
+                    assert ptr.is_visible()
+                    assert expected_flip in (ptr.get_attribute("class") or ""), (width, cid, ptr.get_attribute("class"))
+                    assert frame_box and tag_box
+                    assert tag_box["x"] >= frame_box["x"] - 0.5
+                    assert tag_box["x"] + tag_box["width"] <= frame_box["x"] + frame_box["width"] + 0.5
+                    assert tag_box["y"] >= frame_box["y"] - 0.5
+                    assert tag_box["y"] + tag_box["height"] <= frame_box["y"] + frame_box["height"] + 0.5
+                assert_clean(errors)
+
+        with open_page(chrome_browser, width=390, height=844, reduced_motion="reduce") as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            _set_sample_time(page, 1000)
+            ratio = page.evaluate(
+                "() => { const f = document.querySelector('.sample-window[data-case-id=\"N-03\"] .sample-frame').getBoundingClientRect();"
+                " const c = document.querySelector('.sample-window[data-case-id=\"N-03\"] .frame-canvas').getBoundingClientRect();"
+                " return c.width / f.width; }"
+            )
+            assert ratio > 1.3
+
+            def assert_tag_inside(cid: str, expect_flip_y: bool = False) -> None:
+                win = page.locator(f'.sample-window[data-case-id="{cid}"]')
+                frame_box = win.locator(".sample-frame").bounding_box()
+                tag_box = win.locator(".ptr-tag").bounding_box()
+                assert frame_box and tag_box
+                assert tag_box["x"] >= frame_box["x"] - 0.5
+                assert tag_box["x"] + tag_box["width"] <= frame_box["x"] + frame_box["width"] + 0.5
+                assert tag_box["y"] >= frame_box["y"] - 0.5
+                assert tag_box["y"] + tag_box["height"] <= frame_box["y"] + frame_box["height"] + 0.5
+                if expect_flip_y:
+                    assert "flip-y" in (win.locator(".sample-pointer").get_attribute("class") or "")
+
+            assert_tag_inside("N-03", expect_flip_y=True)
+            page.locator('.mobile-thumb[data-thumb-slot="1"]').click()
+            assert_tag_inside("N-01")
+
+            # 390 evidence: save evidence complete first (with 已保存 crop), then reopen; annotations not clipped.
+            page.locator("#evidence-north").scroll_into_view_if_needed()
+            page.wait_for_function("() => document.querySelector('#evidence-north').dataset.state === 'done'")
+            first_fig = page.locator("#evidence-compare .evidence-figure").nth(0)
+            second_fig = page.locator("#evidence-compare .evidence-figure").nth(1)
+            save_proof = first_fig.locator(".save-proof")
+            assert save_proof.is_visible()
+            assert "已保存" in save_proof.inner_text()
+            proof_bottom = save_proof.bounding_box()["y"] + save_proof.bounding_box()["height"]
+            reopen_top = second_fig.bounding_box()["y"]
+            assert proof_bottom <= reopen_top + 1
+            for i in (0, 1):
+                fig = page.locator("#evidence-compare .evidence-figure").nth(i)
+                crop_box = fig.locator(".evidence-crop").bounding_box()
+                tag_box = fig.locator(".diff-tag").bounding_box()
+                ring_box = fig.locator(".diff-ring").bounding_box()
+                assert crop_box and tag_box and ring_box
+                for box in (tag_box, ring_box):
+                    assert box["x"] >= crop_box["x"] - 0.5
+                    assert box["x"] + box["width"] <= crop_box["x"] + crop_box["width"] + 0.5
+                    assert box["y"] >= crop_box["y"] - 0.5
+                    assert box["y"] + box["height"] <= crop_box["y"] + crop_box["height"] + 0.5
+            page.wait_for_function(
+                "() => [...document.querySelectorAll('#evidence-north [data-evidence-img]')].every(i => i.complete && i.naturalWidth === 1280)"
+            )
+            # P0 row: collapse/expand toggle sits beside the title, not on its own row.
+            page.locator("#fix-first").scroll_into_view_if_needed()
+            page.wait_for_function("() => document.querySelector('#fix-first').dataset.state === 'done'")
+            title_box = page.locator(".issue-title").bounding_box()
+            toggle_box = page.locator("#issue-toggle").bounding_box()
+            assert title_box and toggle_box
+            assert abs(
+                (title_box["y"] + title_box["height"] / 2) - (toggle_box["y"] + toggle_box["height"] / 2)
+            ) <= 14
+            assert toggle_box["x"] >= title_box["x"] + title_box["width"] - 2
+            metrics = page.evaluate(
+                "() => ({scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth})"
+            )
+            assert metrics["scrollWidth"] <= metrics["innerWidth"] + 1, metrics
+            assert_clean(errors)
+
+
+def test_site_v2_sample_moves_dynamic_pointer_path_and_snapshot_fallback_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    state = _site_state(with_replay=False)
+    _use_moves_sample(state)
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900, reduced_motion="reduce") as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            assert "活动画面" in page.locator("#sample-quality-badge").inner_text()
+            assert page.locator(".sample-pointer:visible").count() == 0
+            assert all(
+                src.endswith("/step-0000.png")
+                for src in page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
+            )
+            _set_sample_time(page, 300)
+            assert page.locator(".sample-pointer:visible").count() == 0
+
+            def pointer(cid: str) -> dict[str, Any]:
+                return page.locator(f'[data-landing="{cid}"]').evaluate(
+                    "el => ({hidden: el.hidden, x: Number(el.dataset.x), y: Number(el.dataset.y),"
+                    " snapshot: el.dataset.snapshot, moving: el.dataset.moving, kind: el.dataset.kind})"
+                )
+
+            # Mid-move: pointer follows real sampled positions while the pre-action frame is still shown.
+            _set_sample_time(page, 550)
+            assert all(
+                src.endswith("/step-0000.png")
+                for src in page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
+            )
+            n01 = pointer("N-01")
+            n02 = pointer("N-02")
+            n03 = pointer("N-03")
+            for data in (n01, n02, n03):
+                assert data["hidden"] is False
+                assert data["snapshot"] == "0" and data["moving"] == "1"
+            now_ms = float(page.locator("#hero-demo").get_attribute("data-sample-time"))
+
+            def expected_point(action_rel: float, moves: list[list[float]]) -> tuple[float, float]:
+                elapsed = max(0.0, now_ms - action_rel)
+                if elapsed <= moves[0][2]:
+                    return moves[0][0], moves[0][1]
+                for i in range(1, len(moves)):
+                    a, b = moves[i - 1], moves[i]
+                    if elapsed <= b[2]:
+                        frac = (elapsed - a[2]) / (b[2] - a[2]) if b[2] > a[2] else 1.0
+                        return a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac
+                return moves[-1][0], moves[-1][1]
+
+            ex = expected_point(400, [[100, 150, 0], [500, 150, 100], [886, 300, 200]])
+            ey = expected_point(402, [[200, 200, 0], [486, 567, 200]])
+            ez = expected_point(404, [[150, 300, 0], [300, 400, 100], [486, 567, 200]])
+            assert abs(n01["x"] - ex[0]) <= 2 and abs(n01["y"] - ex[1]) <= 2, (n01, ex)
+            assert abs(n02["x"] - ey[0]) <= 2 and abs(n02["y"] - ey[1]) <= 2, (n02, ey)
+            assert abs(n03["x"] - ez[0]) <= 2 and abs(n03["y"] - ez[1]) <= 2, (n03, ez)
+            assert ex[0] != 886.0 and ey[0] != 486.0 and ez[0] != 486.0, "expected mid-move positions"
+
+            # After the sampled move: final real landing points, still on the pre-observation frame.
+            _set_sample_time(page, 750)
+            assert pointer("N-01")["moving"] == "0"
+            assert abs(pointer("N-01")["x"] - 886.0) <= 1 and abs(pointer("N-01")["y"] - 300.0) <= 1
+            assert abs(pointer("N-02")["x"] - 486.0) <= 1 and abs(pointer("N-02")["y"] - 567.0) <= 1
+            assert all(
+                src.endswith("/step-0000.png")
+                for src in page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
+            )
+
+            # Observation arrives at ~0.9 s: frame switches and the action is labelled 活动画面.
+            _set_sample_time(page, 1000)
+            assert page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))") == [
+                "/runs/t019-replay-source4/evidence/N-01/step-0004.png",
+                "/runs/t019-replay-source4/evidence/N-02/step-0003.png",
+                "/runs/t019-replay-source4/evidence/N-03/step-0002.png",
+            ]
+            for text in page.locator(".window-step").all_inner_texts():
+                assert "活动画面" in text and "第 1 步" in text and "点击「保存」" in text
+            for cid in ("N-01", "N-02", "N-03"):
+                data = pointer(cid)
+                assert data["hidden"] is False and data["snapshot"] == "0" and data["moving"] == "0"
+            # Seeking backwards removes later pointers/frames; nothing is fabricated.
+            _set_sample_time(page, 300)
+            assert page.locator(".sample-pointer:visible").count() == 0
+            assert all(
+                src.endswith("/step-0000.png")
+                for src in page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
+            )
+            assert_clean(errors)
+
+    # Fixed samples/replay-demo currently has no `moves`: it stays 步骤快照 with static landing only.
+    old_state = _site_state()
+    with StubServer(old_state) as srv:
+        with open_page(chrome_browser, width=1440, height=900, reduced_motion="reduce") as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            assert _normalize(page.locator("#sample-quality-badge").inner_text()) == "步骤快照"
+            found = page.evaluate(
+                "() => { const el = document.querySelector('#sample-scrub');"
+                " for (let v = 10; v <= 1000; v += 10) { el.value = String(v);"
+                " el.dispatchEvent(new Event('input', {bubbles: true}));"
+                " const p = document.querySelector('[data-landing=\"N-03\"]');"
+                " if (p && !p.hidden) return {v: v, snap: p.dataset.snapshot, moving: p.dataset.moving, kind: p.dataset.kind}; }"
+                " return null; }"
+            )
+            assert found is not None
+            assert found["snap"] == "1" and found["moving"] == "0"
+            assert all("步骤快照" in t for t in page.locator(".window-step").all_inner_texts() if t)
+            assert_clean(errors)
+
+
+def _make_wb_like_run(tmp_path: Path, run_id: str = "r-wb-like") -> tuple[dict[str, Any], Path]:
+    plan = three_case_plan(version="B")
+    verdicts = [
+        make_verdict(
+            "N-01",
+            user_id="U1",
+            result="PASS",
+            reason="重进后《出门清单》正文可读",
+            evidence=[ev("reread_view", 4, "《出门清单》正文可读")],
+        ),
+        make_verdict(
+            "N-02",
+            user_id="U2",
+            result="PASS",
+            reason="两次修改保留",
+            evidence=[ev("return_to_trip", 5, "《行程》显示周六去灵隐")],
+        ),
+        make_verdict(
+            "N-03",
+            user_id="U3",
+            result="FAIL",
+            reason="已提示保存，重开后《读书会》仍显示周六在东门集合",
+            evidence=[
+                ev("initial_state", 0, "初始《读书会》正文为“周六在东门集合”。"),
+                ev(
+                    "save_feedback",
+                    13,
+                    "正文由“周六在东门集合”改为“周六在北门集合”后点击保存，界面正文显示“周六在北门集合”、状态显示“已保存”，列表条目同步为“读书会 周六在北门集合”。",
+                ),
+                ev(
+                    "reopen_view",
+                    15,
+                    "第14步 close_app 后第15步 open_app 重开，正文与列表再次为“周六在东门集合”，第三次“已保存”后的北门仍丢失。",
+                ),
+            ],
+            issue=make_issue(
+                priority="P0",
+                title="笔记修改显示已保存，关闭重开后正文回退为旧地点",
+                expected="重新打开后读到周六在北门集合。",
+                actual="重开后同一条记录仍显示周六在东门集合。",
+            ),
+        ),
+    ]
+    sessions = {
+        "N-03": {
+            "user_id": "U3",
+            "steps": [
+                {
+                    "step": 0,
+                    "offset_s": 5.0,
+                    "text": "本地笔记\n搜索笔记\n新建笔记\n读书会\n周六在东门集合\n标题\n正文\n保存",
+                },
+                {
+                    "step": 13,
+                    "offset_s": 42.0,
+                    "action": {"type": "click", "target": "e2"},
+                    "text": "本地笔记\n搜索笔记\n新建笔记\n读书会\n周六在北门集合\n标题\n正文\n保存\n已保存",
+                },
+                {
+                    "step": 14,
+                    "offset_s": 44.0,
+                    "action": {"type": "close_app"},
+                    "app_state": "closed",
+                    "screenshot": None,
+                    "text": "",
+                },
+                {
+                    "step": 15,
+                    "offset_s": 46.0,
+                    "action": {"type": "open_app"},
+                    "text": "本地笔记\n搜索笔记\n新建笔记\n读书会\n周六在东门集合\n标题\n正文\n保存",
+                },
+            ],
+        }
+    }
+    run_dir = make_run(
+        tmp_path,
+        run_id=run_id,
+        plan=plan,
+        verdicts=verdicts,
+        sessions=sessions,
+    )
+    report = build_run_report(run_dir)
+    for rel in ("evidence/N-03/step-0013.png", "evidence/N-03/step-0015.png"):
+        (run_dir / rel).write_bytes(minimal_png(1280, 800))
+    return report, run_dir
+
+
+def test_report_key_frames_wb_shape_diff_and_close_step_real_chrome(
+    chrome_browser: Any, tmp_path: Path
+) -> None:
+    state = StubState()
+    report, run_dir = _make_wb_like_run(tmp_path / "wb")
+    register_run(state, report, run_dir)
+    n03_ev = [(e["id"], e["step"], e["checkpoint"]) for e in report["evidence"] if e["case_id"] == "N-03"]
+    save_ev = next(e for e in report["evidence"] if e["case_id"] == "N-03" and e["checkpoint"] == "save_feedback")
+    reopen_ev = next(e for e in report["evidence"] if e["case_id"] == "N-03" and e["checkpoint"] == "reopen_view")
+    assert save_ev["step"] == 13 and reopen_ev["step"] == 15
+    assert n03_ev  # evidence present
+
+    with StubServer(state) as srv:
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/r-wb-like"), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+            page.wait_for_selector("#key-frames:not([hidden])")
+            block = page.locator("#key-frames .frame-block").first
+            timeline = _normalize(block.locator(".frame-timeline").inner_text())
+            assert "第 13 步 +42s 保存" in timeline, timeline
+            assert "第 14 步 +44s 关闭" in timeline, timeline
+            assert "第 15 步 +46s 重开" in timeline, timeline
+            assert "第 13 步" in timeline and "第 15 步" in timeline
+            diff = _normalize(block.locator(".frame-diff").inner_text())
+            assert diff == "变化 北门 → 东门", diff
+            block_text = _normalize(block.inner_text())
+            assert "缺少完整关闭步骤事件" not in block_text
+            srcs = block.locator(".frame-compare img").evaluate_all(
+                "imgs => imgs.map(img => img.getAttribute('src'))"
+            )
+            assert srcs == [
+                "/runs/r-wb-like/evidence/N-03/step-0013.png",
+                "/runs/r-wb-like/evidence/N-03/step-0015.png",
+            ]
+            assert_clean(errors)
+
+    # Summary-only fallback (no trace available): the quoted-fragment pairing
+    # still reports the real content difference, and the missing-close hint is
+    # retained only because no close_app exists in available data.
+    state2 = StubState()
+    report2, run_dir2 = _make_wb_like_run(tmp_path / "wb-summary", run_id="r-wb-summary")
+    (run_dir2 / "sessions" / "N-03" / "trace.jsonl").unlink()
+    register_run(state2, report2, run_dir2)
+    with StubServer(state2) as srv:
+        with open_page(chrome_browser) as (page, errors):
+            page.goto(srv.url("/report/r-wb-summary"), wait_until="domcontentloaded")
+            page.wait_for_selector("#report-content:not([hidden])")
+            page.wait_for_selector("#key-frames:not([hidden])")
+            block = page.locator("#key-frames .frame-block").first
+            diff = _normalize(block.locator(".frame-diff").inner_text())
+            assert diff == "变化 北门 → 东门", diff
+            timeline = _normalize(block.locator(".frame-timeline").inner_text())
+            assert "第 13 步 +42s 保存" in timeline and "第 15 步 +46s 重开" in timeline
+            assert_clean(errors, allow_http_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1166,63 +1718,54 @@ def test_report_runtime_mode_and_execution_location_real_chrome(
     chrome_browser: Any, tmp_path: Path
 ) -> None:
     state = StubState()
-    deepseek_report = synthetic_buggy_report()
-    deepseek_report["run_id"] = "r-runtime-deepseek"
-    deepseek_report["report_id"] = "rep-r-runtime-deepseek"
-    deepseek_report["runtime"] = {"location": "local_isolated_chrome", "model_mode": "deepseek"}
-    deepseek_dir = write_run_fixture(tmp_path, deepseek_report)
-    register_run(state, deepseek_report, deepseek_dir)
-
-    jev_report = synthetic_buggy_report()
-    jev_report["run_id"] = "r-runtime-jev"
-    jev_report["report_id"] = "rep-r-runtime-jev"
-    jev_report["model_mode"] = "deepseek+jev"
-    jev_dir = write_run_fixture(tmp_path, jev_report)
-    register_run(state, jev_report, jev_dir)
-
-    legacy_report = synthetic_buggy_report()
-    legacy_report["run_id"] = "r-runtime-legacy"
-    legacy_report["report_id"] = "rep-r-runtime-legacy"
-    legacy_dir = write_run_fixture(tmp_path, legacy_report)
-    register_run(state, legacy_report, legacy_dir)
-
-    runmeta_report = synthetic_buggy_report()
-    runmeta_report["run_id"] = "r-runtime-runmeta"
-    runmeta_report["report_id"] = "rep-r-runtime-runmeta"
-    runmeta_dir = write_run_fixture(
-        tmp_path,
-        runmeta_report,
-        run_meta_extra={"runtime": {"location": "local_isolated_chrome", "model_mode": "deepseek"}},
+    cases = (
+        ("deepseek", "r-runtime-deepseek", "本地隔离 Chrome · DeepSeek"),
+        ("deepseek+jev", "r-runtime-jev", "本地隔离 Chrome · DeepSeek + Jev"),
+        (None, "r-runtime-absent", "本地隔离 Chrome · 模型模式未记录"),
     )
-    register_run(state, runmeta_report, runmeta_dir)
+    for mode, run_id, _expected in cases:
+        run_dir = standard_buggy_run(tmp_path / f"case-{run_id}", run_id=run_id)
+        if mode is not None:
+            meta_path = run_dir / "run.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["model_mode"] = mode
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        report = build_run_report(run_dir)
+        assert report["runtime"]["executor"] == "local-chrome"
+        if mode is None:
+            assert "model_mode" not in report["runtime"]
+            assert "deepseek" not in json.dumps(report["runtime"], ensure_ascii=False).lower()
+        else:
+            assert report["runtime"]["model_mode"] == mode
+        register_run(state, report, run_dir)
 
     with StubServer(state) as srv:
-        with open_page(chrome_browser) as (page, errors):
-            page.goto(srv.url("/report/r-runtime-deepseek"), wait_until="domcontentloaded")
-            page.wait_for_selector("#report-content:not([hidden])")
-            assert _normalize(page.locator("#report-runtime").inner_text()) == "本地隔离 Chrome · DeepSeek"
-            assert page.locator("#report-runtime").is_visible()
-            assert "先修 1 项" in page.locator("#report-conclusion").inner_text()
-            assert_clean(errors)
+        for mode, run_id, expected in cases:
+            with open_page(chrome_browser) as (page, errors):
+                page.goto(srv.url("/report/" + run_id), wait_until="domcontentloaded")
+                page.wait_for_selector("#report-content:not([hidden])")
+                runtime_text = _normalize(page.locator("#report-runtime").inner_text())
+                assert runtime_text == expected, (mode, runtime_text)
+                assert page.locator("#report-runtime").is_visible()
+                assert "先修 1 项" in page.locator("#report-conclusion").inner_text()
+                if mode is None:
+                    assert "DeepSeek" not in runtime_text and "Jev" not in runtime_text
+                if mode == "deepseek+jev":
+                    assert "DeepSeek + Jev" in runtime_text
+                assert_clean(errors)
 
-        with open_page(chrome_browser) as (page, errors):
-            page.goto(srv.url("/report/r-runtime-jev"), wait_until="domcontentloaded")
-            page.wait_for_selector("#report-content:not([hidden])")
-            runtime_text = _normalize(page.locator("#report-runtime").inner_text())
-            assert "DeepSeek + Jev" in runtime_text
-            assert "本地隔离 Chrome" in runtime_text
-            assert_clean(errors)
-
+    # An older report.json without runtime still consults run.json model_mode (if present)
+    # and otherwise shows 模型模式未记录 rather than inferring from the plan.
+    legacy = synthetic_buggy_report()
+    legacy["run_id"] = "r-runtime-legacy"
+    legacy["report_id"] = "rep-r-runtime-legacy"
+    legacy_dir = write_run_fixture(tmp_path / "legacy", legacy)
+    state2 = StubState()
+    register_run(state2, legacy, legacy_dir)
+    with StubServer(state2) as srv:
         with open_page(chrome_browser) as (page, errors):
             page.goto(srv.url("/report/r-runtime-legacy"), wait_until="domcontentloaded")
             page.wait_for_selector("#report-content:not([hidden])")
-            assert _normalize(page.locator("#report-runtime").inner_text()) == "本地隔离 Chrome"
+            assert _normalize(page.locator("#report-runtime").inner_text()) == "本地隔离 Chrome · 模型模式未记录"
             assert "Jev" not in page.locator("#report-content").inner_text()
-            assert "先修 1 项" in page.locator("#report-conclusion").inner_text()
-            assert_clean(errors)
-
-        with open_page(chrome_browser) as (page, errors):
-            page.goto(srv.url("/report/r-runtime-runmeta"), wait_until="domcontentloaded")
-            page.wait_for_selector("#report-content:not([hidden])")
-            assert _normalize(page.locator("#report-runtime").inner_text()) == "本地隔离 Chrome · DeepSeek"
             assert_clean(errors)

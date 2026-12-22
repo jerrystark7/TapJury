@@ -928,7 +928,7 @@
     const modeEl = $("#plan-mode");
     if (modeEl) {
       modeEl.textContent =
-        "执行位置：本地隔离 Chrome · 模型模式：" + describeModelConfig(state.lastModelConfig);
+        "执行位置：本地隔离 Chrome · 拟使用模型：" + describeModelConfig(state.lastModelConfig);
     }
     const usersEl = $("#plan-users");
     if (usersEl) {
@@ -1226,10 +1226,80 @@
     return events;
   }
 
-  function pickShowcaseObservation(observations) {
-    const saved = observations.find((item) => /已保存/.test(item.text || ""));
-    if (saved) return saved;
-    return observations[observations.length - 1];
+  function eventTimeRaw(event) {
+    if (event && event.ts_ms !== undefined && event.ts_ms !== null) {
+      const numeric = Number(event.ts_ms);
+      if (Number.isFinite(numeric)) return numeric;
+    }
+    const parsed = Date.parse(event && event.ts ? event.ts : "");
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  function normalizeMoves(raw) {
+    if (!Array.isArray(raw)) return [];
+    const moves = [];
+    let lastT = -1;
+    for (const item of raw) {
+      if (!Array.isArray(item) || item.length < 3) continue;
+      const x = Number(item[0]);
+      const y = Number(item[1]);
+      const t = Number(item[2]);
+      if (![x, y, t].every(Number.isFinite)) continue;
+      const tInt = Math.max(lastT, Math.round(t));
+      lastT = tInt;
+      moves.push({ x: x, y: y, t: tInt });
+    }
+    return moves;
+  }
+
+  function sampleMoveAt(moves, elapsedMs) {
+    if (!moves || !moves.length) return null;
+    if (elapsedMs <= moves[0].t) return { x: moves[0].x, y: moves[0].y };
+    for (let i = 1; i < moves.length; i += 1) {
+      const a = moves[i - 1];
+      const b = moves[i];
+      if (elapsedMs <= b.t) {
+        const span = b.t - a.t;
+        if (span <= 0) return { x: b.x, y: b.y };
+        const frac = (elapsedMs - a.t) / span;
+        return { x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac };
+      }
+    }
+    const last = moves[moves.length - 1];
+    return { x: last.x, y: last.y };
+  }
+
+  /* Old events have only second-resolution `ts`; when several events share the
+     same timestamp keep their journal order (seq) by spreading them inside that
+     second. High-resolution `ts_ms` events keep their real millisecond timing. */
+  function assignEventTimeline(events) {
+    const times = new Map();
+    const items = events
+      .map((event, index) => ({
+        event: event,
+        index: index,
+        raw: eventTimeRaw(event),
+        seq: Number.isFinite(Number(event.seq)) ? Number(event.seq) : index,
+        highRes:
+          event.ts_ms !== undefined && event.ts_ms !== null && Number.isFinite(Number(event.ts_ms)),
+      }))
+      .sort((a, b) => a.raw - b.raw || a.seq - b.seq || a.index - b.index);
+    let i = 0;
+    while (i < items.length) {
+      let j = i + 1;
+      while (j < items.length && items[j].raw === items[i].raw) j += 1;
+      const group = items.slice(i, j);
+      const count = group.length;
+      group.forEach((item, index) => {
+        let offset = 0;
+        if (count > 1) {
+          offset = item.highRes ? index * 0.5 : index * (900 / (count + 1));
+        }
+        times.set(item.event, item.raw + offset);
+      });
+      i = j;
+    }
+    return times;
   }
 
   function buildSampleModel(runId, events) {
@@ -1239,58 +1309,115 @@
         ? runStarted.data.target
         : {};
     const productName = typeof target.name === "string" && target.name.trim() ? target.name.trim() : "本地笔记";
+    const showcaseIds = new Set(SHOWCASE.map((item) => item.caseId));
+    const relevant = events.filter(
+      (event) =>
+        event &&
+        (event.type === "action" || event.type === "observation") &&
+        showcaseIds.has(event.case_id)
+    );
+    const times = assignEventTimeline(relevant);
     const cases = [];
     let hasAnyMoves = false;
     SHOWCASE.forEach((spec, index) => {
-      const caseEvents = events.filter((event) => event && event.case_id === spec.caseId);
-      const actionsByStep = new Map();
-      caseEvents.forEach((event) => {
-        if (event.type !== "action" || !event.data || typeof event.data !== "object") return;
-        const step = event.data.step;
-        if (Number.isInteger(step) && !actionsByStep.has(step)) actionsByStep.set(step, event.data);
-        if (Array.isArray(event.data.moves) && event.data.moves.length) hasAnyMoves = true;
-      });
-      const observations = [];
-      caseEvents.forEach((event, order) => {
-        if (event.type !== "observation" || !event.data || typeof event.data !== "object") return;
+      const caseEvents = events
+        .filter((event) => event && event.case_id === spec.caseId)
+        .map((event, order) => ({
+          event: event,
+          order: order,
+          seq: Number.isFinite(Number(event.seq)) ? Number(event.seq) : order,
+          time: times.has(event) ? times.get(event) : eventTimeRaw(event),
+        }))
+        .sort((a, b) => a.seq - b.seq || a.order - b.order);
+      const actions = [];
+      const rawObservations = [];
+      caseEvents.forEach((item) => {
+        const event = item.event;
+        if (!event || !event.data || typeof event.data !== "object") return;
         const data = event.data;
+        if (event.type === "action") {
+          const moves = normalizeMoves(data.moves);
+          const hit =
+            data.hit &&
+            typeof data.hit === "object" &&
+            Number.isFinite(Number(data.hit.x)) &&
+            Number.isFinite(Number(data.hit.y))
+              ? { x: Number(data.hit.x), y: Number(data.hit.y), kind: "hit" }
+              : null;
+          const focus =
+            data.focus &&
+            typeof data.focus === "object" &&
+            Number.isFinite(Number(data.focus.x)) &&
+            Number.isFinite(Number(data.focus.y))
+              ? { x: Number(data.focus.x), y: Number(data.focus.y), kind: "focus" }
+              : null;
+          let landing = hit || focus;
+          if (!landing && moves.length) {
+            const last = moves[moves.length - 1];
+            landing = { x: last.x, y: last.y, kind: "move" };
+          }
+          const hasMoves = moves.length >= 2;
+          if (hasMoves) hasAnyMoves = true;
+          actions.push({
+            step: data.step,
+            seq: item.seq,
+            time: item.time,
+            type: data.type ? String(data.type) : "",
+            description: data.description ? String(data.description) : "",
+            landing: landing,
+            moves: moves,
+            hasMoves: hasMoves,
+            moveDurationMs: moves.length ? moves[moves.length - 1].t : 0,
+            relT: 0,
+          });
+          return;
+        }
         if (data.app_state !== "open") return;
         if (typeof data.screenshot !== "string" || !data.screenshot) return;
         const viewport =
-          data.viewport && typeof data.viewport === "object" && Number(data.viewport.width) > 0 && Number(data.viewport.height) > 0
+          data.viewport &&
+          typeof data.viewport === "object" &&
+          Number(data.viewport.width) > 0 &&
+          Number(data.viewport.height) > 0
             ? { width: Number(data.viewport.width), height: Number(data.viewport.height) }
             : { width: 1280, height: 800 };
-        const action = Number.isInteger(data.step) ? actionsByStep.get(data.step) : null;
-        let landing = null;
-        if (action) {
-          const hit =
-            action.hit && typeof action.hit === "object" && Number.isFinite(Number(action.hit.x)) && Number.isFinite(Number(action.hit.y))
-              ? { x: Number(action.hit.x), y: Number(action.hit.y), kind: "hit" }
-              : null;
-          const focus =
-            action.focus && typeof action.focus === "object" && Number.isFinite(Number(action.focus.x)) && Number.isFinite(Number(action.focus.y))
-              ? { x: Number(action.focus.x), y: Number(action.focus.y), kind: "focus" }
-              : null;
-          landing = hit || focus;
-        }
-        const hasMoves = Boolean(action && Array.isArray(action.moves) && action.moves.length);
-        const time = Date.parse(event.ts || "");
-        observations.push({
+        rawObservations.push({
           step: data.step,
-          seq: Number.isFinite(Number(event.seq)) ? Number(event.seq) : order,
-          t: Number.isFinite(time) ? time : 0,
+          seq: item.seq,
+          time: item.time,
           screenshot: data.screenshot,
           text: String(data.text || ""),
           viewport: viewport,
-          actionDescription: action && action.description ? String(action.description) : "",
-          landing: landing,
-          hasMoves: hasMoves,
-          snapshot: !hasMoves,
         });
       });
+      const actionsByStep = new Map();
+      actions.forEach((action) => {
+        if (Number.isInteger(action.step) && !actionsByStep.has(action.step)) {
+          actionsByStep.set(action.step, action);
+        }
+      });
+      const observations = rawObservations.map((obs) => {
+        const action = Number.isInteger(obs.step) ? actionsByStep.get(obs.step) || null : null;
+        const hasMoves = Boolean(action && action.hasMoves);
+        return {
+          step: obs.step,
+          seq: obs.seq,
+          time: obs.time,
+          screenshot: obs.screenshot,
+          text: obs.text,
+          viewport: obs.viewport,
+          actionDescription: action ? action.description : "",
+          landing: action ? action.landing : null,
+          moves: action ? action.moves : [],
+          hasMoves: hasMoves,
+          snapshot: !hasMoves,
+          action: action,
+          relT: 0,
+        };
+      });
       if (!observations.length) return;
-      observations.sort((a, b) => a.t - b.t || a.seq - b.seq);
-      const showcase = pickShowcaseObservation(observations);
+      observations.sort((a, b) => a.time - b.time || a.seq - b.seq);
+      actions.sort((a, b) => a.time - b.time || a.seq - b.seq);
       cases.push({
         caseId: spec.caseId,
         slot: spec.slot,
@@ -1298,25 +1425,28 @@
         role: spec.role,
         userId: "U" + (index + 1),
         observations: observations,
-        showcase: showcase,
+        actions: actions,
       });
     });
     if (cases.length !== SHOWCASE.length) return null;
-    const allTimes = [];
-    cases.forEach((entry) => entry.observations.forEach((obs) => allTimes.push(obs.t)));
-    const baseT = Math.min.apply(null, allTimes);
+    const obsTimes = [];
+    cases.forEach((entry) => entry.observations.forEach((obs) => obsTimes.push(obs.time)));
+    const baseT = Math.min.apply(null, obsTimes);
+    let durationMs = Math.max.apply(null, obsTimes) - baseT;
     cases.forEach((entry) => {
-      entry.observations.forEach((obs) => {
-        obs.relT = Math.max(0, obs.t - baseT);
+      entry.actions.forEach((action) => {
+        action.relT = Math.max(0, action.time - baseT);
+        durationMs = Math.max(durationMs, action.relT + (action.moveDurationMs || 0));
       });
-      entry.showcase.relT = Math.max(0, entry.showcase.t - baseT);
+      entry.observations.forEach((obs) => {
+        obs.relT = Math.max(0, obs.time - baseT);
+      });
     });
-    const maxT = Math.max.apply(null, allTimes);
     return {
       runId: runId,
       productName: productName,
       cases: cases,
-      durationMs: Math.max(1, maxT - baseT),
+      durationMs: Math.max(1, durationMs),
       hasAnyMoves: hasAnyMoves,
     };
   }
@@ -1331,58 +1461,176 @@
     return chosen;
   }
 
-  function renderWindowObservation(entry, obs) {
+  function pointerStateForTime(entry, obs, timeMs) {
+    let latest = null;
+    (entry.actions || []).forEach((action) => {
+      if (action.relT <= timeMs + 0.0001) {
+        if (
+          !latest ||
+          action.relT > latest.relT ||
+          (action.relT === latest.relT && action.seq > latest.seq)
+        ) {
+          latest = action;
+        }
+      }
+    });
+    if (latest && latest.hasMoves) {
+      const elapsed = Math.max(0, timeMs - latest.relT);
+      const point = sampleMoveAt(latest.moves, elapsed);
+      if (point) {
+        return {
+          point: point,
+          moving: elapsed < latest.moveDurationMs,
+          hasMoves: true,
+          snapshot: false,
+          kind: latest.landing ? latest.landing.kind : "hit",
+        };
+      }
+    }
+    if (obs && obs.landing) {
+      return {
+        point: { x: obs.landing.x, y: obs.landing.y },
+        moving: false,
+        hasMoves: false,
+        snapshot: true,
+        kind: obs.landing.kind,
+      };
+    }
+    return null;
+  }
+
+  function applyPointerFlip(ptr, win) {
+    if (!ptr || !win) return;
+    ptr.classList.remove("flip-x", "flip-y");
+    const frame = win.querySelector(".sample-frame");
+    const tag = ptr.querySelector(".ptr-tag");
+    if (!frame) return;
+    const frameRect = frame.getBoundingClientRect();
+    if (frameRect.width <= 0 || frameRect.height <= 0) return;
+    const ptrRect = ptr.getBoundingClientRect();
+    if (ptrRect.width <= 0 || ptrRect.height <= 0) return;
+    const tagW = tag ? tag.offsetWidth : 36;
+    const tagH = tag ? tag.offsetHeight : 20;
+    const pad = 4;
+    const tipX = ptrRect.left + 2;
+    if (ptrRect.left + 16 + tagW > frameRect.right - pad && tipX + 2 - tagW >= frameRect.left + pad) {
+      ptr.classList.add("flip-x");
+    }
+    if (ptrRect.top + 14 + tagH > frameRect.bottom - pad && ptrRect.top - 4 - tagH >= frameRect.top + pad) {
+      ptr.classList.add("flip-y");
+    }
+  }
+
+  let pointerFlipRaf = 0;
+  let pointerFlipTimer = 0;
+  function refreshSamplePointerFlips() {
+    if (!state.sample || state.mode !== "sample") return;
+    state.sample.cases.forEach((entry) => {
+      const win = document.querySelector('.sample-window[data-case-id="' + entry.caseId + '"]');
+      if (!win) return;
+      const ptr = win.querySelector('[data-landing="' + entry.caseId + '"]');
+      if (!ptr || ptr.hidden) return;
+      applyPointerFlip(ptr, win);
+    });
+  }
+
+  function schedulePointerFlipRefresh() {
+    if (!pointerFlipRaf) {
+      pointerFlipRaf = requestAnimationFrame(() => {
+        pointerFlipRaf = 0;
+        refreshSamplePointerFlips();
+        // One more frame after async image decode/layout settles.
+        pointerFlipRaf = requestAnimationFrame(() => {
+          pointerFlipRaf = 0;
+          refreshSamplePointerFlips();
+        });
+      });
+    }
+    if (!pointerFlipTimer) {
+      pointerFlipTimer = window.setTimeout(() => {
+        pointerFlipTimer = 0;
+        refreshSamplePointerFlips();
+      }, 80);
+    }
+  }
+
+  function positionSamplePointer(ptr, win, viewport, point, pointerState) {
+    ptr.hidden = false;
+    const xPct = (point.x / viewport.width) * 100;
+    const yPct = (point.y / viewport.height) * 100;
+    ptr.style.left = xPct.toFixed(3) + "%";
+    ptr.style.top = yPct.toFixed(3) + "%";
+    ptr.dataset.x = point.x.toFixed(1);
+    ptr.dataset.y = point.y.toFixed(1);
+    ptr.dataset.kind = pointerState.kind || "hit";
+    ptr.dataset.snapshot = pointerState.snapshot ? "1" : "0";
+    ptr.dataset.moving = pointerState.moving ? "1" : "0";
+    applyPointerFlip(ptr, win);
+  }
+
+  function renderWindowObservation(entry, obs, timeMs) {
     if (!state.sample || !obs) return;
     const win = document.querySelector('.sample-window[data-case-id="' + entry.caseId + '"]');
     if (!win) return;
     const url = sampleAssetUrl(obs.screenshot);
     const img = win.querySelector("[data-sample-img]");
-    if (img && url && img.getAttribute("src") !== url) img.src = url;
+    if (img && url) {
+      if (!img.dataset.errorBound) {
+        img.addEventListener("error", onSampleImageError);
+        img.addEventListener("load", () => {
+          refreshSamplePointerFlips();
+          schedulePointerFlipRefresh();
+        });
+        img.dataset.errorBound = "1";
+      }
+      if (img.getAttribute("src") !== url) {
+        img.dataset.samplePath = SAMPLE_SOURCE + "/" + obs.screenshot;
+        img.src = url;
+        schedulePointerFlipRefresh();
+      }
+    }
     const fullLink = win.querySelector("[data-full-link]");
     if (fullLink && url) fullLink.href = url;
+    if (Number.isInteger(obs.step)) win.dataset.step = String(obs.step);
+    else delete win.dataset.step;
+    win.dataset.snapshot = obs.snapshot ? "1" : "0";
     const stepEl = win.querySelector('[data-step-text="' + entry.caseId + '"]');
     if (stepEl) {
-      const parts = [obs.snapshot ? "步骤快照" : "活动画面"];
+      const parts = [obs.hasMoves ? "活动画面" : "步骤快照"];
       if (Number.isInteger(obs.step)) parts.push("第 " + obs.step + " 步");
       if (obs.actionDescription) parts.push(obs.actionDescription);
       stepEl.textContent = parts.join(" · ");
     }
+    const thumb = document.querySelector('[data-thumb-img="' + entry.caseId + '"]');
+    if (thumb && url && thumb.getAttribute("src") !== url) {
+      thumb.dataset.samplePath = SAMPLE_SOURCE + "/" + obs.screenshot;
+      thumb.src = url;
+    }
     const ptr = win.querySelector('[data-landing="' + entry.caseId + '"]');
     if (ptr) {
-      if (obs.landing) {
-        ptr.hidden = false;
+      const pointerState = pointerStateForTime(entry, obs, timeMs);
+      if (pointerState) {
         fillPointer(ptr, entry.slot, entry.name);
-        const xPct = (obs.landing.x / obs.viewport.width) * 100;
-        const yPct = (obs.landing.y / obs.viewport.height) * 100;
-        ptr.style.left = xPct.toFixed(3) + "%";
-        ptr.style.top = yPct.toFixed(3) + "%";
-        ptr.dataset.kind = obs.landing.kind;
-        ptr.dataset.snapshot = obs.snapshot ? "1" : "0";
-        ptr.classList.toggle("flip", xPct > 82);
+        positionSamplePointer(ptr, win, obs.viewport, pointerState.point, pointerState);
       } else {
         ptr.hidden = true;
       }
     }
   }
 
-  function renderSampleStill() {
-    if (!state.sample) return;
-    state.sampleShowingStill = true;
-    state.sampleTime = 0;
-    state.sample.cases.forEach((entry) => renderWindowObservation(entry, entry.showcase));
-    updateScrub(0);
-  }
-
   function renderSampleAt(timeMs) {
-    if (!state.sample) return;
+    if (!state.sample || state.mode !== "sample") return;
     state.sampleShowingStill = false;
     const t = clamp(timeMs, 0, state.sample.durationMs);
     state.sampleTime = t;
+    const heroDemo = $("#hero-demo");
+    if (heroDemo) heroDemo.dataset.sampleTime = String(Math.round(t));
     state.sample.cases.forEach((entry) => {
       const obs = pickObservationAt(entry.observations, t);
-      renderWindowObservation(entry, obs);
+      renderWindowObservation(entry, obs, t);
     });
     updateScrub(t);
+    schedulePointerFlipRefresh();
   }
 
   function updateScrub(timeMs) {
@@ -1415,8 +1663,11 @@
     const title = $("#sample-title");
     if (loading) loading.hidden = !(state.sampleLoading && !state.sample);
     if (error) error.hidden = !state.sampleError;
-    if (title && state.sample) {
-      title.textContent = "样例回放 · " + state.sample.productName + " · 3 个独立浏览器";
+    if (title) {
+      if (state.sample) {
+        title.textContent = "样例回放 · " + state.sample.productName + " · 3 个独立浏览器";
+      }
+      title.hidden = state.mode !== "sample";
     }
     if (quality) {
       const show = state.mode === "sample" && Boolean(state.sample);
@@ -1426,6 +1677,7 @@
     $$(".frame-placeholder").forEach((ph) => {
       if (state.sampleError) ph.textContent = "样例暂不可用";
       else if (state.sampleLoading && !state.sample) ph.textContent = "正在读取样例";
+      else if (state.mode === "demo") ph.textContent = "已预留窗口";
       else ph.textContent = "已预留窗口";
     });
     const scrub = $("#sample-scrub");
@@ -1450,23 +1702,6 @@
 
   function applySampleMedia() {
     if (!state.sample) return;
-    SHOWCASE.forEach((spec) => {
-      const entry = state.sample.cases.find((item) => item.caseId === spec.caseId);
-      if (!entry) return;
-      const url = sampleAssetUrl(entry.showcase.screenshot);
-      const winImg = document.querySelector('.sample-window[data-case-id="' + spec.caseId + '"] [data-sample-img]');
-      if (winImg && url) {
-        winImg.dataset.samplePath = SAMPLE_SOURCE + "/" + entry.showcase.screenshot;
-        winImg.src = url;
-      }
-      const thumb = document.querySelector('[data-thumb-img="' + spec.caseId + '"]');
-      if (thumb && url) {
-        thumb.dataset.samplePath = SAMPLE_SOURCE + "/" + entry.showcase.screenshot;
-        thumb.src = url;
-      }
-      const full = document.querySelector('[data-full-link="' + spec.caseId + '"]');
-      if (full && url) full.href = url;
-    });
     const liveHref = "/live/" + encodeURIComponent(state.sampleRunId) + "?replay=1";
     const reportHref = "/report/" + encodeURIComponent(state.sampleRunId);
     const fullReplay = $("#sample-full-replay-link");
@@ -1541,25 +1776,22 @@
       if (!model) throw new Error("sample frames unavailable");
       state.sample = model;
       state.sampleRunId = runId;
+      const heroDemo = $("#hero-demo");
+      if (heroDemo) heroDemo.dataset.sampleDuration = String(model.durationMs);
       state.sampleLoading = false;
       state.sampleError = false;
       applySampleMedia();
       if (replayStatus) {
         replayStatus.textContent =
-          "固定样例回放 · " + model.productName + " · 已就绪（非实时，只读；文件来自 " + SAMPLE_SOURCE + "）";
+          "固定样例 · " + model.productName + " · 已就绪（非实时，只读；文件来自 " + SAMPLE_SOURCE + "）";
       }
       updateSampleStatusUi();
       if (state.mode === "sample") {
-        renderSampleStill();
+        renderSampleAt(0);
         const shouldAuto =
           state.sampleAutoplayPending && !prefersReducedMotion() && !state.collapsed && !state.demo.skipped;
         state.sampleAutoplayPending = false;
         if (shouldAuto) startSamplePlayback(true);
-      } else {
-        state.sampleShowingStill = true;
-        state.sampleTime = 0;
-        state.sample.cases.forEach((entry) => renderWindowObservation(entry, entry.showcase));
-        updateScrub(0);
       }
       return true;
     } catch (err) {
@@ -1574,7 +1806,7 @@
     if (!state.sample) return;
     stopSampleRaf();
     if (state.mode !== "sample") setModeSample();
-    if (fromStart || state.sampleShowingStill || state.sampleTime >= state.sample.durationMs - 1) {
+    if (fromStart || state.sampleTime >= state.sample.durationMs - 1) {
       state.sampleTime = 0;
     }
     state.sampleShowingStill = false;
@@ -1851,6 +2083,8 @@
       badge.textContent = "设计演示";
       badge.dataset.mode = "demo";
     }
+    const title = $("#sample-title");
+    if (title) title.hidden = true;
     const demoRoot = $("#hero-demo");
     if (demoRoot) demoRoot.dataset.demoState = "running";
     updateSampleStatusUi();
@@ -1860,9 +2094,40 @@
     state.mode = "sample";
     const badge = $("#demo-mode-badge");
     if (badge) badge.hidden = true;
+    const title = $("#sample-title");
+    if (title) {
+      if (state.sample) title.textContent = "样例回放 · " + state.sample.productName + " · 3 个独立浏览器";
+      title.hidden = false;
+    }
     const demoRoot = $("#hero-demo");
     if (demoRoot) demoRoot.dataset.demoState = "sample";
     updateSampleStatusUi();
+  }
+
+  function prepareDemoWindows() {
+    // Replaying the build starts from empty placeholder windows: no sample
+    // frames, landing points, step text or completed feedback may remain.
+    state.sampleTime = 0;
+    state.sampleShowingStill = false;
+    $$(".sample-window").forEach((win) => {
+      win.dataset.built = "false";
+      win.style.transform = "";
+      delete win.dataset.step;
+      delete win.dataset.snapshot;
+      const canvas = win.querySelector(".frame-canvas");
+      if (canvas) canvas.style.clipPath = "inset(0 100% 0 0)";
+      const img = win.querySelector("[data-sample-img]");
+      if (img) img.removeAttribute("src");
+      const ptr = win.querySelector("[data-landing]");
+      if (ptr) {
+        ptr.hidden = true;
+        ptr.classList.remove("flip-x", "flip-y");
+      }
+      const step = win.querySelector(".window-step");
+      if (step) step.textContent = "";
+    });
+    $$("[data-thumb-img]").forEach((img) => img.removeAttribute("src"));
+    updateScrub(0);
   }
 
   function cancelDemo() {
@@ -1878,12 +2143,10 @@
     const els = state.demoEls;
     if (!els) return;
     if (t >= DEMO_SWITCH_MS) {
-      // 2820–3100 ms: demo finished, switch to the fixed sample review.
-      cancelAnimationFrame(state.demo.raf);
-      state.demo.raf = 0;
+      // 2820–3100 ms: design pointers have settled and exited; windows stay
+      // as final placeholder outlines until the 3100 ms handoff.
       els.layer.hidden = true;
       setWindowsBuiltFinal();
-      if (state.mode !== "sample") setModeSample();
       return;
     }
     const geo = state.demo.geo || (state.demo.geo = measureDemoGeometry());
@@ -2133,7 +2396,7 @@
     setWindowsBuiltFinal();
     setModeSample();
     if (state.sample) {
-      renderSampleStill();
+      renderSampleAt(0);
       const shouldPlay =
         autoAdvance && !state.demo.skipped && !state.collapsed && !prefersReducedMotion();
       state.sampleAutoplayPending = shouldPlay;
@@ -2141,10 +2404,10 @@
         state.sampleAutoplayPending = false;
         startSamplePlayback(true);
       }
-    } else if (autoAdvance && !state.demo.skipped && !state.collapsed) {
-      state.sampleAutoplayPending = true;
     } else {
-      state.sampleAutoplayPending = false;
+      state.sampleAutoplayPending = Boolean(
+        autoAdvance && !state.demo.skipped && !state.collapsed && !prefersReducedMotion()
+      );
     }
     updateSampleStatusUi();
   }
@@ -2157,13 +2420,8 @@
     state.demo.elapsed = 0;
     state.demo.geo = null;
     state.sampleAutoplayPending = false;
+    prepareDemoWindows();
     setModeDemo();
-    $$(".sample-window").forEach((win) => {
-      win.dataset.built = "false";
-      win.style.transform = "";
-      const canvas = win.querySelector(".frame-canvas");
-      if (canvas) canvas.style.clipPath = "inset(0 100% 0 0)";
-    });
     if (prefersReducedMotion()) {
       state.demo.skipped = true;
       finishDemo(false);
@@ -2182,21 +2440,14 @@
     if (state.collapsed) return;
     state.collapsed = true;
     state.sampleAutoplayPending = false;
-    if (state.demo.running) {
-      cancelDemo();
-      hideDemoLayer();
-      setModeSample();
-    } else if (state.mode === "demo") {
-      hideDemoLayer();
-      setModeSample();
+    if (state.demo.running || state.mode === "demo") {
+      state.demo.skipped = true;
+      finishDemo(false);
+    } else {
+      if (state.samplePlaying) pauseSamplePlayback();
+      if (state.sample) renderSampleAt(state.sampleTime);
+      updateSampleStatusUi();
     }
-    setWindowsBuiltFinal();
-    if (state.samplePlaying) pauseSamplePlayback();
-    if (state.sample) {
-      if (state.sampleShowingStill) renderSampleStill();
-      else renderSampleAt(state.sampleTime);
-    }
-    updateSampleStatusUi();
     state.scrollControllers.forEach((ctrl) => {
       if (ctrl.running) finishScrollAnimation(ctrl);
     });
@@ -2595,6 +2846,13 @@
   }
 
   function bindEvents() {
+    if (window.ResizeObserver) {
+      const pointerResizeObserver = new ResizeObserver(() => schedulePointerFlipRefresh());
+      $$(".sample-window .frame-canvas, .sample-window .sample-frame").forEach((el) => {
+        pointerResizeObserver.observe(el);
+      });
+      state.pointerResizeObserver = pointerResizeObserver;
+    }
     const form = $("#url-form");
     if (form) {
       form.addEventListener("submit", startTest);
@@ -2666,9 +2924,7 @@
         }
         if (prefersReducedMotion()) {
           stopSamplePlayback();
-          state.sampleShowingStill = true;
-          state.sampleTime = 0;
-          renderSampleStill();
+          renderSampleAt(0);
           return;
         }
         startSamplePlayback(true);
@@ -2681,7 +2937,7 @@
         if (state.samplePlaying) {
           pauseSamplePlayback();
         } else {
-          startSamplePlayback(state.sampleShowingStill || state.sampleTime >= state.sample.durationMs - 1);
+          startSamplePlayback(state.sampleTime >= state.sample.durationMs - 1);
         }
       });
     }
@@ -2691,7 +2947,6 @@
         if (!state.sample) return;
         if (state.samplePlaying) pauseSamplePlayback();
         const ratio = Number(sampleScrub.value) / 1000;
-        state.sampleShowingStill = false;
         renderSampleAt(clamp01(ratio) * state.sample.durationMs);
       };
       sampleScrub.addEventListener("pointerdown", () => {
@@ -2748,8 +3003,10 @@
         $$(".mobile-thumb").forEach((item) => {
           item.setAttribute("aria-selected", item === button ? "true" : "false");
         });
+        schedulePointerFlipRefresh();
       });
     });
+    window.addEventListener("resize", schedulePointerFlipRefresh);
 
     // Decoration yields immediately to user input; never changes values or focus.
     document.addEventListener("focusin", (event) => {

@@ -293,6 +293,22 @@ def render_markdown(report: dict[str, Any]) -> str:
     )
     env_label = "本地测试资料" if environment == "local" else f"环境：{md_text(environment)}"
     add(f"{env_label} · 证据已脱敏 · [读取 JSON](report.json)")
+    runtime = report.get("runtime") if isinstance(report.get("runtime"), dict) else {}
+    executor = str(runtime.get("executor") or "local-chrome").strip()
+    if "cloud" in executor.lower() or "云" in executor:
+        location_label = "隔离云浏览器"
+    else:
+        location_label = "本地隔离 Chrome"
+    raw_model_mode = runtime.get("model_mode")
+    if raw_model_mode == "deepseek":
+        mode_label = "DeepSeek"
+    elif raw_model_mode == "deepseek+jev":
+        mode_label = "DeepSeek + Jev"
+    elif isinstance(raw_model_mode, str) and raw_model_mode.strip():
+        mode_label = md_text(raw_model_mode.strip())
+    else:
+        mode_label = "模型模式未记录"
+    add(f"实际模式与执行位置：{location_label} · {mode_label}")
     add("")
 
     # --- Front-screen summary -------------------------------------------------

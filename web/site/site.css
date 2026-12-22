@@ -798,10 +798,32 @@ body.site-page {
   position: absolute;
   left: 0;
   top: 0;
-  width: 115.942%;
-  transform: translate(-7.5%, -5%);
+  width: 177.778%;
+  transform: translate(-14.453%, -22.875%);
   z-index: 1;
   opacity: 0.15;
+}
+
+/* During the 0–3100 ms design demo the windows are placeholders only:
+   no sample frame, no landing point, no completed "已保存" feedback. */
+.hero-demo[data-demo-state="running"] .frame-canvas,
+.hero-demo[data-demo-state="running"] .frame-full-link,
+.hero-demo[data-demo-state="running"] .sample-pointer,
+.hero-demo[data-demo-state="running"] .window-step {
+  visibility: hidden !important;
+  opacity: 0 !important;
+}
+
+.hero-demo[data-demo-state="running"] .sample-window .frame-placeholder {
+  display: flex;
+}
+
+.hero-demo[data-demo-state="running"] .mobile-thumb img {
+  visibility: hidden;
+}
+
+.hero-demo[data-demo-state="running"] .sample-caption {
+  visibility: hidden;
 }
 
 .sample-window[data-built="true"] .frame-canvas {
@@ -831,9 +853,14 @@ body.site-page {
   overflow: visible;
 }
 
-.sample-pointer.flip .ptr-tag {
+.sample-pointer.flip-x .ptr-tag {
   left: auto;
   right: 16px;
+}
+
+.sample-pointer.flip-y .ptr-tag {
+  top: auto;
+  bottom: 28px;
 }
 
 .frame-canvas img:not([src]),
@@ -1460,7 +1487,8 @@ body.site-page {
   height: auto;
 }
 
-.save-proof figcaption {
+.save-proof-caption {
+  margin: 0;
   padding: 8px 12px;
   font-size: 13px;
   line-height: 18px;
@@ -1918,6 +1946,10 @@ code {
   .sample-frame {
     height: 252px;
   }
+  .frame-canvas {
+    width: 180.282%;
+    transform: translate(-15.625%, -23.125%);
+  }
 }
 
 @media (max-width: 1023px) {
@@ -2128,7 +2160,8 @@ code {
     height: 154px;
   }
   .frame-canvas {
-    transform: translate(-7.5%, -15%);
+    width: 144.796%;
+    transform: translate(-11.719%, -25.625%);
   }
   .window-action {
     padding: 0 10px;
@@ -2208,14 +2241,45 @@ code {
     gap: 16px;
   }
   .evidence-crop {
-    aspect-ratio: 560 / 150;
+    aspect-ratio: 580 / 155;
   }
   .evidence-canvas {
-    width: 228.57%;
-    transform: translate(-34.375%, -18.75%);
+    width: 220.69%;
+    transform: translate(-31.25%, -14.75%);
   }
   .save-proof {
     display: block;
+  }
+  .evidence-figure .save-proof {
+    display: block;
+    margin: 0;
+    max-width: none;
+    border: 0;
+    border-top: 1px solid var(--divider);
+    border-radius: 0;
+  }
+  .issue-row-head {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px 8px;
+  }
+  .issue-row-head .priority-badge {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .issue-row-head .issue-title {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .issue-row-head .issue-toggle {
+    grid-column: 3;
+    grid-row: 1;
+    margin-left: 0;
+  }
+  .issue-row-head .issue-impact {
+    grid-column: 2 / -1;
+    grid-row: 2;
   }
   .issue-detail dl > div {
     grid-template-columns: 1fr;

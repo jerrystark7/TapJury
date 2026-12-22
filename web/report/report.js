@@ -293,9 +293,14 @@
     const quotesA = quoteMatches(sourceA);
     const quotesB = quoteMatches(sourceB);
     const quotePairs = [];
-    for (let i = 0; i < Math.min(quotesA.length, quotesB.length); i += 1) {
-      quotePairs.push([quotesA[i], quotesB[i]]);
-    }
+    // Compare every quoted fragment from frame A against frame B: summaries often
+    // mention several quotes (e.g. both old/new body text and "已保存"), so
+    // index-aligned pairing can match the wrong fragments.
+    quotesA.forEach((quoteA) => {
+      quotesB.forEach((quoteB) => {
+        if (quoteA !== quoteB) quotePairs.push([quoteA, quoteB]);
+      });
+    });
     const quotedBest = bestContrast(quotePairs);
     if (quotedBest) return quotedBest;
     const linesA = sourceA.split(/\n+/).map((line) => line.trim()).filter(Boolean);
@@ -334,6 +339,88 @@
       }
     });
     return events;
+  }
+
+  function traceObservationAt(events, step) {
+    if (!Array.isArray(events)) return null;
+    let found = null;
+    events.forEach((event) => {
+      if (event && event.kind === "observation" && event.step === step) found = event;
+    });
+    return found;
+  }
+
+  function traceStepTime(events, step) {
+    const obs = traceObservationAt(events, step);
+    if (obs && parseIso(obs.ts) !== null) return obs.ts;
+    for (const event of events || []) {
+      if (event && event.step === step && parseIso(event.ts) !== null) return event.ts;
+    }
+    return null;
+  }
+
+  function findTraceCloseStep(events, saveStep, reopenStep) {
+    if (!Array.isArray(events)) return null;
+    if (!Number.isInteger(saveStep) || !Number.isInteger(reopenStep)) return null;
+    const actions = new Map();
+    const observations = new Map();
+    const steps = new Set();
+    events.forEach((event) => {
+      if (!event || !Number.isInteger(event.step)) return;
+      steps.add(event.step);
+      if (event.kind === "action" && event.action && typeof event.action === "object") {
+        actions.set(event.step, event.action);
+      } else if (event.kind === "observation") {
+        observations.set(event.step, event);
+      }
+    });
+    const between = Array.from(steps)
+      .filter((step) => step > saveStep && step < reopenStep)
+      .sort((a, b) => a - b);
+    for (const step of between) {
+      const action = actions.get(step);
+      const obs = observations.get(step);
+      if ((action && action.type === "close_app") || (obs && obs.app_state === "closed")) {
+        return step;
+      }
+    }
+    return null;
+  }
+
+  // Evidence pairs keep the report's evidence ids/paths, but the trace carries
+  // the real observation text and close_app step needed for an accurate diff
+  // and complete 保存 → 关闭 → 重开 timeline.
+  function enrichFramesFromTrace(frames, events, startMs) {
+    if (!frames || !Array.isArray(events) || !events.length) return frames;
+    const saveStep = frames.save && Number.isInteger(frames.save.step) ? frames.save.step : null;
+    const reopenStep = frames.reopen && Number.isInteger(frames.reopen.step) ? frames.reopen.step : null;
+    if (saveStep === null || reopenStep === null) return frames;
+    const saveObs = traceObservationAt(events, saveStep);
+    if (saveObs && typeof saveObs.text === "string" && saveObs.text.trim()) {
+      frames.save.observationText = saveObs.text;
+      if (!frames.save.path && typeof saveObs.screenshot === "string") {
+        frames.save.path = saveObs.screenshot;
+      }
+    }
+    const reopenObs = traceObservationAt(events, reopenStep);
+    if (reopenObs && typeof reopenObs.text === "string" && reopenObs.text.trim()) {
+      frames.reopen.observationText = reopenObs.text;
+      if (!frames.reopen.path && typeof reopenObs.screenshot === "string") {
+        frames.reopen.path = reopenObs.screenshot;
+      }
+    }
+    if (!frames.close) {
+      const closeStep = findTraceCloseStep(events, saveStep, reopenStep);
+      if (closeStep !== null) {
+        const offset = offsetForTimestamp(startMs, traceStepTime(events, closeStep));
+        frames.close = {
+          step: closeStep,
+          offsetSeconds: offset,
+          offsetText: offsetText(offset),
+        };
+      }
+    }
+    return frames;
   }
 
   function traceFramePair(events, caseItem, startMs) {
@@ -481,12 +568,14 @@
     );
     // Prefer the report's own save_feedback / reopen_view evidence pair when it
     // is in forward order; this keeps the page tied to report.json and avoids
-    // guessing. Fall back to the trace only for historical records whose
-    // evidence pair is missing/reversed (e.g. smoke2-buggy).
+    // guessing. The trace is still read (when available) to enrich those frames
+    // with the real observation text and close_app step, and is the fallback
+    // for historical records whose evidence pair is missing/reversed (e.g.
+    // smoke2-buggy).
     let frames = evidenceFramePair(caseItem);
-    if (!frames && caseItem.trace) {
-      let events = [];
-      let startMs = null;
+    let events = [];
+    let startMs = null;
+    if (caseItem.trace) {
       const traceUrl = runFileUrl(caseItem.trace);
       if (traceUrl) {
         try {
@@ -512,6 +601,10 @@
           }
         }
       }
+    }
+    if (frames) {
+      frames = enrichFramesFromTrace(frames, events, startMs);
+    } else if (events.length) {
       frames = traceFramePair(events, caseItem, startMs);
     }
     if (!frames) return null;
@@ -609,6 +702,20 @@
     );
   }
 
+  function hasRuntimeModelRecord(value) {
+    if (!value || typeof value !== "object") return false;
+    if (typeof value.model_mode === "string" && value.model_mode.trim()) return true;
+    const runtime = value.runtime;
+    if (typeof runtime === "string" && /deepseek|jev/i.test(runtime)) return true;
+    if (runtime && typeof runtime === "object") {
+      if (typeof runtime.model_mode === "string" && runtime.model_mode.trim()) return true;
+      if (runtime.jev === true || runtime.jev_enabled === true || runtime.jev_used === true) return true;
+      const mode = runtime.mode || runtime.model_mode;
+      if (typeof mode === "string" && /deepseek|jev/i.test(mode)) return true;
+    }
+    return false;
+  }
+
   function normalizeRuntimeLocation(raw) {
     if (typeof raw !== "string" || !raw.trim()) return null;
     const value = raw.trim();
@@ -701,8 +808,9 @@
     else if (jev) modelLabel = "Jev";
     else if (deepseek) modelLabel = "DeepSeek";
     const locLabel = location || "本地隔离 Chrome";
-    let label = modelLabel ? locLabel + " · " + modelLabel : locLabel;
-    if (!location && !modelLabel && fallbackText) label = fallbackText;
+    // Missing model-mode record is shown as unknown; never inferred from the plan.
+    const modelText = modelLabel || "模型模式未记录";
+    const label = locLabel + " · " + modelText;
     return { label: label, key: runtimeKeyFor(label) };
   }
 
@@ -2410,7 +2518,7 @@
     }
 
     state.report = report;
-    if (!hasRuntimeFields(report) && !hasRuntimeFields(runInfo)) {
+    if (!hasRuntimeModelRecord(report) && !hasRuntimeModelRecord(runInfo)) {
       try {
         const metaResult = await fetchJSON("/runs/" + encoded + "/run.json");
         if (metaResult.response.ok && metaResult.data && typeof metaResult.data === "object") {

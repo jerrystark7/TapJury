@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1162,6 +1163,24 @@ def _build_report_with_literals(run_dir: Path) -> tuple[dict[str, Any], tuple[st
     if retest_of is not None and not isinstance(retest_of, dict):
         retest_of = None
 
+    # Actual runtime facts recorded in run.json (never inferred from the plan).
+    runtime: dict[str, Any] = {}
+    raw_runtime = run_meta.get("runtime")
+    if isinstance(raw_runtime, dict) and isinstance(raw_runtime.get("executor"), str):
+        executor = raw_runtime.get("executor").strip()
+        if executor and re.fullmatch(r"[A-Za-z0-9_.+-]{1,40}", executor):
+            runtime["executor"] = executor
+    if "executor" not in runtime:
+        environment_value = str(product.get("environment") or "local")
+        runtime["executor"] = "local-chrome" if environment_value in ("local", "") else environment_value
+    raw_model_mode = run_meta.get("model_mode")
+    if raw_model_mode is None and isinstance(raw_runtime, dict):
+        raw_model_mode = raw_runtime.get("model_mode")
+    if isinstance(raw_model_mode, str):
+        cleaned_model_mode = raw_model_mode.strip()
+        if cleaned_model_mode and re.fullmatch(r"[A-Za-z0-9_.+-]{1,40}", cleaned_model_mode):
+            runtime["model_mode"] = cleaned_model_mode
+
     report: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "report_id": f"rep-{run_id}",
@@ -1169,6 +1188,7 @@ def _build_report_with_literals(run_dir: Path) -> tuple[dict[str, Any], tuple[st
         "generated_at": utc_now(),
         "retest_of": retest_of,
         "product": product,
+        "runtime": runtime,
         "run": run_out,
         "scope": {
             "must_cases": len(states),

@@ -369,6 +369,17 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
         assert storyboard_copy in js, f"site.js missing storyboard copy {storyboard_copy}"
     for phase_time in ("720", "1040", "1360", "2820"):
         assert phase_time in js
+    # T-037 B2/B3: single nature label during demo, moves-aware playback, label flips.
+    assert 'id="sample-title"' in html and "hidden" in html
+    for token in ("normalizeMoves", "sampleMoveAt", "活动画面", "步骤快照", "prepareDemoWindows"):
+        assert token in js, f"site.js missing T-037 token {token}"
+    for css_token in (
+        '.sample-pointer.flip-x .ptr-tag',
+        '.sample-pointer.flip-y .ptr-tag',
+        '.hero-demo[data-demo-state="running"] .frame-canvas',
+    ):
+        assert css_token in css, f"site.css missing T-037 rule {css_token}"
+    assert "拟使用" in js
     # Sample is strictly the fixed read-only replay snapshot; never the visitor's recent run.
     assert "samples/replay-demo" in html and "samples/replay-demo" in js
     assert 'source === "replay"' in js
@@ -505,6 +516,7 @@ def test_report_page_required_copy_selectors_and_api_paths() -> None:
     assert 'id="report-runtime"' in html
     assert "本地隔离 Chrome" in html and "本地隔离 Chrome" in js
     assert "DeepSeek + Jev" in js and "model_mode" in js and "runtime" in js
+    assert "模型模式未记录" in html and "模型模式未记录" in js
     assert ".report-runtime" in css
     for behaviour in (
         "evidence_before",
