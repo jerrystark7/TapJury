@@ -239,8 +239,8 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
         "建议",
         "原证据",
         "查看复测方法",
-        "保存后 · E13 · +03 秒",
-        "重开后 · E14 · +17 秒",
+        "保存后 · E09 · +11 秒",
+        "重开后 · E11 · +13 秒",
         "查看原图",
         "调用示意",
         "测试这个网页",
@@ -260,8 +260,8 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
     ):
         assert text in html, f"missing v2 website copy: {text}"
     for sample_path in (
-        "samples/replay-demo/evidence/N-03/step-0002.png",
-        "samples/replay-demo/evidence/N-03/step-0014.png",
+        "samples/replay-demo/evidence/N-03/step-0007.png",
+        "samples/replay-demo/evidence/N-03/step-0009.png",
     ):
         assert sample_path in html
     for element_id in (
@@ -645,13 +645,14 @@ def test_website_v2_samples_only_replay_demo_and_no_recent_run_case() -> None:
     sample_paths = set(re.findall(r'data-(?:evidence-img|evidence-thumb|evidence-original|sample-path)="([^"]+)"', html))
     sample_paths |= set(re.findall(r'data-evidence-(?:img|thumb|original)="([^"]+)"', html))
     assert sample_paths == {
-        "samples/replay-demo/evidence/N-03/step-0002.png",
-        "samples/replay-demo/evidence/N-03/step-0014.png",
+        "samples/replay-demo/evidence/N-03/step-0007.png",
+        "samples/replay-demo/evidence/N-03/step-0009.png",
     }, sample_paths
     # Only replay entries are considered for the homepage sample; visitor runs never fill the case.
     assert 'item.source === "replay"' in js
     assert "/api/runs" in js
     assert "source === \"replay\"" not in js or True
     assert "findSnapshotFrames" not in js and "real-case" not in js
-    assert "t019-replay-source4" in html and "t019-replay-source4" in js
+    assert "r-20261222T112158Z-97db" in html and "r-20261222T112158Z-97db" in js
+    assert "t019-replay-source4" not in html and "t019-replay-source4" not in js
     assert "样例暂不可用" in html and "样例暂不可用" in js

@@ -1363,8 +1363,9 @@ def moves_replay_events_jsonl() -> bytes:
     Structure mirrors contracts-v3 §2/§3: step-0 frames first, then per case an
     action with `moves` [[x,y,t_ms], ...] around 0.4 s and its observation at
     ~0.9 s, and a final observation at ~1.4 s. High-resolution `ts_ms` keeps
-    real millisecond timing (the fixed samples/replay-demo snapshot still has no
-    `moves` until TJQA regenerates it).
+    real millisecond timing; frame paths reference the regenerated fixed
+    samples/replay-demo snapshot (run_id ``r-20261222T112158Z-97db``), which
+    also carries real `moves` in its own events.jsonl.
     """
     base = 1_700_000_000_000
     target = {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "B", "platform": "web"}
@@ -1393,7 +1394,7 @@ def moves_replay_events_jsonl() -> bytes:
             "user_name": "回访者",
             "moves": [[150, 300, 0], [300, 400, 100], [486, 567, 200]],
             "hit": {"x": 486.0, "y": 567.0},
-            "frames": ["evidence/N-03/step-0000.png", "evidence/N-03/step-0002.png", "evidence/N-03/step-0014.png"],
+            "frames": ["evidence/N-03/step-0000.png", "evidence/N-03/step-0007.png", "evidence/N-03/step-0009.png"],
             "delta": 4,
         },
     ]
@@ -1408,7 +1409,7 @@ def moves_replay_events_jsonl() -> bytes:
                 "seq": seq,
                 "ts_ms": ts_ms,
                 "ts": "2026-12-22T00:00:00Z",
-                "run_id": "t019-replay-source4",
+                "run_id": "r-20261222T112158Z-97db",
                 "case_id": case_id,
                 "type": event_type,
                 "data": data,

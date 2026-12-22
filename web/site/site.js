@@ -17,7 +17,7 @@
   };
 
   const SAMPLE_SOURCE = "samples/replay-demo";
-  const SAMPLE_RUN_FALLBACK = "t019-replay-source4";
+  const SAMPLE_RUN_FALLBACK = "r-20261222T112158Z-97db";
   const SVG_NS = "http://www.w3.org/2000/svg";
   const DEMO_MS = 3100;
   const DEMO_SWITCH_MS = 2820;
