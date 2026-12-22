@@ -71,20 +71,145 @@ def test_counts_identity_report_id_and_retry_deduplication(tmp_path: Path) -> No
 
 
 def test_platform_support_only_web_tested_and_others_not_verified(tmp_path: Path) -> None:
-    report = build_run_report(
-        make_run(tmp_path, run_id="r-platform", verdicts=[make_verdict("N-01")])
+    plan = three_case_plan()
+    plan["cases"] = [plan["cases"][0]]
+    run_dir = make_run(
+        tmp_path,
+        run_id="r-platform",
+        plan=plan,
+        verdicts=[make_verdict("N-01")],
+        sessions={
+            "N-01": {
+                "user_id": "U1",
+                "steps": [{"step": 0, "offset_s": 0.0, "text": "空列表"}],
+            }
+        },
     )
+    shot = run_dir / "evidence" / "N-01" / "step-0000.png"
+    assert shot.is_file() and shot.stat().st_size > 0
+    report = build_run_report(run_dir)
     assert report["platform_support"] == {
         "web": "tested_in_this_run",
         "desktop": "not_verified",
         "android": "not_verified",
         "ios": "not_verified",
     }
-    md = (tmp_path / "runs" / "r-platform" / "report.md").read_text(encoding="utf-8")
+    md = (run_dir / "report.md").read_text(encoding="utf-8")
     assert "tested_in_this_run" in md
     assert "not_verified" in md
     assert "桌面 / Android / iOS 本轮范围外，均未验证" in md
     assert "Web 结论不扩展至桌面 / Android / iOS" in md
+
+
+def test_platform_web_not_verified_without_real_observation_screenshot(tmp_path: Path) -> None:
+    plan = three_case_plan()
+    plan["cases"] = [plan["cases"][0]]  # N-01 only
+
+    # (a) all BLOCKED / no observation events at all.
+    blocked_run = make_run(
+        tmp_path,
+        run_id="r-web-blocked",
+        plan=plan,
+        verdicts=[
+            make_verdict(
+                "N-01",
+                result="BLOCKED",
+                reason="模型不可用：未配置 LLM",
+                missing=["模型不可用：未配置 LLM"],
+            )
+        ],
+    )
+    blocked_report = build_run_report(blocked_run)
+    assert blocked_report["platform_support"] == {
+        "web": "not_verified",
+        "desktop": "not_verified",
+        "android": "not_verified",
+        "ios": "not_verified",
+    }
+    blocked_md = (blocked_run / "report.md").read_text(encoding="utf-8")
+    assert "Web / 真实 Chrome（web）：not_verified（未验证）" in blocked_md
+    assert "本轮未记录带非空截图的真实 observation 事件，Web 不得宣称已验证。" in blocked_md
+    assert "tested_in_this_run" not in blocked_md
+
+    # (b1) observation event present, but the screenshot file is missing.
+    missing_run = make_run(
+        tmp_path,
+        run_id="r-web-missing-shot",
+        plan=plan,
+        verdicts=[make_verdict("N-01")],
+        sessions={
+            "N-01": {
+                "user_id": "U1",
+                "create_pngs": False,
+                "steps": [{"step": 0, "offset_s": 0.0, "text": "空列表"}],
+            }
+        },
+    )
+    assert not (missing_run / "evidence" / "N-01" / "step-0000.png").exists()
+    assert build_run_report(missing_run)["platform_support"]["web"] == "not_verified"
+
+    # (b2) observation event present, but the screenshot file is 0 bytes.
+    zero_run = make_run(
+        tmp_path,
+        run_id="r-web-zero-shot",
+        plan=plan,
+        verdicts=[make_verdict("N-01")],
+        sessions={
+            "N-01": {
+                "user_id": "U1",
+                "steps": [{"step": 0, "offset_s": 0.0, "text": "空列表"}],
+            }
+        },
+    )
+    zero_shot = zero_run / "evidence" / "N-01" / "step-0000.png"
+    assert zero_shot.is_file() and zero_shot.stat().st_size > 0
+    zero_shot.write_bytes(b"")
+    assert build_run_report(zero_run)["platform_support"]["web"] == "not_verified"
+
+    # (b3) observation event present, but screenshot is null.
+    no_shot_run = make_run(
+        tmp_path,
+        run_id="r-web-no-shot",
+        plan=plan,
+        verdicts=[make_verdict("N-01")],
+        sessions={
+            "N-01": {
+                "user_id": "U1",
+                "steps": [
+                    {
+                        "step": 0,
+                        "offset_s": 0.0,
+                        "screenshot": None,
+                        "text": "空列表",
+                    }
+                ],
+            }
+        },
+    )
+    assert build_run_report(no_shot_run)["platform_support"]["web"] == "not_verified"
+
+    # (c) at least one observation with a non-empty screenshot -> tested_in_this_run.
+    good_run = make_run(
+        tmp_path,
+        run_id="r-web-real-shot",
+        plan=plan,
+        verdicts=[make_verdict("N-01")],
+        sessions={
+            "N-01": {
+                "user_id": "U1",
+                "steps": [{"step": 0, "offset_s": 0.0, "text": "空列表"}],
+            }
+        },
+    )
+    good_shot = good_run / "evidence" / "N-01" / "step-0000.png"
+    assert good_shot.is_file() and good_shot.stat().st_size > 0
+    good_report = build_run_report(good_run)
+    assert good_report["platform_support"] == {
+        "web": "tested_in_this_run",
+        "desktop": "not_verified",
+        "android": "not_verified",
+        "ios": "not_verified",
+    }
 
 
 def test_non_web_platform_is_never_claimed_tested(tmp_path: Path) -> None:

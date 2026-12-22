@@ -238,6 +238,7 @@ def _normalize_result(value: Any) -> str:
 
 @dataclass
 class _Trace:
+    run_dir: Path
     case_id: str
     events: list[dict[str, Any]]
     started_at: datetime | None
@@ -283,6 +284,7 @@ class _Trace:
                     started_at = ts
                     break
         return cls(
+            run_dir=run_dir,
             case_id=case_id,
             events=events,
             started_at=started_at,
@@ -290,6 +292,21 @@ class _Trace:
             actions_by_step=actions_by_step,
             decisions_by_step=decisions_by_step,
         )
+
+    def _valid_screenshot(self, value: Any) -> str | None:
+        """Return a safe relative screenshot path only if the PNG exists non-empty."""
+        rel = _safe_rel_path(value)
+        if rel is None:
+            return None
+        path = _safe_join(self.run_dir, *rel.split("/"))
+        if path is None or not path.is_file():
+            return None
+        try:
+            if path.stat().st_size <= 0:
+                return None
+        except OSError:
+            return None
+        return rel
 
     def screenshot(self, step: int | None) -> str | None:
         if step is None:
@@ -299,7 +316,18 @@ class _Trace:
             return None
         if observation.get("app_state") == "closed":
             return None
-        return _safe_rel_path(observation.get("screenshot"))
+        return self._valid_screenshot(observation.get("screenshot"))
+
+    def has_real_observation(self) -> bool:
+        """True when any trace observation carries a non-empty screenshot file."""
+        for event in self.events:
+            if not isinstance(event, dict) or event.get("kind") != "observation":
+                continue
+            if event.get("app_state") == "closed":
+                continue
+            if self._valid_screenshot(event.get("screenshot")) is not None:
+                return True
+        return False
 
     def screenshot_count(self) -> int:
         return sum(
@@ -1106,14 +1134,16 @@ def _build_report_with_literals(run_dir: Path) -> tuple[dict[str, Any], tuple[st
             }
         )
 
-    # --- Platform support (only tested web is tested_in_this_run)
+    # --- Platform support: web is tested only with a real observation screenshot
     platform_support = {
         "web": "not_verified",
         "desktop": "not_verified",
         "android": "not_verified",
         "ios": "not_verified",
     }
-    if product["platform"] == "web":
+    if product["platform"] == "web" and any(
+        state.trace.has_real_observation() for state in states
+    ):
         platform_support["web"] = "tested_in_this_run"
 
     run_status = str(run_meta.get("status") or "unknown")

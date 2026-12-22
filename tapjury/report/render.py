@@ -687,6 +687,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
     else:
         add("本轮没有可宣称已验证的平台；所有平台均未验证。")
+        if platform == "web":
+            add("本轮未记录带非空截图的真实 observation 事件，Web 不得宣称已验证。")
     add("")
     add("### 会话与轨迹")
     add("")
@@ -858,17 +860,21 @@ def _render_comparison(
             + " · 本轮问题："
             + ("、".join(md_id(i) for i in case_issue_ids) if case_issue_ids else "无")
         )
-        add(
-            "    - 原报告证据："
-            + (
-                "、".join(_evidence_ref(e, evidence_by_id) for e in item.get("evidence_before") or [])
-                if item.get("evidence_before")
-                else "无"
+        before_ids = [str(e) for e in item.get("evidence_before") or []]
+        if before_ids:
+            before_text = (
+                f"原报告 {md_id(orig_run_id)}："
+                + "、".join(md_id(e) for e in before_ids)
             )
-            + " · 本轮证据："
+        else:
+            before_text = "无"
+        add(f"    - 原报告证据：{before_text}")
+        after_ids = [str(e) for e in item.get("evidence_after") or []]
+        add(
+            "    - 本轮证据："
             + (
-                "、".join(_evidence_ref(e, evidence_by_id) for e in item.get("evidence_after") or [])
-                if item.get("evidence_after")
+                "、".join(_evidence_ref(e, evidence_by_id) for e in after_ids)
+                if after_ids
                 else "无"
             )
         )
