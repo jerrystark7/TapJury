@@ -54,9 +54,14 @@ Safety boundary (docs/contracts.md section 15.1)
 Before ``click`` or ``select`` the latest observed target element's ``name``
 and ``value`` are checked with ``tapjury.shared.safety.match_irreversible``
 (plus ``safety.extra_irreversible_patterns`` read from ``<run_dir>/plan.json``
-when present). A match is not executed: ``act`` returns ``ok=False`` with
-``error="safety-blocked: <pattern> in <element name>"`` and a fresh observation
-at the requested step (including its screenshot).
+when present). For ``select`` the chosen option's ``value`` and visible
+``label`` are also checked before selecting (T-009R N-01). For activating
+``press_key`` keys (``Enter``, ``NumpadEnter``, ``Space``) the current
+``document.activeElement``'s accessible name/label and current value are
+checked before the key is sent (T-009R N-02; other keys are unrestricted).
+A match is not executed: ``act`` returns ``ok=False`` with
+``error="safety-blocked: <pattern> in <element name|option label|focused element>"``
+and a fresh observation at the requested step (including its screenshot).
 
 Implementation choice
 ---------------------
@@ -192,6 +197,76 @@ _NODE_JS = r"""
 """
 
 _TWO_FRAMES_JS = "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))"
+
+# Keys that may activate the currently focused control (docs/contracts.md
+# section 15.1 / T-009R N-02). Read-only: describes document.activeElement.
+_FOCUSED_JS = r"""
+() => {
+  const e = document.activeElement;
+  if (!e || e === document.body || e === document.documentElement) return null;
+  const tag = String(e.tagName || '');
+  const type = String(e.type || '').toLowerCase();
+  const clean = v => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  const seen = new Set();
+  const name = (node) => {
+    if (!node || seen.has(node)) return '';
+    seen.add(node);
+    const refs = (node.getAttribute('aria-labelledby') || '').split(/\s+/)
+      .map(id => name(document.getElementById(id))).filter(Boolean).join(' ');
+    if (clean(refs)) return clean(refs);
+    const aria = node.getAttribute('aria-label');
+    if (clean(aria)) return clean(aria);
+    const labels = [...(node.labels || [])].map(l => name(l)).filter(Boolean).join(' ');
+    if (clean(labels)) return clean(labels);
+    if (['button', 'submit', 'reset'].includes(String(node.type || '').toLowerCase()) && clean(node.value)) {
+      return clean(node.value);
+    }
+    const alt = node.getAttribute('alt');
+    if (clean(alt)) return clean(alt);
+    if (node.tagName !== 'INPUT' && node.tagName !== 'TEXTAREA') {
+      const child = [...node.childNodes].map(n => n.nodeType === 3 ? n.textContent :
+        n.nodeType === 1 && n.getAttribute('aria-hidden') !== 'true' ? name(n) : '').join(' ');
+      if (clean(child)) return clean(child);
+    }
+    const title = node.getAttribute('title');
+    if (clean(title)) return clean(title);
+    const placeholder = node.getAttribute('placeholder');
+    if (clean(placeholder)) return clean(placeholder);
+    return '';
+  };
+  let value = '';
+  if (tag === 'INPUT') {
+    if (['checkbox', 'radio'].includes(type)) value = e.checked ? 'checked' : 'unchecked';
+    else if (!['password', 'file'].includes(type)) value = e.value == null ? '' : String(e.value);
+  } else if (tag === 'TEXTAREA' || tag === 'SELECT') {
+    value = e.value == null ? '' : String(e.value);
+  } else if (e.isContentEditable || e.hasAttribute('contenteditable')) {
+    value = String(e.innerText || e.textContent || '').trim().slice(0, 2000);
+  }
+  let role = String(e.getAttribute('role') || '').trim().toLowerCase();
+  if (!role) {
+    if (tag === 'BUTTON' || tag === 'SUMMARY') role = 'button';
+    else if (tag === 'A') role = 'link';
+    else if (tag === 'SELECT') role = 'combobox';
+    else if (tag === 'TEXTAREA' || e.isContentEditable) role = 'textbox';
+    else if (tag === 'INPUT') {
+      if (['checkbox', 'radio'].includes(type)) role = type;
+      else if (['button', 'submit', 'reset', 'image'].includes(type)) role = 'button';
+      else role = 'textbox';
+    } else role = tag.toLowerCase();
+  }
+  const r = e.getBoundingClientRect();
+  return {
+    tag: tag,
+    role: role,
+    name: name(e) || role,
+    value: value,
+    box: {x: r.x, y: r.y, width: r.width, height: r.height},
+  };
+}
+"""
+
+_ACTIVATING_KEYS = frozenset({"Enter", "NumpadEnter", "Space"})
 
 _SNAPSHOT_RETRY_HINTS = (
     "execution context was destroyed",
@@ -809,10 +884,10 @@ class WebSession:
                 meta=self._blocked_meta({"element_box": None}),
             )
         observation_box = self._observation_box(target)
+        extra_patterns = _load_extra_irreversible_patterns(self._run_dir)
         if action.type in ("click", "select"):
             # Runtime irreversible-action guard (docs/contracts.md section 15.1):
             # judged only from the latest real observation of this target.
-            extra_patterns = _load_extra_irreversible_patterns(self._run_dir)
             matched = match_irreversible(
                 element.name,
                 element.value,
@@ -928,6 +1003,22 @@ class WebSession:
                     error=f"invalid option value for {target}: {requested!r}; available: {available}",
                     meta=self._blocked_meta({"element_box": box}),
                 )
+            # N-01: the chosen option's value and visible label are also checked
+            # before selecting, so a harmless-looking select cannot bypass the guard.
+            option_value = str(chosen.get("value") or "")
+            option_label = str(chosen.get("label") or "").strip() or option_value
+            option_match = match_irreversible(
+                option_value,
+                option_label,
+                extra_patterns=extra_patterns,
+            )
+            if option_match is not None:
+                return ActionResult(
+                    ok=False,
+                    observation=self.observe(step),
+                    error=f"safety-blocked: {option_match} in {option_label}",
+                    meta=self._blocked_meta({"element_box": box}),
+                )
             handle_el = None
             try:
                 handle_el = self._node_handle(page, target)
@@ -973,6 +1064,34 @@ class WebSession:
                 meta={},
             )
         key = action.key or ""
+        if key in _ACTIVATING_KEYS:
+            # N-02: activating keys (Enter / NumpadEnter / Space) must not
+            # activate a focused irreversible control (e.g. Tab -> Enter).
+            try:
+                focused = page.evaluate(_FOCUSED_JS)
+            except PlaywrightError as exc:
+                return ActionResult(
+                    ok=False,
+                    observation=self._safe_observe(step),
+                    error=f"press_key safety check failed: {_short(exc)}",
+                    meta=self._blocked_meta({}),
+                )
+            if isinstance(focused, dict):
+                focused_name = str(focused.get("name") or "").strip()
+                focused_value = str(focused.get("value") or "")
+                matched = match_irreversible(
+                    focused_name,
+                    focused_value,
+                    extra_patterns=_load_extra_irreversible_patterns(self._run_dir),
+                )
+                if matched is not None:
+                    label = focused_name or str(focused.get("tag") or "focused element")
+                    return ActionResult(
+                        ok=False,
+                        observation=self.observe(step),
+                        error=f"safety-blocked: {matched} in {label}",
+                        meta=self._blocked_meta({"element_box": _box_dict(focused.get("box"))}),
+                    )
         try:
             nav_before = self._nav_count
             page.keyboard.press(key)

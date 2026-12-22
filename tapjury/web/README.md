@@ -78,9 +78,18 @@
   `safety.extra_irreversible_patterns`，文件缺失、JSON 损坏或结构不符时回退为空
   列表且不崩溃。命中时**不执行 UI 动作**，返回
   `ActionResult(ok=False, error="safety-blocked: <pattern> in <element name>")`，
-  并按普通失败动作规则附带新 step 的观察与截图。`fill` / `press_key` / `wait` /
-  `open_app` / `close_app` / `done` / `blocked` 不在检查范围；普通目标（如
-  “保存草稿”“新建笔记”）不受影响。
+  并按普通失败动作规则附带新 step 的观察与截图。
+  - **N-01（`select` 选项）**：选定 option 后、执行选择前，再对被选 option 的
+    `value` 与可见 `label` 调用 `match_irreversible`（同样传 `extra_patterns`）；
+    命中返回 `safety-blocked: <pattern> in <option label>` + 新观察与截图，不改变
+    select 当前值。
+  - **N-02（`press_key` 激活键）**：`Enter` / `NumpadEnter` / `Space` 发送前，
+    只读检查当前 `document.activeElement` 的无障碍名/标签、当前 value（password /
+    file 不读取 value）与元素框并调用 `match_irreversible`；命中返回
+    `safety-blocked: <pattern> in <focused element>` + 新观察，不发送按键。
+    `Tab`、方向键、`Escape` 等其他按键不受限。
+  - `fill` / `wait` / `open_app` / `close_app` / `done` / `blocked` 不在检查范围；
+    普通目标（如“保存草稿”“新建笔记”“保存草稿副本”）不受影响。
 - **`case_id` 防御校验（§15.2）**：`WebExecutor.start_session` 与
   `WebSession(...)` 使用 `tapjury.shared.models.is_safe_identifier` 校验
   `case_id`；不合法（路径分隔符、`..`、空白、首字符非字母数字、超过 64 字符等）
@@ -129,12 +138,13 @@ uv run pytest tests/web -q                                 # 默认有界面真�
 TAPJURY_HEADLESS=1 uv run pytest tests/web -q              # 真实 Chrome 无头
 ```
 
-- `tests/web/test_web_executor.py`：15 个 `requires_chrome` 实机冒烟驱动真实
+- `tests/web/test_web_executor.py`：17 个 `requires_chrome` 实机冒烟驱动真实
   Chrome 访问本地 fixture 页面（无 Mock/dry-run）——观察文本/元素/截图、点击/
   填写/选择/按键、链接跳转、关闭-重开保留 `localStorage`、seed 流程、过期目标、
   两个并发会话隔离、8000 字截断与 1280x800 视口、停止与非法动作、入口不可达
-  清理、不可逆目标阻断、几何 `viewport`/`hit`/`meta` 真值、越界子资源/链接/
-  重定向拦截与 `allowed_origins` 放行；其余为纯单元测试。
+  清理、不可逆目标阻断（click/select 目标、select 选项 value/label、Enter/
+  NumpadEnter/Space 聚焦危险控件与聚焦值）、几何 `viewport`/`hit`/`meta` 真值、
+  越界子资源/链接/重定向拦截与 `allowed_origins` 放行；其余为纯单元测试。
 - `tests/web/test_live_page.py`：8 个真实 Chrome 实况页测试 + 2 个静态/helper
   单元测试（本地 `live_stub_server.py` 提供脚本化真实事件、SSE、停止端点与
   真实 PNG 截图）：3 人左大右双小布局、5 人平铺/聚焦/总览、手机主窗+缩略条、

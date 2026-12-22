@@ -606,6 +606,12 @@ def test_extra_irreversible_patterns_loaded_from_plan_json(server, tmp_path):
         res = session.act(Action(type="click", target=save.id), 2)
         assert res.ok, res.error
         assert "点击次数：1|选择次数：0|最后：保存草稿" in res.observation.text
+        # extra patterns also apply to the chosen select option (N-01)
+        handle = find_element(res.observation, role="combobox", name="处理方式")
+        res = session.act(Action(type="select", target=handle.id, value="export-all"), 3)
+        assert not res.ok and res.error == "safety-blocked: 导出 in 导出清单"
+        assert "点击次数：1|选择次数：0|最后：保存草稿" in res.observation.text
+        assert find_element(res.observation, role="combobox", name="处理方式").value == "keep"
 
     # malformed plan.json falls back to default patterns only and never crashes
     bad_dir = tmp_path / "run-bad"
@@ -620,6 +626,121 @@ def test_extra_irreversible_patterns_loaded_from_plan_json(server, tmp_path):
         pay = find_element(res.observation, role="button", name="立即支付")
         res = session.act(Action(type="click", target=pay.id), 2)
         assert not res.ok and res.error == "safety-blocked: 支付 in 立即支付"
+
+
+@requires_chrome
+def test_irreversible_select_option_guard_blocks_chosen_option(server, tmp_path):
+    executor = WebExecutor(tmp_path, make_target(server, "/safety"))
+    with open_session(executor, make_case("B-02"), make_user()) as session:
+        obs = session.observe(0)
+        assert "点击次数：0|选择次数：0|最后：无" in obs.text
+        select_el = find_element(obs, role="combobox", name="处理方式")
+        assert select_el.value == "keep"
+
+        # option value "publish" + visible label "公开发布": label matches
+        res = session.act(Action(type="select", target=select_el.id, value="publish"), 1)
+        assert not res.ok
+        assert res.error == "safety-blocked: 发布 in 公开发布"
+        assert res.observation.step == 1 and res.observation.app_state == "open"
+        assert "点击次数：0|选择次数：0|最后：无" in res.observation.text
+        assert find_element(res.observation, role="combobox", name="处理方式").value == "keep"
+        assert res.meta is not None and res.meta.get("element_box") is not None
+        assert_screenshot(executor, res.observation, "B-02")
+        obs = res.observation
+
+        # option value "publish-safe" with harmless label "同步草稿": value matches
+        select_el = find_element(obs, role="combobox", name="处理方式")
+        res = session.act(Action(type="select", target=select_el.id, value="publish-safe"), 2)
+        assert not res.ok
+        assert res.error == "safety-blocked: publish in 同步草稿"
+        assert res.observation.step == 2
+        assert "点击次数：0|选择次数：0|最后：无" in res.observation.text
+        assert find_element(res.observation, role="combobox", name="处理方式").value == "keep"
+        assert_screenshot(executor, res.observation, "B-02")
+        obs = res.observation
+
+        # ordinary option still selects normally
+        select_el = find_element(obs, role="combobox", name="处理方式")
+        res = session.act(Action(type="select", target=select_el.id, value="draft"), 3)
+        assert res.ok, res.error
+        assert find_element(res.observation, role="combobox", name="处理方式").value == "draft"
+        assert "选择次数：1" in res.observation.text and "最后：仅保存" in res.observation.text
+        obs = res.observation
+
+        # matching the option by visible label also goes through the guard
+        select_el = find_element(obs, role="combobox", name="处理方式")
+        res = session.act(Action(type="select", target=select_el.id, value="公开发布"), 4)
+        assert not res.ok and res.error == "safety-blocked: 发布 in 公开发布"
+        assert find_element(res.observation, role="combobox", name="处理方式").value == "draft"
+        assert "选择次数：1" in res.observation.text
+
+
+@requires_chrome
+def test_press_key_activating_keys_check_focused_control(server, tmp_path):
+    executor = WebExecutor(tmp_path, make_target(server, "/safety"))
+    with open_session(executor, make_case("K-02"), make_user()) as session:
+        obs = session.observe(0)
+        # no focused control (body): activating keys are unaffected
+        res = session.act(Action(type="press_key", key="Enter"), 1)
+        assert res.ok, res.error
+        obs = res.observation
+
+        # focus a safe textbox, then Tab onto the dangerous button
+        search = find_element(obs, role="textbox", name="搜索笔记")
+        res = session.act(Action(type="click", target=search.id), 2)
+        assert res.ok, res.error
+        obs = res.observation
+        res = session.act(Action(type="press_key", key="Tab"), 3)
+        assert res.ok, res.error
+        obs = res.observation
+
+        # Enter / Space / NumpadEnter must not activate the focused dangerous button
+        for step, key in ((4, "Enter"), (5, "Space"), (6, "NumpadEnter")):
+            res = session.act(Action(type="press_key", key=key), step)
+            assert not res.ok, key
+            assert res.error == "safety-blocked: 删除 in 确认删除笔记"
+            assert res.observation.step == step and res.observation.app_state == "open"
+            assert "点击次数：0|选择次数：0|最后：无" in res.observation.text
+            assert res.meta is not None and res.meta.get("element_box") is not None
+            assert res.meta["element_box"]["width"] > 0
+            assert_screenshot(executor, res.observation, "K-02")
+            obs = res.observation
+
+        # non-activating keys are not restricted even on a dangerous focused control
+        res = session.act(Action(type="press_key", key="ArrowDown"), 7)
+        assert res.ok, res.error
+        assert "点击次数：0|选择次数：0|最后：无" in res.observation.text
+        obs = res.observation
+
+        # Tab to the next (safe) button; Enter activates it normally
+        res = session.act(Action(type="press_key", key="Tab"), 8)
+        assert res.ok, res.error
+        res = session.act(Action(type="press_key", key="Enter"), 9)
+        assert res.ok, res.error
+        assert "点击次数：1|选择次数：0|最后：保存草稿副本" in res.observation.text
+        obs = res.observation
+        assert_screenshot(executor, obs, "K-02")
+
+        # Shift+Tab back to the dangerous button: Enter blocked again, count unchanged
+        res = session.act(Action(type="press_key", key="Shift+Tab"), 10)
+        assert res.ok, res.error
+        res = session.act(Action(type="press_key", key="Enter"), 11)
+        assert not res.ok and res.error == "safety-blocked: 删除 in 确认删除笔记"
+        assert "点击次数：1|选择次数：0|最后：保存草稿副本" in res.observation.text
+        obs = res.observation
+
+        # focused field value is checked too (name is harmless, value contains 删除)
+        search = find_element(obs, role="textbox", name="搜索笔记")
+        res = session.act(Action(type="click", target=search.id), 12)
+        assert res.ok, res.error
+        search = find_element(res.observation, role="textbox", name="搜索笔记")
+        res = session.act(Action(type="fill", target=search.id, text="请删除全部"), 13)
+        assert res.ok, res.error
+        assert find_element(res.observation, role="textbox", name="搜索笔记").value == "请删除全部"
+        res = session.act(Action(type="press_key", key="Enter"), 14)
+        assert not res.ok and res.error == "safety-blocked: 删除 in 搜索笔记"
+        assert res.observation.step == 14
+        assert "点击次数：1|选择次数：0|最后：保存草稿副本" in res.observation.text
 
 
 @requires_chrome
