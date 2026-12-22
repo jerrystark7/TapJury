@@ -53,11 +53,19 @@
   观察的元素表中，再在页面内重新校验节点仍连接、可见、可用、处于视口内且未被
   遮挡；否则不执行动作，返回 `ok=False`、`error="stale target: …"` 并附新 step
   的观察与截图。
-- `click`：在元素中心派发真实鼠标点击（`page.mouse.click`），支持点击后页面跳转
-  的加载等待。
-- `fill`：真实整体替换 `input` / `textarea` / `contenteditable` 内容并触发 input
-  事件（含空字符串清空）。
-- `select`：按选项 `value` 选择；找不到时回退匹配可见标签文本；禁用选项拒绝。
+- T-023 起，`click`/`fill`/`select` 先按真实当前指针位置用 CDP
+  `Input.dispatchMouseEvent(mouseMoved)` 真实移动到目标中心（`easeInOutCubic`，
+  120–360ms，8–14 段 + 起点共 9–15 个毫秒采样），移动后重新解析并复核可见性/
+  命中测试；hover 造成位移时向新中心真实纠正移动一次，仍移动/被遮挡/消失则
+  `stale target` 不执行。`meta` 增加 `moves: [[x,y,t_ms],…]`，末点严格等于真实
+  `hit`/`focus`；详细数据见 `docs/web/cursor-and-jev.md`。
+- `click`：真实移动并复核后在元素中心派发真实鼠标点击（`page.mouse.click`），
+  支持点击后页面跳转的加载等待；`meta` 含 `hit`/`element_box`/`moves`。
+- `fill`：真实移动并复核后整体替换 `input` / `textarea` / `contenteditable`
+  内容并触发 input 事件（含空字符串清空）；`meta` 含 `focus`/`element_box`/
+  `moves`（无 `hit`）。
+- `select`：先完成选项与安全校验，真实移动并复核后按选项 `value` 选择；找不到时
+  回退匹配可见标签文本；禁用选项拒绝；`meta` 含 `hit`/`element_box`/`moves`。
 - `press_key`：`page.keyboard.press`（如 `Enter`、`Tab`、`Control+A`）。
 - `wait`：短暂等待后观察。`done` / `blocked`：不做 UI 动作，仅观察。
 - `close_app`：关闭应用页面，返回 `closed` 观察（空字段、`screenshot=None`，不写
@@ -171,12 +179,35 @@
   `{"case_id": id|null}`）与证据 `/runs/<id>/<screenshot>`。详见
   `web/live/README.md`。
 
+## Jev Ultrafast 动作模型适配（T-023，`tapjury/web/jev.py`）
+
+- 按上游固定提交 `86e0096bf086cc327dccfc365e6cf06af38ac7e6` 的 TypeSafe
+  System One 协议实现动作选择适配：读 `keys` 仅来自运行时环境
+  `JEV_API_KEY`/`TYPESAFE_API_KEY`、`JEV_ENDPOINT`、`JEV_MODEL`；文字值来自
+  注入的 `text_provider` 或 OpenAI 兼容 `TEXT_MODEL_API_KEY`/`TEXT_MODEL_BASE_URL`/
+  `TEXT_MODEL`/`TEXT_MODEL_REASONING`（默认 DeepSeek 配置）。`validate_choice`、
+  重试（仅 429/529/503，最多 3 次，0.5/1.0s 退避）、错误分类、超时与 3xx 拒绝
+  跟随均与上游对齐。
+- 任何缺失配置/HTTP 错误/超时/非法响应都会抛出 `JevError` 子类，**不回退到其他
+  动作模型、不执行动作**；API Key 不进入 `repr`/错误消息/请求体/决策对象。
+  模型选择映射为本地 `Action`（`click/fill/select/wait/done/blocked`），由
+  `WebSession.act` 在本会话真实 Chrome 中复验命中并执行。`select` 选项需调用方
+  提供已观察的 `options` 映射。
+- 真实 Jev 调用测试默认 skip（`真实调用未实测，缺凭据`）；仅当
+  `TAPJURY_LIVE_TESTS=1` 且设置 `JEV_API_KEY` 时运行。完整核对结论、实测数据与
+  残余边界见 `docs/web/cursor-and-jev.md`。
+
 ## 验证
 
 ```bash
 uv run pytest tests/web -q                                 # 默认有界面真实 Chrome
 TAPJURY_HEADLESS=1 uv run pytest tests/web -q              # 真实 Chrome 无头
 ```
+
+T-023 新增测试：`tests/web/test_jev.py`（HTTP stub 单测 + 真实 Chrome 判定执行
+集成 + 可选真实 Jev skip）、`tests/web/test_three_user_motion.py`（三用户并发真实
+移动/活动帧/空闲不抓帧实测）、`tests/web/test_web_executor.py` 真实指针移动与
+hover 复核、`tests/web/test_live_page.py` 毫秒采样播放与旧事件兼容。
 
 - `tests/web/test_web_executor.py`：21 个 `requires_chrome` 实机冒烟驱动真实
   Chrome 访问本地 fixture 页面（无 Mock/dry-run）——观察文本/元素/截图、点击/

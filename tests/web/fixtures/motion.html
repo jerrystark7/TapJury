@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>指针移动样例</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  #move-btn { position: absolute; left: 120px; top: 120px; width: 140px; height: 44px; padding: 0; border: 0; }
+  #move-input { position: absolute; left: 120px; top: 220px; width: 200px; height: 36px; padding: 0; border: 0; }
+  #move-select { position: absolute; left: 120px; top: 300px; width: 160px; height: 32px; padding: 0; border: 0; appearance: none; -webkit-appearance: none; }
+  #hover-btn { position: absolute; left: 520px; top: 120px; width: 140px; height: 44px; padding: 0; border: 0; }
+  #hover-btn.shifted { left: 600px; top: 180px; }
+  #cover-btn { position: absolute; left: 520px; top: 300px; width: 140px; height: 44px; padding: 0; border: 0; }
+  #cover { position: absolute; left: 520px; top: 300px; width: 140px; height: 44px; display: none; }
+  #cover.show { display: block; }
+  #vanish-btn { position: absolute; left: 820px; top: 120px; width: 140px; height: 44px; padding: 0; border: 0; }
+  #status { position: absolute; left: 120px; top: 420px; }
+</style>
+</head>
+<body>
+  <button id="move-btn" type="button">移动点击</button>
+  <input id="move-input" aria-label="移动输入">
+  <select id="move-select" aria-label="移动选择">
+    <option value="one">选项一</option>
+    <option value="two">选项二</option>
+  </select>
+  <button id="hover-btn" type="button">悬停位移按钮</button>
+  <button id="cover-btn" type="button">悬停遮挡按钮</button>
+  <div id="cover" aria-label="遮挡层"></div>
+  <button id="vanish-btn" type="button">悬停消失按钮</button>
+  <div id="status">鼠标事件：0|最后：0,0|点击：无|输入：无|选择：one</div>
+  <script>
+    const status = document.getElementById('status');
+    let moves = 0;
+    let lastX = 0;
+    let lastY = 0;
+    let clicked = '无';
+    let filled = '无';
+    let selected = 'one';
+    function render() {
+      status.textContent = '鼠标事件：' + moves + '|最后：' + lastX + ',' + lastY +
+        '|点击：' + clicked + '|输入：' + filled + '|选择：' + selected;
+    }
+    document.addEventListener('mousemove', (ev) => {
+      moves += 1;
+      lastX = Math.round(ev.clientX);
+      lastY = Math.round(ev.clientY);
+      render();
+    });
+    document.getElementById('move-btn').addEventListener('click', () => {
+      clicked = '移动点击';
+      render();
+    });
+    const input = document.getElementById('move-input');
+    input.addEventListener('input', () => {
+      filled = input.value;
+      render();
+    });
+    const sel = document.getElementById('move-select');
+    sel.addEventListener('change', () => {
+      selected = sel.value;
+      render();
+    });
+    const hover = document.getElementById('hover-btn');
+    hover.addEventListener('mouseenter', () => {
+      if (!hover.dataset.shifted) {
+        hover.dataset.shifted = '1';
+        hover.classList.add('shifted');
+      }
+    });
+    let hoverClicks = 0;
+    hover.addEventListener('click', () => {
+      hoverClicks += 1;
+      clicked = '悬停位移按钮:' + hoverClicks;
+      render();
+    });
+    const cover = document.getElementById('cover');
+    const coverBtn = document.getElementById('cover-btn');
+    coverBtn.addEventListener('mouseenter', () => {
+      cover.classList.add('show');
+    });
+    let coverClicks = 0;
+    coverBtn.addEventListener('click', () => {
+      coverClicks += 1;
+      clicked = '悬停遮挡按钮:' + coverClicks;
+      render();
+    });
+    cover.addEventListener('click', () => {
+      clicked = '遮挡层';
+      render();
+    });
+    const vanish = document.getElementById('vanish-btn');
+    vanish.addEventListener('mouseenter', () => {
+      vanish.remove();
+    });
+    vanish.addEventListener('click', () => {
+      clicked = '悬停消失按钮';
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>

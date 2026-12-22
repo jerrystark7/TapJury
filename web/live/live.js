@@ -179,7 +179,7 @@
       verdict: null,
       result: null,
       lastUpdateTs: null,
-      visual: { cursor: null, focus: null, scroll: null, pageKey: null },
+      visual: { cursor: null, focus: null, scroll: null, pageKey: null, moveToken: 0 },
     };
   }
 
@@ -194,6 +194,9 @@
       grid.textContent = '';
       grid.classList.remove('is-focused');
       grid.dataset.layout = '0';
+    }
+    for (const c of S.cases.values()) {
+      if (c && c.visual) c.visual.moveToken = (c.visual.moveToken || 0) + 1;
     }
     S.users = new Map();
     S.userOrder = [];
@@ -347,6 +350,7 @@
     c.lastUpdateTs = ev.ts || c.lastUpdateTs;
     const key = `${obs.app_state}|${obs.url}|${obs.viewport ? `${obs.viewport.width}x${obs.viewport.height}` : 'no-vp'}|${obs.screenshot ? 'frame' : 'noframe'}`;
     if (c.visual.pageKey !== key) {
+      c.visual.moveToken = (c.visual.moveToken || 0) + 1;
       c.visual.cursor = null;
       c.visual.focus = null;
       c.visual.scroll = null;
@@ -372,6 +376,79 @@
     if (type === 'close_app') return '关闭应用';
     if (type === 'open_app') return '重新打开应用';
     return type || '动作';
+  }
+
+  function normalizeMoves(raw) {
+    if (!Array.isArray(raw)) return [];
+    const moves = [];
+    let lastT = -1;
+    for (const item of raw) {
+      if (!Array.isArray(item) || item.length < 3) continue;
+      const x = Number(item[0]);
+      const y = Number(item[1]);
+      const t = Number(item[2]);
+      if (![x, y, t].every(Number.isFinite)) continue;
+      const tInt = Math.max(lastT, Math.round(t));
+      lastT = tInt;
+      moves.push({ x, y, t: tInt });
+    }
+    return moves;
+  }
+
+  function sampleMoveAt(samples, elapsedMs) {
+    if (!samples.length) return null;
+    if (elapsedMs <= samples[0].t) return samples[0];
+    for (let i = 1; i < samples.length; i += 1) {
+      const a = samples[i - 1];
+      const b = samples[i];
+      if (elapsedMs <= b.t) {
+        const span = b.t - a.t;
+        if (span <= 0) return b;
+        const frac = (elapsedMs - a.t) / span;
+        return { x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac };
+      }
+    }
+    return samples[samples.length - 1];
+  }
+
+  function startMoveAnimation(caseId, samples, finalPoint, onDone) {
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    c.visual.moveToken = (c.visual.moveToken || 0) + 1;
+    const token = c.visual.moveToken;
+    const finish = () => {
+      if ((c.visual.moveToken || 0) !== token) return;
+      c.visual.cursor = { x: finalPoint.x, y: finalPoint.y, ts: '' };
+      renderWindow(caseId);
+      if (onDone) onDone();
+    };
+    if (isReducedMotion() || samples.length < 2) {
+      finish();
+      return;
+    }
+    const duration = samples[samples.length - 1].t - samples[0].t;
+    if (duration <= 0) {
+      finish();
+      return;
+    }
+    const startPerf = performance.now();
+    c.visual.cursor = { x: samples[0].x, y: samples[0].y, ts: '' };
+    renderWindow(caseId);
+    const frame = (now) => {
+      if ((c.visual.moveToken || 0) !== token) return;
+      const elapsed = now - startPerf;
+      if (elapsed >= duration) {
+        finish();
+        return;
+      }
+      const point = sampleMoveAt(samples, samples[0].t + elapsed);
+      if (point) {
+        c.visual.cursor = { x: point.x, y: point.y, ts: '' };
+        renderWindow(caseId);
+      }
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
   }
 
   function spawnRipple(caseId, point) {
@@ -430,6 +507,7 @@
       focus: validPoint(d.focus),
       scroll: validPoint(d.scroll),
       element_box: validBox(d.element_box),
+      moves: normalizeMoves(d.moves),
       blocked_requests: Array.isArray(d.blocked_requests) ? d.blocked_requests.map(String) : [],
     };
     c.lastAction = {
@@ -453,18 +531,26 @@
     const obs = c.obs;
     const vp = obs && obs.viewport;
     const frameReady = !!(obs && obs.app_state === 'open' && obs.screenshot && vp && vp.width > 0 && vp.height > 0);
+    // Any new action cancels an in-flight pointer animation for this window.
+    c.visual.moveToken = (c.visual.moveToken || 0) + 1;
     if (!frameReady) return;
     const reduced = isReducedMotion();
-    if (data.hit) {
-      const prev = c.visual.cursor;
-      let interp = false;
-      if (animate && !reduced && prev) {
-        const dt = parseTs(ev.ts) - parseTs(prev.ts);
-        const dist = Math.hypot(data.hit.x - prev.x, data.hit.y - prev.y);
-        if (Number.isFinite(dt) && dt >= 0 && dt <= 120 && dist <= 32) interp = true;
+    const moves = data.moves || [];
+    const finalPoint = data.hit || data.focus || (moves.length ? moves[moves.length - 1] : null);
+    if (moves.length >= 2 && animate && !reduced && finalPoint) {
+      // New real-pointer events: play the sampled path by its millisecond timestamps.
+      startMoveAnimation(caseId, moves, finalPoint, () => {
+        if ((data.type === 'click' || data.type === 'select') && data.hit) {
+          spawnRipple(caseId, data.hit);
+        }
+      });
+    } else if (finalPoint && (moves.length || data.hit)) {
+      // Fold/seek/reduced-motion or old events without moves: place the pointer
+      // only at the real landing point; never fabricate intermediate samples.
+      c.visual.cursor = { x: finalPoint.x, y: finalPoint.y, ts: ev.ts || '' };
+      if (animate && (data.type === 'click' || data.type === 'select') && data.hit) {
+        spawnRipple(caseId, data.hit);
       }
-      c.visual.cursor = { x: data.hit.x, y: data.hit.y, ts: ev.ts || '', interp };
-      if (animate && (data.type === 'click' || data.type === 'select')) spawnRipple(caseId, data.hit);
     }
     if (data.scroll) {
       c.visual.scroll = { x: data.scroll.x, y: data.scroll.y, ts: ev.ts || '' };
@@ -811,13 +897,12 @@
     if (canOverlay && vis && vis.cursor) {
       cursorEl.hidden = false;
       const pos = pct(vis.cursor, vp);
-      cursorEl.style.transition = vis.cursor.interp ? 'left 80ms linear, top 80ms linear' : 'none';
+      cursorEl.style.transition = 'none';
       cursorEl.style.left = pos.left;
       cursorEl.style.top = pos.top;
       cursorEl.classList.toggle('tag-left', vis.cursor.x > vp.width * 0.78);
       cursorEl.classList.toggle('tag-above', vis.cursor.y > vp.height * 0.82);
       cursorEl.querySelector('.cursor-tag').textContent = parts.short;
-      vis.cursor.interp = false;
     } else {
       cursorEl.hidden = true;
     }

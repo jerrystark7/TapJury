@@ -197,6 +197,9 @@ def test_live_page_static_assets_are_self_contained_unit():
     assert "replay=1" in js or "get('replay')" in js
     assert "source === 'replay'" in js
     assert "Math.random" not in js
+    # v2 real moves playback replaces the old <=120ms / <=32px heuristic
+    assert "dist <= 32" not in js and "dt <= 120" not in js
+    assert "normalizeMoves" in js and "data.moves" in js and "startMoveAnimation" in js
     assert "回放" in js and "该运行没有实时事件记录（步骤快照）" in js
     assert "返回实时" in js
     assert "已请求停止" in js and "停止请求未送达，请重试" in js
@@ -797,6 +800,112 @@ def test_live_page_old_run_without_live_events_shows_snapshot_notice(browser):
             # no synthetic cursors or windows are fabricated for old runs
             assert page.locator(".cursor").count() == 0
             assert srv.state.sse_sinces == []
+            assert errors == [], f"page errors: {errors}"
+
+
+# ------------------------------------------------------- v2 real moves playback
+
+
+@requires_chrome
+def test_live_page_plays_real_millisecond_moves_and_old_events_static(browser):
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        events: list[dict[str, Any]] = []
+        seq = 0
+
+        def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+            nonlocal seq
+            seq += 1
+            events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+        add("run_started", {
+            "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+            "users": [{"user_id": "U1", "name": "小禾·新手", "color_index": 0}],
+            "cases": [{"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建笔记", "priority": "P1", "scope": "must", "goal": "创建一条笔记"}],
+            "must_total": 1, "explore_total": 0,
+        })
+        add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建一条笔记", "priority": "P1", "title": "创建笔记"}, "A-01")
+        add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01")
+        add("observation", _obs_data(0, "A-01"), "A-01")
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(1)
+            cursor = page.locator('.window[data-case-id="A-01"] .cursor')
+            fit = _bbox(page.locator('.window[data-case-id="A-01"] .frame-fit'))
+
+            # Old event without `moves`: only the static real landing marker (no fabricated path).
+            srv.state.push(make_event(101, "action", {
+                "step": 1, "type": "click", "ok": True, "error": None, "description": "点击「旧样式」",
+                "target": {"id": "e1", "role": "button", "name": "旧样式"},
+                "hit": {"x": 500, "y": 300}, "focus": None, "scroll": None,
+                "element_box": {"x": 460, "y": 280, "width": 80, "height": 40},
+            }, case_id="A-01", ts=iso_at(60), run_id=RUN_ID))
+            expect(cursor).to_be_visible()
+            cbox = _bbox(cursor)
+            ex, ey = _mapped(fit, (1280, 800), (500, 300))
+            _assert_close(cbox["x"], ex)
+            _assert_close(cbox["y"], ey)
+            ripple = page.locator('.window[data-case-id="A-01"] .ripple')
+            expect(ripple).to_have_count(1)
+            expect(ripple).to_have_count(0, timeout=3000)
+
+            # Install a rAF sampler to observe the cursor during a moves-driven action.
+            page.evaluate("""() => {
+                window.__cursorSamples = [];
+                const t0 = performance.now();
+                const loop = () => {
+                    const win = document.querySelector('.window[data-case-id="A-01"]');
+                    const cur = win && win.querySelector('.cursor');
+                    const frame = win && win.querySelector('.frame-fit');
+                    if (cur && frame && !cur.hidden) {
+                        const c = cur.getBoundingClientRect(), f = frame.getBoundingClientRect();
+                        if (f.width > 0 && f.height > 0) {
+                            window.__cursorSamples.push([
+                                (c.left - f.left) / f.width,
+                                (c.top - f.top) / f.height,
+                                performance.now() - t0,
+                            ]);
+                        }
+                    }
+                    if (performance.now() - t0 < 1200) requestAnimationFrame(loop);
+                };
+                requestAnimationFrame(loop);
+            }""")
+            moves = [[500, 300, 0], [560, 340, 60], [640, 380, 120], [700, 450, 180]]
+            srv.state.push(make_event(102, "action", {
+                "step": 2, "type": "click", "ok": True, "error": None, "description": "点击「移动」",
+                "target": {"id": "e1", "role": "button", "name": "移动"},
+                "hit": {"x": 700, "y": 450}, "focus": None, "scroll": None,
+                "element_box": {"x": 650, "y": 420, "width": 100, "height": 60},
+                "moves": moves,
+            }, case_id="A-01", ts=iso_at(61), run_id=RUN_ID))
+            expect(cursor).to_be_visible()
+            expect(ripple).to_have_count(1)  # ripple appears at real hit after the move finishes
+            page.wait_for_timeout(350)
+            samples = page.evaluate("() => window.__cursorSamples || []")
+            xs = [s[0] for s in samples if isinstance(s, list) and len(s) >= 3]
+            between = [x for x in xs if (500 / 1280 + 0.01) < x < (700 / 1280 - 0.01)]
+            assert len({round(x, 3) for x in between}) >= 2, f"no interpolated path samples: {xs}"
+            cbox = _bbox(cursor)
+            ex, ey = _mapped(fit, (1280, 800), (700, 450))
+            _assert_close(cbox["x"], ex, 2.5)
+            _assert_close(cbox["y"], ey, 2.5)
+
+            # Fill with moves: pointer travels to the field center; focus frame appears.
+            srv.state.push(make_event(103, "action", {
+                "step": 3, "type": "fill", "ok": True, "error": None, "description": "在「正文」输入：x",
+                "target": {"id": "e2", "role": "textbox", "name": "正文"},
+                "hit": None, "focus": {"x": 320, "y": 240}, "scroll": None,
+                "element_box": {"x": 200, "y": 200, "width": 240, "height": 80},
+                "moves": [[700, 450, 0], [600, 400, 50], [320, 240, 130]],
+            }, case_id="A-01", ts=iso_at(62), run_id=RUN_ID))
+            expect(page.locator('.window[data-case-id="A-01"] .focus-box')).to_be_visible()
+            page.wait_for_timeout(260)
+            cbox = _bbox(cursor)
+            ex, ey = _mapped(fit, (1280, 800), (320, 240))
+            _assert_close(cbox["x"], ex, 2.5)
+            _assert_close(cbox["y"], ey, 2.5)
             assert errors == [], f"page errors: {errors}"
 
 
