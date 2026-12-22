@@ -67,17 +67,26 @@
   // keep the original name as the role. Unknown ids use the original name as
   // the short name with no role (same as tapjury/report/identity.py and
   // web/report/report.js), so a single-token name is never shown twice.
+  function brandShortName(userId) {
+    const uid = String(userId || '').trim();
+    if (!uid) return '';
+    const upper = uid.toUpperCase();
+    if (Object.prototype.hasOwnProperty.call(BRAND_SHORT_NAMES, uid)) return BRAND_SHORT_NAMES[uid];
+    if (Object.prototype.hasOwnProperty.call(BRAND_SHORT_NAMES, upper)) return BRAND_SHORT_NAMES[upper];
+    return '';
+  }
+
   function resolveIdentity(userId, rawName) {
     const uid = String(userId || '').trim();
     const raw = String(rawName || '').trim();
     if (raw) {
       const parts = splitName(raw);
       if (parts.role && parts.short) return { short: parts.short, role: parts.role };
-      const mapped = BRAND_SHORT_NAMES[uid] || BRAND_SHORT_NAMES[uid.toUpperCase()];
+      const mapped = brandShortName(uid);
       if (mapped) return { short: mapped, role: raw };
       return { short: raw, role: '' };
     }
-    const mapped = BRAND_SHORT_NAMES[uid] || BRAND_SHORT_NAMES[uid.toUpperCase()] || uid;
+    const mapped = brandShortName(uid) || uid;
     return { short: mapped, role: '' };
   }
 
@@ -166,6 +175,8 @@
     lastSeq: 0,
     seenSeqs: new Set(),
     events: [],
+    hasFrames: false,
+    replayHasFrames: false,
     stream: 'init',
     lastEventTs: null,
     reportAvailable: false,
@@ -212,6 +223,12 @@
       pendingObs: null,
       pendingFrame: null,
       frameToken: 0,
+      view: null,
+      frame: null,
+      frameCount: 0,
+      lastFrameSeq: null,
+      activityToken: 0,
+      lastHit: null,
       ripplesShown: new Set(),
       visual: { cursor: null, focus: null, scroll: null, pageKey: null, moveToken: 0 },
     };
@@ -246,6 +263,7 @@
     S.zoomedCaseId = null;
     S.events = [];
     S.lastEventTs = null;
+    S.hasFrames = false;
     S.stopRequested = new Set();
     S.stopRequestedAll = false;
     stripEls.clear();
@@ -367,6 +385,45 @@
     return `/runs/${encodeURIComponent(S.runId)}/${rel}`;
   }
 
+  const DEFAULT_FRAME_VIEWPORT = { width: 1280, height: 800 };
+
+  // Safe relative run-file path for real activity frames (no absolute path,
+  // scheme, backslash, empty segment or ".." traversal).
+  function safeRelPath(raw) {
+    const text = String(raw || '').trim();
+    if (!text || text.startsWith('/') || text.includes('\\')) return '';
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(text)) return '';
+    const parts = text.split('/');
+    if (!parts.length || parts.some((p) => !p || p === '.' || p === '..')) return '';
+    return parts.join('/');
+  }
+
+  function activityFrameLoc(d) {
+    const path = safeRelPath(d && d.path);
+    if (!path) return null;
+    const rel = path.split('/').map(encodeURIComponent).join('/');
+    return { path, src: `/runs/${encodeURIComponent(S.runId)}/${rel}` };
+  }
+
+  function viewViewport(c) {
+    if (!c) return null;
+    if (c.view && c.view.viewport) return c.view.viewport;
+    if (c.obs && c.obs.viewport) return c.obs.viewport;
+    if (c.view && c.view.kind === 'frame') return DEFAULT_FRAME_VIEWPORT;
+    return null;
+  }
+
+  function hasReadyFrame(c) {
+    if (!c) return false;
+    const v = c.view;
+    if (v) {
+      const vp = viewViewport(c);
+      return !!(v.app_state === 'open' && v.src && vp && vp.width > 0 && vp.height > 0);
+    }
+    const obs = c.obs;
+    return !!(obs && obs.app_state === 'open' && obs.screenshot && obs.viewport && obs.viewport.width > 0 && obs.viewport.height > 0);
+  }
+
   function clearOverlayDom(caseId) {
     const c = S.cases.get(caseId);
     if (!c) return;
@@ -379,8 +436,10 @@
   function normalizeObservation(d, ev, fallbackStep) {
     const hasStep = d && d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step));
     const step = hasStep ? Number(d.step) : fallbackStep;
+    const seq = Number.isFinite(Number(ev && ev.seq)) ? Number(ev.seq) : null;
     return {
       step,
+      seq,
       app_state: String((d && d.app_state) || 'open'),
       url: String((d && d.url) || ''),
       title: String((d && d.title) || ''),
@@ -435,6 +494,20 @@
       c.imgState = { src: newSrc, status: 'loaded' };
     } else if (c.imgState && c.imgState.src !== newSrc) {
       c.imgState = null;
+    }
+    // Newest event wins: a newer activity frame already on screen must not be
+    // rolled back by an older observation snapshot.
+    const displaySeq = c.view ? c.view.seq : null;
+    if (displaySeq === null || obs.seq === null || obs.seq >= displaySeq) {
+      c.view = {
+        kind: 'obs',
+        src: newSrc,
+        app_state: obs.app_state,
+        seq: obs.seq,
+        step: obs.step,
+        viewport: obs.viewport,
+        capturedMs: null,
+      };
     }
   }
 
@@ -532,6 +605,128 @@
     queueObservationDisplay(caseId, obs, ev.ts || '', { animate });
   }
 
+  function normalizeFrameEvent(d, ev) {
+    let capturedMs = Number(d && d.ts_ms);
+    if (!Number.isFinite(capturedMs)) {
+      const evMs = Number(ev && ev.ts_ms);
+      if (Number.isFinite(evMs)) capturedMs = evMs;
+      else {
+        const parsed = parseTs(ev && ev.ts);
+        capturedMs = Number.isFinite(parsed) ? parsed : Date.now();
+      }
+    }
+    const hasStep = d && d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step));
+    return {
+      capturedMs: Math.round(capturedMs),
+      seq: ev && ev.seq !== undefined && Number.isFinite(Number(ev.seq)) ? Number(ev.seq) : null,
+      step: hasStep ? Number(d.step) : null,
+      seqInCase: d && d.seq_in_case !== undefined && Number.isFinite(Number(d.seq_in_case))
+        ? Number(d.seq_in_case)
+        : null,
+      evTs: (ev && ev.ts) || '',
+    };
+  }
+
+  function frameIsStale(c, info) {
+    if (!c || !info) return true;
+    if (info.seq !== null) {
+      if (c.lastFrameSeq !== null && info.seq <= c.lastFrameSeq) return true;
+      if (c.view && c.view.seq !== null && info.seq < c.view.seq) return true;
+    }
+    if (c.frame) {
+      // Ignore out-of-order frames by capture timestamp: an older capture must
+      // never roll the window picture back.
+      if (info.capturedMs <= c.frame.capturedMs) return true;
+    }
+    return false;
+  }
+
+  function commitFrameDisplay(caseId, info, loc, ev, opts = {}) {
+    const c = S.cases.get(caseId);
+    if (!c || frameIsStale(c, info)) return;
+    const nowMs = Date.now();
+    const prevFrame = c.frame;
+    const intervalMs = prevFrame ? Math.max(0, info.capturedMs - prevFrame.capturedMs) : 0;
+    const latencyMs = Math.max(0, nowMs - info.capturedMs);
+    const index = (c.frameCount || 0) + 1;
+    const frame = {
+      index,
+      path: loc.path,
+      src: loc.src,
+      seq: info.seq,
+      seqInCase: info.seqInCase,
+      capturedMs: info.capturedMs,
+      displayAtMs: nowMs,
+      intervalMs,
+      latencyMs,
+      ts: info.evTs || (Number.isFinite(info.capturedMs) ? new Date(info.capturedMs).toISOString() : ''),
+      step: info.step !== null ? info.step : null,
+    };
+    c.frameCount = index;
+    c.frame = frame;
+    if (info.seq !== null) c.lastFrameSeq = info.seq;
+    if (info.step !== null) c.step = Math.max(c.step, info.step);
+    const vp = viewViewport(c) || DEFAULT_FRAME_VIEWPORT;
+    c.view = {
+      kind: 'frame',
+      src: loc.src,
+      app_state: 'open',
+      seq: info.seq,
+      step: info.step !== null ? info.step : c.step,
+      viewport: vp,
+      capturedMs: info.capturedMs,
+      frame,
+    };
+    c.lastUpdateTs = info.evTs || (Number.isFinite(info.capturedMs) ? new Date(info.capturedMs).toISOString() : c.lastUpdateTs);
+    if (opts.preloaded === 'error') {
+      c.imgState = { src: loc.src, status: 'error' };
+    } else if (opts.preloaded === 'loaded') {
+      c.imgState = { src: loc.src, status: 'loaded' };
+    } else if (c.imgState && c.imgState.src !== loc.src) {
+      c.imgState = null;
+    }
+    // An observation preload that finishes later must not roll back a newer frame.
+    if (c.pendingFrame && c.pendingFrame.obs && info.seq !== null && c.pendingFrame.obs.seq !== null &&
+        c.pendingFrame.obs.seq < info.seq) {
+      c.frameToken = ++preloadSeq;
+      c.pendingFrame = null;
+    }
+    renderAll();
+  }
+
+  function finishFramePreload(caseId, token, info, loc, ev) {
+    const c = S.cases.get(caseId);
+    if (!c || c.activityToken !== token) return;
+    commitFrameDisplay(caseId, info, loc, ev, { preloaded: 'loaded' });
+  }
+
+  // Real browser activity frames (contracts-v3 section 7): preload then swap,
+  // never clear the current picture, newest event/ts wins, no fabricated frames.
+  function applyFrame(ev, d, caseId, animate = true) {
+    if (!caseId) return false;
+    const c = S.cases.get(caseId);
+    if (!c) return false;
+    const loc = activityFrameLoc(d);
+    if (!loc) return false;
+    S.hasFrames = true;
+    const info = normalizeFrameEvent(d, ev);
+    if (frameIsStale(c, info)) return false;
+    if (!animate) {
+      c.activityToken = ++preloadSeq;
+      commitFrameDisplay(caseId, info, loc, ev, {});
+      return true;
+    }
+    const token = ++preloadSeq;
+    c.activityToken = token;
+    const pre = new Image();
+    pre.onload = () => finishFramePreload(caseId, token, info, loc, ev);
+    pre.onerror = () => {
+      // Keep the previous picture on a failed frame; never white-flash.
+    };
+    pre.src = loc.src;
+    return true;
+  }
+
   function describeAction(d) {
     const name = d && d.target && d.target.name ? d.target.name : '';
     const type = d ? d.type : '';
@@ -540,7 +735,7 @@
     if (type === 'select') return name ? `选择「${name}」` : '选择';
     if (type === 'press_key') return '按键';
     if (type === 'wait') return '等待';
-    if (type === 'done') return '完成';
+    if (type === 'done') return '操作结束';
     if (type === 'blocked') return '操作已停';
     if (type === 'close_app') return '关闭应用';
     if (type === 'open_app') return '重新打开应用';
@@ -622,6 +817,23 @@
     return (data && (data.hit || data.focus)) || (moves.length ? moves[moves.length - 1] : null);
   }
 
+  function noteHit(c, data, step, ev) {
+    if (!c || !data) return;
+    if (!((data.type === 'click' || data.type === 'select') && data.hit)) return;
+    let tsMs = Number(ev && ev.ts_ms);
+    if (!Number.isFinite(tsMs)) {
+      const parsed = parseTs(ev && ev.ts);
+      tsMs = Number.isFinite(parsed) ? parsed : Date.now();
+    }
+    c.lastHit = {
+      x: data.hit.x,
+      y: data.hit.y,
+      step,
+      tsMs: Math.round(tsMs),
+      ts: (ev && ev.ts) || '',
+    };
+  }
+
   function makeLastAction(data, step, ev) {
     return {
       type: data.type,
@@ -649,12 +861,13 @@
 
   function spawnRipple(caseId, point, step) {
     const c = S.cases.get(caseId);
-    if (!c || !c.obs || !c.obs.viewport) return;
+    const vp = viewViewport(c);
+    if (!c || !vp) return;
     const win = windowEl(caseId);
     if (!win) return;
     const layer = win.querySelector('.ripples');
     if (!layer) return;
-    const pos = pct(point, c.obs.viewport);
+    const pos = pct(point, vp);
     const ring = el('span', 'ripple');
     ring.setAttribute('aria-hidden', 'true');
     if (step !== undefined && step !== null) ring.dataset.step = String(step);
@@ -669,12 +882,13 @@
 
   function spawnScrollIndicator(caseId, point) {
     const c = S.cases.get(caseId);
-    if (!c || !c.obs || !c.obs.viewport) return;
+    const vp = viewViewport(c);
+    if (!c || !vp) return;
     const win = windowEl(caseId);
     if (!win) return;
     const layer = win.querySelector('.ripples');
     if (!layer) return;
-    const pos = pct(point, c.obs.viewport);
+    const pos = pct(point, vp);
     const tag = el('span', 'scroll-ind', '滚动');
     tag.setAttribute('aria-hidden', 'true');
     tag.style.left = pos.left;
@@ -738,6 +952,7 @@
     } else if (data.type === 'fill') {
       c.visual.focus = null;
     }
+    noteHit(c, data, step, { ts_ms: inFlight.evTsMs, ts: inFlight.evTs || '' });
     if ((data.type === 'click' || data.type === 'select') && data.hit) {
       spawnRippleOnce(caseId, step, data.hit);
     }
@@ -772,11 +987,10 @@
     } else {
       c.visual.focus = null;
     }
-    const obs = c.obs;
-    const vp = obs && obs.viewport;
-    const frameReady = !!(obs && obs.app_state === 'open' && obs.screenshot && vp && vp.width > 0 && vp.height > 0);
+    const frameReady = hasReadyFrame(c);
     const moves = data.moves || [];
     const finalPoint = actionFinalPoint(data);
+    noteHit(c, data, step, ev);
     if (finalPoint && (moves.length || data.hit)) {
       c.visual.cursor = { x: finalPoint.x, y: finalPoint.y, ts: ev.ts || '' };
       if (spawn && (data.type === 'click' || data.type === 'select') && data.hit) {
@@ -822,9 +1036,7 @@
       if (hasStep && step < c.inFlight.step) return; // older action during a newer animation
       cancelInFlightAnimation(caseId, { clearPending: false });
     }
-    const obs = c.obs;
-    const vp = obs && obs.viewport;
-    const frameReady = !!(obs && obs.app_state === 'open' && obs.screenshot && vp && vp.width > 0 && vp.height > 0);
+    const frameReady = hasReadyFrame(c);
     const reduced = isReducedMotion();
     const moves = data.moves || [];
     const finalPoint = actionFinalPoint(data);
@@ -854,6 +1066,7 @@
         finalPoint,
         token,
         evTs: ev.ts || '',
+        evTsMs: Number.isFinite(Number(ev.ts_ms)) ? Number(ev.ts_ms) : parseTs(ev.ts),
         startedAt: performance.now(),
         durationMs,
         playbackSpeed,
@@ -888,11 +1101,11 @@
   }
 
   function applyEvent(ev, opts = {}) {
-    if (!ev || typeof ev !== 'object') return;
-    if (!opts.fold) S.events.push(ev);
+    if (!ev || typeof ev !== 'object') return false;
     if (ev.ts) S.lastEventTs = ev.ts;
     const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
     const caseId = ev.case_id || d.case_id || null;
+    let record = true;
     switch (ev.type) {
       case 'run_started':
         applyRunStarted(ev, d);
@@ -905,6 +1118,9 @@
         break;
       case 'observation':
         applyObservation(ev, d, caseId, opts.animate !== false);
+        break;
+      case 'frame':
+        record = applyFrame(ev, d, caseId, opts.animate !== false);
         break;
       case 'action':
         applyAction(ev, d, caseId, opts.animate !== false);
@@ -919,6 +1135,8 @@
       default:
         break;
     }
+    if (record && !opts.fold) S.events.push(ev);
+    return record;
   }
 
   function computeStats() {
@@ -973,7 +1191,7 @@
   const WINDOW_TEMPLATE = `
     <header class="win-head">
       <span class="win-badge" aria-hidden="true"></span>
-      <span class="win-name"></span>
+      <span class="win-name"><span class="win-name-short"></span><span class="win-name-sep"></span><span class="win-name-role"></span></span>
       <span class="win-case mono"></span>
       <span class="win-state"></span>
       <button class="win-zoom btn btn-ghost btn-small" type="button" hidden aria-pressed="false">原尺寸</button>
@@ -1071,6 +1289,7 @@
         win.remove();
       }
     }
+    const ordered = [];
     for (const caseId of order) {
       const c = S.cases.get(caseId);
       const user = identityForCase(c);
@@ -1082,7 +1301,19 @@
       win.className = `window u-c${user.colorIndex + 1}` +
         (caseId === S.selectedCaseId ? ' is-selected' : '') +
         (caseId === S.focusedCaseId ? ' is-focused' : '');
-      grid.appendChild(win);
+      ordered.push(win);
+    }
+    // Reconcile order without moving windows that are already in place.
+    // Re-inserting a node restarts CSS animations on its descendants, which
+    // made an already-finished .ripple replay on every unrelated event/render
+    // (T-030R R1). Only insert nodes that are new or out of order.
+    let ref = grid.firstElementChild;
+    for (const win of ordered) {
+      if (ref === win) {
+        ref = ref.nextElementSibling;
+        continue;
+      }
+      grid.insertBefore(win, ref);
     }
     const n = order.length;
     grid.dataset.layout = n <= 5 ? String(n) : 'many';
@@ -1111,41 +1342,78 @@
     return { stateText: '操作中', detail: c.label || DEFAULT_LABELS[st] || '操作中', cls: 'active' };
   }
 
+  function missingVerification(c) {
+    if (!c) return '';
+    if (c.verdict && c.verdict.result === 'BLOCKED') {
+      const missing = c.verdict.missing || [];
+      for (const item of missing) {
+        const text = String(item || '').trim();
+        if (!text) continue;
+        return /^未验证/.test(text) ? text : `未验证：${text}`;
+      }
+      if (c.verdict.reason) return `阻塞原因：${c.verdict.reason}`;
+      return '阻塞 BLOCKED';
+    }
+    if (!c.verdict && (c.state === 'stopped' || c.state === 'blocked')) {
+      const label = String(c.label || '').trim();
+      if (!label || label === '等待开始' || label.includes('受阻')) return '';
+      return label === '已停止' ? label : `停止原因：${label}`;
+    }
+    return '';
+  }
+
   function windowFooterLine(c) {
     if (!c) return '等待分配任务';
-    if (c.inFlight) return inflightDescription(c.inFlight.data);
-    // While the user is thinking or waiting with no newer action, show the real status label.
-    if (c.state === 'thinking' || c.state === 'waiting') {
-      if (!c.lastAction || c.lastStatusSeq > c.lastActionSeq) {
-        return c.label || DEFAULT_LABELS[c.state] || (c.state === 'waiting' ? '等待中' : '正在判断下一步');
+    let line;
+    if (c.inFlight) {
+      line = inflightDescription(c.inFlight.data);
+    } else {
+      // While the user is thinking or waiting with no newer action, show the real status label.
+      if (c.state === 'thinking' || c.state === 'waiting') {
+        if (!c.lastAction || c.lastStatusSeq > c.lastActionSeq) {
+          line = c.label || DEFAULT_LABELS[c.state] || (c.state === 'waiting' ? '等待中' : '正在判断下一步');
+        }
+      }
+      if (line === undefined && c.lastAction) {
+        const a = c.lastAction;
+        if (a.type === 'blocked') {
+          line = '操作已停';
+        } else if (a.type === 'done') {
+          // "done" here is the operator ending its trail, not a task verdict.
+          line = '操作结束';
+        } else {
+          const desc = a.description || describeAction(a.data || {});
+          if (a.ok) {
+            const blockedReqs = a.data && a.data.blocked_requests ? a.data.blocked_requests : [];
+            line = blockedReqs.length ? `${desc} · 已拦截越界请求：${blockedReqs[0]}` : desc;
+          } else {
+            const err = a.error || '未成功';
+            line = a.type === 'click' && !(a.data && a.data.hit)
+              ? `未点击 · ${desc} · ${err}`
+              : `${desc} · ${err}`;
+          }
+        }
+      }
+      if (line === undefined) {
+        const info = windowStateInfo(c);
+        if (c.started && TERMINAL_STATES.has(c.state || '') && !c.verdict) line = info.stateText;
+        else line = info.detail;
       }
     }
-    if (c.lastAction) {
-      const a = c.lastAction;
-      if (a.type === 'blocked') return '操作已停';
-      const desc = a.description || describeAction(a.data || {});
-      if (a.ok) {
-        const blockedReqs = a.data && a.data.blocked_requests ? a.data.blocked_requests : [];
-        if (blockedReqs.length) return `${desc} · 已拦截越界请求：${blockedReqs[0]}`;
-        return desc;
-      }
-      const err = a.error || '未成功';
-      if (a.type === 'click' && !(a.data && a.data.hit)) return `未点击 · ${desc} · ${err}`;
-      return `${desc} · ${err}`;
-    }
-    const info = windowStateInfo(c);
-    if (c.started && TERMINAL_STATES.has(c.state || '') && !c.verdict) return info.stateText;
-    return info.detail;
+    const extra = missingVerification(c);
+    if (extra && !line.includes(extra)) line = `${line} · ${extra}`;
+    return line;
   }
 
   function stagePlaceholder(c, imgFailed) {
     if (!c) return { main: '等待分配任务', sub: '尚未分配必测案例' };
-    if (!c.started && !c.obs) {
+    const view = c.view || null;
+    if (!c.started && !c.obs && !view) {
       if (S.runFinished) return { main: '未运行', sub: '本轮未运行' };
       return { main: '排队中', sub: '等待执行资源' };
     }
-    if (!c.obs) return { main: '正在打开页面', sub: '等待真实画面' };
-    if (c.obs.app_state === 'closed') return { main: '应用已关闭', sub: '等待重新打开' };
+    if (!c.obs && !view) return { main: '正在打开页面', sub: '等待真实画面' };
+    if (view && view.app_state === 'closed') return { main: '应用已关闭', sub: '等待重新打开' };
     if (imgFailed) {
       return { main: '画面暂不可用', sub: c.lastUpdateTs ? `最后更新于 ${clock(c.lastUpdateTs)}` : '未能加载真实截图' };
     }
@@ -1162,7 +1430,19 @@
     const num = pad2(user.order + 1);
     win.dataset.userId = user.userId;
     win.querySelector('.win-badge').textContent = num;
-    win.querySelector('.win-name').textContent = parts.role ? `${parts.short} · ${parts.role}` : parts.short;
+    const nameEl = win.querySelector('.win-name');
+    if (nameEl) {
+      const shortEl = nameEl.querySelector('.win-name-short');
+      const sepEl = nameEl.querySelector('.win-name-sep');
+      const roleEl = nameEl.querySelector('.win-name-role');
+      if (shortEl && roleEl) {
+        shortEl.textContent = parts.short;
+        if (sepEl) sepEl.textContent = parts.role ? ' · ' : '';
+        roleEl.textContent = parts.role || '';
+      } else {
+        nameEl.textContent = parts.role ? `${parts.short} · ${parts.role}` : parts.short;
+      }
+    }
     const caseEl = win.querySelector('.win-case');
     if (caseEl) caseEl.textContent = c.caseId;
     const info = windowStateInfo(c);
@@ -1181,30 +1461,85 @@
     zoomBtn.textContent = zoomed ? '适配画面' : '原尺寸';
     zoomBtn.setAttribute('aria-pressed', String(zoomed));
 
-    const obs = c.obs || null;
-    const vp = obs ? obs.viewport : null;
-    const src = obs ? frameSrc(obs) : '';
+    const view = c.view || null;
+    const vp = viewViewport(c);
+    const src = view ? view.src : '';
     const img = win.querySelector('.frame-img');
     const fit = win.querySelector('.frame-fit');
     const empty = win.querySelector('.stage-empty');
     const imgFailed = !!(c.imgState && c.imgState.src === src && c.imgState.status === 'error');
-    const showFrame = !!(obs && obs.app_state === 'open' && obs.screenshot && !imgFailed);
+    const showFrame = !!(view && view.app_state === 'open' && view.src && !imgFailed);
+    const displayStep = view && view.kind === 'frame'
+      ? (view.frame && view.frame.step !== null && view.frame.step !== undefined ? view.frame.step : c.step)
+      : (view && view.step !== undefined && view.step !== null ? view.step : c.step);
     if (showFrame) {
       fit.hidden = false;
       empty.hidden = true;
       if (img.getAttribute('src') !== src) {
         if (c.imgState && c.imgState.src !== src) c.imgState = null;
         img.setAttribute('src', src);
-        img.alt = `真实浏览器画面：${parts.short} ${c.caseId} 第 ${c.step} 步`;
+        img.alt = `真实浏览器画面：${parts.short} ${c.caseId} 第 ${displayStep} 步`;
+      } else if (img.alt !== `真实浏览器画面：${parts.short} ${c.caseId} 第 ${displayStep} 步`) {
+        img.alt = `真实浏览器画面：${parts.short} ${c.caseId} 第 ${displayStep} 步`;
       }
-      img.dataset.frameStep = String(c.step);
-      win.dataset.frameStep = String(c.step);
+      img.dataset.frameStep = String(displayStep);
+      win.dataset.frameStep = String(displayStep);
     } else {
       fit.hidden = true;
       empty.hidden = false;
       const ph = stagePlaceholder(c, imgFailed);
       win.querySelector('.stage-empty-main').textContent = ph.main;
       win.querySelector('.stage-empty-sub').textContent = ph.sub;
+    }
+    // Activity frame timing evidence per window (T-030R R2): capture ts,
+    // interval from previous displayed frame, display latency and last hit;
+    // stamped on both the window (persistent) and the current frame image.
+    const af = c.frame || null;
+    const isFrameView = !!(showFrame && view && view.kind === 'frame' && af && view.frame === af);
+    if (af) {
+      win.dataset.frameTs = String(af.capturedMs);
+      win.dataset.frameIntervalMs = String(af.intervalMs);
+      win.dataset.frameDisplayLatencyMs = String(af.latencyMs);
+      win.dataset.frameIndex = String(af.index);
+      win.dataset.frameCount = String(c.frameCount || af.index);
+      win.dataset.framePath = af.path;
+    } else {
+      delete win.dataset.frameTs;
+      delete win.dataset.frameIntervalMs;
+      delete win.dataset.frameDisplayLatencyMs;
+      delete win.dataset.frameIndex;
+      delete win.dataset.frameCount;
+      delete win.dataset.framePath;
+    }
+    if (isFrameView && af) {
+      img.dataset.frameTs = String(af.capturedMs);
+      img.dataset.frameIntervalMs = String(af.intervalMs);
+      img.dataset.frameDisplayLatencyMs = String(af.latencyMs);
+      img.dataset.frameIndex = String(af.index);
+      img.dataset.framePath = af.path;
+    } else {
+      delete img.dataset.frameTs;
+      delete img.dataset.frameIntervalMs;
+      delete img.dataset.frameDisplayLatencyMs;
+      delete img.dataset.frameIndex;
+      delete img.dataset.framePath;
+    }
+    const hit = c.lastHit || null;
+    if (hit) {
+      win.dataset.lastHitTs = String(hit.tsMs);
+      win.dataset.hitTs = String(hit.tsMs);
+      if (isFrameView) {
+        img.dataset.lastHitTs = String(hit.tsMs);
+        img.dataset.hitTs = String(hit.tsMs);
+      } else {
+        delete img.dataset.lastHitTs;
+        delete img.dataset.hitTs;
+      }
+    } else {
+      delete win.dataset.lastHitTs;
+      delete win.dataset.hitTs;
+      delete img.dataset.lastHitTs;
+      delete img.dataset.hitTs;
     }
 
     const cursorEl = win.querySelector('.cursor');
@@ -1247,7 +1582,7 @@
     }
 
     const stepEl = win.querySelector('.win-step');
-    stepEl.textContent = c.started || c.step > 0 || c.obs ? `第 ${c.step} 步` : '等待开始';
+    stepEl.textContent = c.started || c.step > 0 || c.obs || view ? `第 ${c.step} 步` : '等待开始';
     const actionEl = win.querySelector('.win-action');
     const line = windowFooterLine(c);
     actionEl.textContent = line;
@@ -1277,13 +1612,13 @@
     if (!win) return;
     const caseId = win.dataset.caseId;
     const c = S.cases.get(caseId);
-    const obs = c && c.obs;
+    const view = c && (c.view || null);
     const stage = win.querySelector('.stage');
     const fit = win.querySelector('.frame-fit');
     const img = win.querySelector('.frame-img');
-    if (!obs || obs.app_state !== 'open' || !obs.screenshot || fit.hidden) return;
-    let vw = obs.viewport ? obs.viewport.width : 0;
-    let vh = obs.viewport ? obs.viewport.height : 0;
+    if (!view || view.app_state !== 'open' || !view.src || fit.hidden) return;
+    let vw = view.viewport ? view.viewport.width : 0;
+    let vh = view.viewport ? view.viewport.height : 0;
     if (!vw || !vh) {
       vw = img.naturalWidth || 0;
       vh = img.naturalHeight || 0;
@@ -1441,6 +1776,10 @@
         S.stream === 'live' || S.stream === 'retry' || S.stream === 'closed'
       );
       snapshotBadge.hidden = !stepLevelOnly;
+      const hasActivity = !!S.hasFrames;
+      snapshotBadge.textContent = hasActivity ? '活动画面' : '步骤快照';
+      snapshotBadge.classList.toggle('badge-activity', hasActivity);
+      snapshotBadge.classList.toggle('badge-snapshot', !hasActivity);
     }
     const stats = computeStats();
     $('#stat-active').textContent = `活跃 ${stats.active}`;
@@ -1668,10 +2007,10 @@
       const multi = mustCountForUser(user.userId) > 1;
       const selected = S.selectedCaseId === caseId;
       btn.querySelector('.thumb-label').textContent = `${pad2(user.order + 1)} ${parts.short}${multi ? ` · ${caseId}` : ''}${selected ? ' · 已选' : ''}`;
-      const obs = c.obs || null;
-      const src = frameSrc(obs);
+      const view = c.view || null;
+      const src = view ? view.src : '';
       const failed = !!(c.imgState && c.imgState.src === src && c.imgState.status === 'error');
-      const wantImg = !!(obs && obs.app_state === 'open' && obs.screenshot && !failed);
+      const wantImg = !!(view && view.app_state === 'open' && view.src && !failed);
       const shot = btn.querySelector('.thumb-shot');
       if (wantImg) {
         if (shot.dataset.src !== src || !shot.querySelector('img')) {
@@ -1779,6 +2118,7 @@
       status: '状态',
       observation: '观察',
       action: '动作',
+      frame: '活动帧',
       verdict: '判定',
       run_finished: '结束',
     };
@@ -1792,7 +2132,8 @@
       case 'status':
         return `状态：${d.label || DEFAULT_LABELS[d.state] || d.state || ''}`;
       case 'action': {
-        const base = `第 ${d.step ?? ''} 步 ${d.description || describeAction(d)}`;
+        const actionDesc = d.type === 'done' ? '操作结束' : (d.type === 'blocked' ? '操作已停' : (d.description || describeAction(d)));
+        const base = `第 ${d.step ?? ''} 步 ${actionDesc}`;
         if (d.ok === false) return `${base} · 未成功：${d.error || ''}`;
         if (Array.isArray(d.blocked_requests) && d.blocked_requests.length) {
           return `${base} · 已拦截越界请求：${d.blocked_requests[0]}`;
@@ -1803,6 +2144,9 @@
         return d.app_state === 'closed'
           ? `第 ${d.step ?? ''} 步 应用已关闭`
           : `第 ${d.step ?? ''} 步 真实画面${d.title ? ` · ${d.title}` : ''}`;
+      case 'frame': {
+        return '活动帧';
+      }
       case 'verdict':
         return d.reason || '';
       case 'run_finished':
@@ -1834,6 +2178,9 @@
       body.appendChild(el('p', 'trace-empty', '暂无操作记录'));
       return;
     }
+    const runStartMs = parseTs(S.runStartedTs);
+    let frameIndex = 0;
+    let prevCapturedMs = null;
     for (const ev of events) {
       const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
       const item = el('div', 'trace-item');
@@ -1846,13 +2193,33 @@
         head.appendChild(el('span', `trace-result result-${res}`, `${RESULT_SYMBOL[res] || ''} ${RESULT_TEXT[res] || res}`.trim()));
       }
       item.appendChild(head);
-      const text = traceEventText(ev, d);
+      let text = traceEventText(ev, d);
+      if (ev.type === 'frame') {
+        let capturedMs = Number(d.ts_ms);
+        if (!Number.isFinite(capturedMs)) capturedMs = parseTs(ev.ts);
+        frameIndex += 1;
+        const offsetS = Number.isFinite(runStartMs) && Number.isFinite(capturedMs)
+          ? Math.max(0, (capturedMs - runStartMs) / 1000)
+          : 0;
+        const intervalMs = Number.isFinite(prevCapturedMs) && Number.isFinite(capturedMs)
+          ? Math.max(0, Math.round(capturedMs - prevCapturedMs))
+          : 0;
+        if (Number.isFinite(capturedMs)) prevCapturedMs = capturedMs;
+        text = `活动帧 #${frameIndex} · 采集 +${offsetS.toFixed(2)}s · 间隔 ${intervalMs}ms`;
+      }
       const textEl = el('div', `trace-text${ev.type === 'action' && d.ok === false ? ' is-error' : ''}`, text);
       item.appendChild(textEl);
       if (ev.type === 'observation' && d.screenshot) {
         const link = el('a', 'trace-link', '打开真实快照');
         const rel = String(d.screenshot).split('/').map(encodeURIComponent).join('/');
         link.href = `/runs/${encodeURIComponent(S.runId)}/${rel}`;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        item.appendChild(link);
+      }
+      if (ev.type === 'frame' && activityFrameLoc(d)) {
+        const link = el('a', 'trace-link', '打开活动画面');
+        link.href = activityFrameLoc(d).src;
         link.target = '_blank';
         link.rel = 'noopener';
         item.appendChild(link);
@@ -2149,6 +2516,7 @@
     replaySeen.clear();
     replayMap.clear();
     S.replayEvents = [];
+    S.replayHasFrames = false;
     renderAll();
     connectReplay();
   }
@@ -2194,6 +2562,7 @@
         return;
       }
       S.replayEvents = Array.from(replayMap.values()).sort((a, b) => a.seq - b.seq);
+      S.replayHasFrames = S.replayEvents.some((ev) => ev && ev.type === 'frame' && activityFrameLoc(ev.data || {}));
       if (!S.replayEvents.length) {
         S.stream = 'unavailable';
         S.unavailableReason = '这次回放没有可用事件（步骤快照）';
@@ -2225,6 +2594,7 @@
   function startReplayPlayback() {
     S.stream = 'replay-ready';
     resetDerived();
+    S.hasFrames = !!S.replayHasFrames;
     S.replayIndex = -1;
     S.replayPlaying = true;
     stepReplayTo(0);
@@ -2287,8 +2657,7 @@
     while (S.replayIndex < target) {
       S.replayIndex += 1;
       const ev = S.replayEvents[S.replayIndex];
-      applyEvent(ev, { animate: true, fold: true });
-      S.events.push(ev);
+      if (applyEvent(ev, { animate: true, fold: true }) !== false) S.events.push(ev);
     }
     renderAll();
     renderReplayControls();
@@ -2300,12 +2669,12 @@
       S.replayTimer = null;
     }
     resetDerived();
+    S.hasFrames = !!S.replayHasFrames;
     S.replayIndex = -1;
     const target = Math.max(-1, Math.min(index, S.replayEvents.length - 1));
     for (let i = 0; i <= target; i += 1) {
       const ev = S.replayEvents[i];
-      applyEvent(ev, { animate: false, fold: true });
-      S.events.push(ev);
+      if (applyEvent(ev, { animate: false, fold: true }) !== false) S.events.push(ev);
     }
     S.replayIndex = target;
     renderAll();

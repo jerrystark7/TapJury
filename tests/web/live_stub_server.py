@@ -6,6 +6,7 @@ No external network access.
 """
 from __future__ import annotations
 
+import base64
 import json
 import struct
 import threading
@@ -38,6 +39,12 @@ def _solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
 
 
 _SHOT_PNG = _solid_png(1280, 800, (242, 243, 240))
+# Minimal valid 1x1 JPEG (FFD8..FFD9) used for real activity-frame responses.
+_SHOT_JPG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"
+    "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAA"
+    "AAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
+)
 _FAVICON = (
     b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
     b'<rect x="2" y="2" width="5" height="5" fill="#191B1E"/>'
@@ -180,6 +187,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/runs/") and path.endswith(".png"):
             self._send(200, _SHOT_PNG, "image/png")
+            return
+        if path.startswith("/runs/") and path.endswith(".jpg"):
+            self._send(200, _SHOT_JPG, "image/jpeg")
             return
         if path.startswith("/report/"):
             self._send(200, "<!doctype html><title>报告</title><p>报告</p>".encode("utf-8"), "text/html; charset=utf-8")

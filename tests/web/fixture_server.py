@@ -24,6 +24,7 @@ _ROUTES = {
     "/iframe-host": "iframe_host.html",
     "/frame": "frame.html",
     "/motion": "motion.html",
+    "/animated": "animated.html",
 }
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _LONG_TEXT = "很长的可见文本。" * 1500  # 12000 chars

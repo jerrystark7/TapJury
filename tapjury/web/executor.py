@@ -177,6 +177,14 @@ WAIT_ACTION_MS = 250
 POST_ACTION_MS = 80
 CAPTURE_DEADLINE_S = 5.0
 
+# Activity frames (contracts-v3 section 7, T-049): real Chrome screenshots via
+# CDP Page.startScreencast, only enabled when an on_frame callback is given.
+SCREENCAST_QUALITY = 55
+SCREENCAST_MAX_WIDTH = 1280
+SCREENCAST_MAX_HEIGHT = 800
+SCREENCAST_MIN_INTERVAL_MS = 200  # <= 5 fps
+SCREENCAST_MAX_FRAMES = 400
+
 _SNAPSHOT_JS = (Path(__file__).with_name("snapshot.js")).read_text(encoding="utf-8")
 
 # Resolve an observation-local element id against the latest snapshot table
@@ -556,8 +564,15 @@ def _validate_case_id(case_id: Any) -> str:
 class WebSession:
     """One AI user's isolated real-Chrome session (implements shared Session)."""
 
-    def __init__(self, *, run_dir: Path, target: Target, case_id: str) -> None:
+    def __init__(
+        self, *, run_dir: Path, target: Target, case_id: str, on_frame: Any = None
+    ) -> None:
         self.case_id = _validate_case_id(case_id)
+        self._on_frame = on_frame if callable(on_frame) else None
+        self._frame_saved = 0
+        self._frame_last_bytes: bytes | None = None
+        self._frame_last_saved_mono = 0.0
+        self._screencast_active = False
         self._run_dir = Path(run_dir)
         self._paths = RunPaths(self._run_dir)
         self._target = target
@@ -965,12 +980,119 @@ class WebSession:
             return
         self._child_send(session_id, "Fetch.continueRequest", {"requestId": request_id})
 
+    def _stop_screencast(self, cdp: Any) -> None:
+        if cdp is None:
+            return
+        if self._screencast_active:
+            try:
+                cdp.send("Page.stopScreencast")
+            except Exception:
+                pass
+        self._screencast_active = False
+
+    def _register_screencast(self, cdp: Any) -> None:
+        try:
+            cdp.on(
+                "Page.screencastFrame",
+                lambda params, session=cdp: self._on_screencast_frame(session, params),
+            )
+        except Exception:
+            pass
+
+    def _start_screencast(self, cdp: Any) -> None:
+        """Best-effort CDP screencast on the same session as the Fetch guard."""
+        if self._on_frame is None or cdp is None:
+            return
+        self._frame_last_bytes = None
+        try:
+            cdp.send(
+                "Page.startScreencast",
+                {
+                    "format": "jpeg",
+                    "quality": int(SCREENCAST_QUALITY),
+                    "maxWidth": int(SCREENCAST_MAX_WIDTH),
+                    "maxHeight": int(SCREENCAST_MAX_HEIGHT),
+                    "everyNthFrame": 1,
+                },
+            )
+            self._screencast_active = True
+        except Exception:
+            self._screencast_active = False
+
+    def _on_screencast_frame(self, cdp: Any, params: Any) -> None:
+        """Ack every frame (Chrome stops sending otherwise); save best-effort."""
+        if not isinstance(params, dict):
+            return
+        session_id = params.get("sessionId")
+        if session_id is not None:
+            try:
+                cdp.send("Page.screencastFrameAck", {"sessionId": session_id})
+            except Exception:
+                pass
+        if self._on_frame is None or self._closed or self._cdp is not cdp:
+            return
+        captured_ms = int(time.time() * 1000)
+        try:
+            self._save_screencast_frame(params, captured_ms)
+        except Exception:
+            # Frame capture must never disturb observe/act or the live journal.
+            pass
+
+    def _save_screencast_frame(self, params: dict[str, Any], captured_ms: int) -> None:
+        encoded = params.get("data")
+        if not isinstance(encoded, str) or not encoded:
+            return
+        raw = base64.b64decode(encoded)
+        if not raw or not raw.startswith(b"\xff\xd8"):
+            return
+        # Same-content dedupe against the last saved frame: a static page or a
+        # wait must not produce a stream of fake/repeated activity frames.
+        if raw == self._frame_last_bytes:
+            return
+        now_mono = time.monotonic()
+        min_interval_ms = float(SCREENCAST_MIN_INTERVAL_MS)
+        if (
+            self._frame_last_saved_mono
+            and (now_mono - self._frame_last_saved_mono) * 1000.0 < min_interval_ms
+        ):
+            return
+        max_frames = int(SCREENCAST_MAX_FRAMES)
+        if self._frame_saved >= max_frames:
+            return
+        case_id = self.case_id
+        if not is_safe_identifier(case_id):
+            return
+        frames_root = (self._run_dir / "live" / "frames").resolve()
+        target_dir = (frames_root / case_id).resolve()
+        if target_dir.parent != frames_root:
+            return
+        target_dir.mkdir(parents=True, exist_ok=True)
+        seq = self._frame_saved + 1
+        name = f"f-{seq:06d}.jpg"
+        path = target_dir / name
+        if path.resolve().parent != target_dir:
+            return
+        tmp = target_dir / (name + ".tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, path)
+        self._frame_saved = seq
+        self._frame_last_bytes = raw
+        self._frame_last_saved_mono = now_mono
+        callback = self._on_frame
+        if callback is not None:
+            rel_path = f"live/frames/{case_id}/{name}"
+            try:
+                callback(case_id, rel_path, captured_ms)
+            except Exception:
+                pass
+
     def _detach_cdp(self) -> None:
         cdp = self._cdp
         self._cdp = None
         self._main_frame_id = None
         self._child_sessions = {}
         if cdp is not None:
+            self._stop_screencast(cdp)
             try:
                 cdp.detach()
             except Exception:
@@ -992,6 +1114,8 @@ class WebSession:
             else:
                 page.goto(self._target.entry, wait_until="load", timeout=NAV_TIMEOUT_MS)
             self._wait_frames(page)
+            if self._on_frame is not None and self._cdp is not None:
+                self._start_screencast(self._cdp)
         except PlaywrightError as exc:
             if self._blocked_navigations:
                 raise WebExecutorError(
@@ -1032,6 +1156,11 @@ class WebSession:
                 "Target.setAutoAttach",
                 {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": False},
             )
+            if self._on_frame is not None:
+                # Same CDP session as the Fetch guard; startScreencast itself
+                # runs once the app page has loaded (see _start / _act_open_app)
+                # so the first real frame is the loaded page, not a blank paint.
+                self._register_screencast(cdp)
         except Exception as exc:
             raise WebExecutorError(
                 f"cannot enable authorized-origin interception: {_short(exc)}"
@@ -1741,6 +1870,8 @@ class WebSession:
             self._attach_page(page)
             page.goto(self._target.entry, wait_until="load", timeout=NAV_TIMEOUT_MS)
             self._wait_frames(page)
+            if self._on_frame is not None and self._cdp is not None:
+                self._start_screencast(self._cdp)
         except (PlaywrightError, WebExecutorError) as exc:
             if page is not None:
                 try:
@@ -1868,7 +1999,7 @@ class WebSession:
 class WebExecutor:
     """Creates isolated real-Chrome sessions for web cases of one run."""
 
-    def __init__(self, run_dir: Path | str, target: Target) -> None:
+    def __init__(self, run_dir: Path | str, target: Target, on_frame: Any = None) -> None:
         if target.platform != "web":
             raise WebExecutorError(
                 f"WebExecutor supports platform='web' only (got {target.platform!r}); "
@@ -1877,8 +2008,11 @@ class WebExecutor:
         parsed = urlsplit(target.entry)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise WebExecutorError(f"target.entry must be an http(s) URL (got {target.entry!r})")
+        if on_frame is not None and not callable(on_frame):
+            raise WebExecutorError("on_frame must be callable or None")
         self.run_dir = Path(run_dir)
         self.target = target
+        self.on_frame = on_frame
 
     def start_session(self, case: Case, user: UserProfile) -> WebSession:
         """Launch an isolated real Chrome for (case, user).
@@ -1891,7 +2025,12 @@ class WebExecutor:
         directory or browser resource is created.
         """
         case_id = _validate_case_id(getattr(case, "case_id", None))
-        session = WebSession(run_dir=self.run_dir, target=self.target, case_id=case_id)
+        session = WebSession(
+            run_dir=self.run_dir,
+            target=self.target,
+            case_id=case_id,
+            on_frame=self.on_frame,
+        )
         seed = user.seed if self.target.seed_scheme == "url-query-b64json" else None
         try:
             session._start(seed)
