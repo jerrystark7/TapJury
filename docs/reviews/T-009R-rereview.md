@@ -46,7 +46,7 @@
 | m-05 | Minor | **已解决** | `tapjury/report/build.py:321-330, 1144-1147`：`platform_support.web` 仅当至少一个 case 的 trace 存在带非空有效截图文件的 observation 时为 `tested_in_this_run`；无模型 CLI 实跑复现为 `not_verified`，Markdown 注明“不得宣称已验证”；三类反例 + 正例测试通过 |
 | m-06 | Minor | **仍开放（计划内）** | `tests/cli/test_e2e_pending.py:17-30` 仍为两条过期 skip；`docs/hosts/{codex,claude-code,deepseek-harness}.md:7,124`、`samples/notes-app/README.md:103`、`samples/notes-app/acceptance.md:6-7` 仍保留“待 T-004/T-006 合入/占位命令”字样；契约 §15.4 交 TJBridge 下批；`skills/tapjury/SKILL.md:135` 为条件句“若尚未合入”，不构成错误但可在下批统一 |
 | m-07 | Minor | **已解决** | 新增 `tapjury/web/THIRD_PARTY_NOTICES.md`（jev-ultrafast MIT 全文与固定提交、browser-harness 仅核对 MIT、playwright Apache-2.0）；`tapjury/web/snapshot.js:1-43` 文件头保留 MIT 版权与全文；`tapjury/web/README.md:9-32` 记录核对日期与范围。注：上游许可证事实按仓库记录复核，本复审离线未独立联网复验 |
-| m-08 | Minor | **部分解决** | `docs/engineering.md:32` 已改为 `~/orca/...`；仍含本机绝对路径：`docs/qa/T-005-notes-sample.md:8,48`、本批新增 `docs/qa/T-008-acceptance.md:10`、`samples/notes-app/acceptance.md:62`（`git grep -n "/Users/<本机用户名>"` 实查）；按 TJLead 说明由 TJQA 下批清理（契约 §15.6） |
+| m-08 | Minor | **部分解决** | `docs/engineering.md:32` 已改为 `~/orca/...`；仍含本机绝对路径：`docs/qa/T-005-notes-sample.md:8,48`、本批新增 `docs/qa/T-008-acceptance.md:10`、`samples/notes-app/acceptance.md:62`（按主目录绝对路径模式 `git grep` 实查）；按 TJLead 说明由 TJQA 下批清理（契约 §15.6） |
 | n-01 | Nit | **仍开放（暂缓）** | 契约 §15.6 记录；`browser/<case_id>/` 仍为 Chrome profile 目录，不入报告、`.gitignore` 忽略 |
 | n-02 | Nit | **仍开放（暂缓）** | 契约 §15.6 记录；`tapjury/core/runner.py:588-618` 与 `tapjury/core/llm.py:32` 未变 |
 | n-03 | Nit | **仍开放（暂缓）** | 契约 §15.6 记录；`tapjury/core/verdict.py:84-130` 未变 |
@@ -123,7 +123,7 @@
 | m-02 | `tapjury/cli.py:528-625` `_cmd_retest` 未校验 `--runs-dir` 相对原运行目录的包含关系；`build_retest_report` 仍在报告阶段拒绝（`tapjury/report/build.py:1718-1726`）；契约 §15.4 | TJBridge 下批 |
 | m-04 | 执行器尚未安装 `context.route` 拦截；仅新增 `Safety.allowed_origins` 校验（`tapjury/shared/models.py:370-389`）；契约-live §5 | T-015 |
 | m-06 | `tests/cli/test_e2e_pending.py:17-30` 仍两条过期 skip；`docs/hosts/*.md:7,124`、`samples/notes-app/README.md:103`、`samples/notes-app/acceptance.md:6-7` 过期文案仍在；契约 §15.4 | TJBridge 下批 |
-| m-08 | `docs/qa/T-005-notes-sample.md:8,48`、`docs/qa/T-008-acceptance.md:10`、`samples/notes-app/acceptance.md:62` 仍含 `/Users/<本机用户名>/...`；`docs/engineering.md:32` 已修 | TJQA 下批 |
+| m-08 | `docs/qa/T-005-notes-sample.md:8,48`、`docs/qa/T-008-acceptance.md:10`、`samples/notes-app/acceptance.md:62` 仍含本机主目录绝对路径（`~/...` 对应形式）；`docs/engineering.md:32` 已修 | TJQA 下批 |
 | n-01/n-02/n-03 | 契约 §15.6 已记录暂缓；相关代码未变 | 后续升级评估 |
 
 `docs/contracts.md` §15.5 的停止口径裁定（停止后不得再执行 UI 动作或产生新 observation；在途模型调用允许记 `decision` + `action(ok=false,"stopped before action")` 后 `stopped`→BLOCKED）与现有实现一致：`runner.py` 在决策前、动作前两次检查 `_active_stop`，`WebSession.act` 检查 `_stop_event`，`tests/core/test_runner_stop.py` 与 `tests/cli/test_stop_status.py` 通过。

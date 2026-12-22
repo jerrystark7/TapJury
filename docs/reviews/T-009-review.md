@@ -28,7 +28,7 @@
 | `uv run tapjury --version` | `tapjury 0.1.0`，退出码 0 |
 | `uv run tapjury --help` | 列出 `run/retest/report/handle/stop/status` 六个子命令，退出码 0 |
 | 无模型配置下 `uv run tapjury run --plan samples/notes-app/plans/plan.good.json --runs-dir /tmp/... --run-id r-nomodel --json` | 退出码 2；`counts`: must_total 3, attempted 3, conclusive 0, pass 0, fail 0, blocked 3, not_run 0；未启动 Chrome（`sessions[].screenshot_count=0`、`status=error`）；`platform_support.web` 仍为 `tested_in_this_run`（见 m-05） |
-| 只读检查 `smoke3-buggy` / `smoke3-good` / `smoke3-retest-C` | `report.json` 顶层必备字段齐全；`counts` 恒等式成立（2+1+0+0=3、3+0+0=0）；E01–E11 编号按 plan case 顺序再按 step 升序；`report.json`/`report.md`/`trace.jsonl`/`verdicts.json`/`plan.json`/`run.json` 中未出现 `/Users/`；`smoke3-retest-C` 的 `retest_of` 与 `comparison`（N-03 FAIL→PASS `verified_resolved`，`evidence_before=["E08","E09","E10"]`，`evidence_after=["E01","E02","E03","E04"]`）符合契约 §10 结构 |
+| 只读检查 `smoke3-buggy` / `smoke3-good` / `smoke3-retest-C` | `report.json` 顶层必备字段齐全；`counts` 恒等式成立（2+1+0+0=3、3+0+0=0）；E01–E11 编号按 plan case 顺序再按 step 升序；`report.json`/`report.md`/`trace.jsonl`/`verdicts.json`/`plan.json`/`run.json` 中未出现本机主目录绝对路径；`smoke3-retest-C` 的 `retest_of` 与 `comparison`（N-03 FAIL→PASS `verified_resolved`，`evidence_before=["E08","E09","E10"]`，`evidence_after=["E01","E02","E03","E04"]`）符合契约 §10 结构 |
 
 说明：审查员的本地检查均为真实 Chrome 无头（`TAPJURY_HEADLESS=1`）单元/集成测试或用例夹具复现；没有由审查员本人发起真实模型请求的端到端运行（见 §6 未验证项）。
 
@@ -46,8 +46,8 @@
 | m-05 | Minor | 契约与产品歧义 | `tapjury/report/build.py:1110-1117` | 没有任何真实 Web 会话/观察（如未配置模型全 BLOCKED）时，报告的 `platform_support.web` 仍标 `tested_in_this_run` |
 | m-06 | Minor | 文档 / 测试维护 | `tests/cli/test_e2e_pending.py:17-30`、`docs/hosts/*.md:7,124`、`skills/tapjury/SKILL.md:135`、`samples/notes-app/README.md:103`、`samples/notes-app/acceptance.md:6-7` | 候选 SHA 上仍保留“T-004/T-006 尚未合入 / tapjury 仍是占位命令”的过期表述；真实 Chrome+真实模型 CLI 端到端仍为 2 个永久 skip 占位 |
 | m-07 | Minor | 合规（上游许可证/声明） | `tapjury/web/snapshot.js:1-14`、`tapjury/web/README.md:6-26`、`tapjury/web/executor.py:3-19` | 仓库记录了上游仓库与固定提交，但没有记录上游许可证名称/版权声明/NOTICE，派生文件未附上游许可声明 |
-| m-08 | Minor | 仓库卫生（契约 §13） | `docs/engineering.md:32`、`docs/qa/T-005-notes-sample.md:8,48`、`samples/notes-app/acceptance.md:62` | 受版本控制的文档写入了本机绝对个人路径（`/Users/<本机用户名>/...`，运行产物本身已核查干净） |
-| n-01 | Nit | 隐私残留风险 | `tapjury/web/executor.py:248, 261-266`；实机证据 `smoke3-buggy/browser/**` | Chrome 隔离 profile 自身日志含 `/Users/...` 绝对路径；不入报告且被 `.gitignore`，但整体归档运行目录时会带出 |
+| m-08 | Minor | 仓库卫生（契约 §13） | `docs/engineering.md:32`、`docs/qa/T-005-notes-sample.md:8,48`、`samples/notes-app/acceptance.md:62` | 受版本控制的文档写入了本机绝对个人路径（`~/...` 形式的主目录路径，运行产物本身已核查干净） |
+| n-01 | Nit | 隐私残留风险 | `tapjury/web/executor.py:248, 261-266`；实机证据 `smoke3-buggy/browser/**` | Chrome 隔离 profile 自身日志含本机主目录绝对路径；不入报告且被 `.gitignore`，但整体归档运行目录时会带出 |
 | n-02 | Nit | 停止时延 | `tapjury/core/runner.py:588-618`、`tapjury/core/llm.py:32, 169-214` | 停止/SIGINT 不会中止正在进行的模型 HTTP 请求；不再发起 UI 动作但进程退出可能被最长约 3×timeout+退避推迟 |
 | n-03 | Nit | 残余风险（判定校验边界） | `tapjury/core/verdict.py:84-130` | 判定证据只做结构校验（检查点、存在 observation 的整数步、非空 summary），同一观察步可同时满足多个不同检查点；语义误引只能依赖判定模型 |
 | n-04 | Nit | 测试可检测性 | `tests/core/test_live_smoke.py:23-30` | 显式 `TAPJURY_LIVE_TESTS=1` 时真实模型请求失败会被 `pytest.skip("BLOCKED: …")` 掩盖成 skipped 而非 failed |
@@ -150,14 +150,14 @@
 
 ### m-08 受版本控制的文档含本机绝对个人路径（Minor · 契约 §13 仓库卫生）
 
-- **位置**：`docs/engineering.md:32`（`/Users/<本机用户名>/orca/workspaces/TapJury/<角色>`）；`docs/qa/T-005-notes-sample.md:8,48`；`samples/notes-app/acceptance.md:62`。
-- **影响**：契约 §13 要求“项目内只保存脱敏样例与合成测试数据……不得写入真实账号、令牌、个人路径”。这些是受 Git 跟踪的文档，包含所有者本机用户名与目录路径，公开仓库会泄露本机路径信息。运行产物本身经检查干净（`smoke3-*` 的 `report.json`/`report.md`/`trace.jsonl`/`verdicts.json`/`plan.json`/`run.json` 无 `/Users/`）。
+- **位置**：`docs/engineering.md:32`（原为本机主目录下的 `orca/workspaces/TapJury/<角色>` 绝对路径）；`docs/qa/T-005-notes-sample.md:8,48`；`samples/notes-app/acceptance.md:62`。
+- **影响**：契约 §13 要求“项目内只保存脱敏样例与合成测试数据……不得写入真实账号、令牌、个人路径”。这些是受 Git 跟踪的文档，包含所有者本机用户名与目录路径，公开仓库会泄露本机路径信息。运行产物本身经检查干净（`smoke3-*` 的 `report.json`/`report.md`/`trace.jsonl`/`verdicts.json`/`plan.json`/`run.json` 无本机主目录路径）。
 - **建议**：将这些工作树示例改为相对路径或占位符（如 `<repo>/../workspaces/TapJury/<角色>`），由对应文档负责人（TJLead/TJQA）修改；无需改代码。
-- **应补检查**：`git grep -n "/Users/"` 在仓库源文件与文档中仅剩测试用合成路径（`/Users/alice`、`/Users/bob` 等）。
+- **应补检查**：按本机主目录绝对路径模式 `git grep` 仓库源文件与文档，仅应剩测试用合成路径（`~/alice`、`~/bob` 等合成示例形式）。
 
 ### Nit 级观察
 
-- **n-01**：隔离 Chrome profile 在 `<run_dir>/browser/<case_id>/` 下，Chrome 自身写的 `LOG` 等文件含 `user_data_dir` 的绝对路径（只读检查 `smoke3-buggy/browser/**` 发现 27 个文件含 `/Users/` 片段）；契约规定 profile 不入报告且 `.gitignore` 忽略 `.tapjury/`，但若用户整目录归档/分享 run 目录仍会带出本机路径。建议在 README/报告中提示不要分发 `browser/`，或会话结束/运行结束后清理 profile（需评估对复测无影响）。
+- **n-01**：隔离 Chrome profile 在 `<run_dir>/browser/<case_id>/` 下，Chrome 自身写的 `LOG` 等文件含 `user_data_dir` 的绝对路径（只读检查 `smoke3-buggy/browser/**` 发现 27 个文件含本机主目录绝对路径片段）；契约规定 profile 不入报告且 `.gitignore` 忽略 `.tapjury/`，但若用户整目录归档/分享 run 目录仍会带出本机路径。建议在 README/报告中提示不要分发 `browser/`，或会话结束/运行结束后清理 profile（需评估对复测无影响）。
 - **n-02**：`tapjury stop`/SIGINT 在操作者 LLM 请求进行中只置位 `stop_event`，不会取消已发出的 HTTP 请求；`runner.py` 在请求返回后、动作前再次检查停止（不会发起新 UI 动作），但进程退出可被单次超时（默认 60s）与最多 2 次重试+退避延迟（最坏约 3×60s+1.5s）。可接受，建议文档写明“停止生效≠立即退出”；如要更低时延可为 LLM 调用引入可中断的超时检查。
 - **n-03**：`finalize_verdict` 只做结构证据校验（`verdict.py:84-130`），同一 observation step 可用于满足多个不同检查点（例如全部引用 step 0）而不会被降级；这是契约 §6 规则 2 的边界，需由判定提示与判定模型保证语义一致。若后续要增强，可在校验/提示中要求不同检查点引用与“检查点语义相符”的步骤，但应先改契约。
 - **n-04**：`tests/core/test_live_smoke.py:23-30` 在显式启用 `TAPJURY_LIVE_TESTS=1` 后若端点请求失败会 `pytest.skip("BLOCKED: …")`，CI 结果表现为 skipped 而非 failed，易掩盖真实回归；建议区分“未配置（skip）”与“已启用但请求失败（fail）”，或在测试说明中明确该行为。
@@ -178,7 +178,7 @@
 | §10 复测与对比 | ⚠️ 基本符合，有 M-01、m-02 | CLI 派生仅选中的 must case、`plan_id` 加 `-retest`、换 `target.version`/可选 `--entry`、原 plan 用户/seed/判据复用；新运行目录、`retest_of`、`comparison` 三态、`evidence_before/after`、`note`（已验证 1/2 等）、新 run 的 `issues[].retest`、原运行字节不变（快照测试与被拒写入测试）均符合；`smoke3-retest-C` 实测结构符合。**偏差**：原报告证据在 Markdown 的错链（M-01）；`--runs-dir` 落在原目录内部时先写后拒（m-02）。 |
 | §11 CLI 与退出码 | ✅ 基本符合（见 m-02、m-03） | 六个子命令与参数、默认 `.tapjury/runs`、`--json` 摘要字段、退出码 0/1/2/3/4（`PlanError`/用法→3、基础设施→4）、`stop` 原子写且已结束 no-op、SIGINT 等价 stop_all 且仍生成报告、`status` 只读、`report` 仅重生成、`handle` 勾选；均有测试或实跑。m-02、m-03 为输入路径边界加固项。 |
 | §12 平台与宿主声明 | ⚠️ 基本符合，有 m-05、m-06 | `platform_support` 仅 web 可 `tested_in_this_run`，桌面/Android/iOS 恒 `not_verified`；`docs/hosts/*.md` 与 Skill 明确“宿主实际调用尚未实测/未验收”，未夸大；但合并状态文案过期（m-06）、无会话时 web 仍标实测（m-05）。 |
-| §13 脱敏 | ⚠️ 基本符合，有 M-02、m-08、n-01 | 轨迹/提示/verdicts/session/report 写入前均经 `redact_text`/`redact_obj`（含 `safety.redact` 与 LLM token 字面量）；实查 `smoke3-*` 的 report/trace/verdicts/plan/run 无 `/Users/`、邮箱或 `sk-` 模式；报告 Markdown 对不可信文本做 HTML/Markdown 转义（`tests/report/test_markdown.py` 注入用例通过）。**缺口**：令牌经 3xx 重定向外发（M-02）；受控文档含本机路径（m-08）；Chrome profile 日志含路径（n-01）；截图脱敏依赖合成数据（无图像级检查）。 |
+| §13 脱敏 | ⚠️ 基本符合，有 M-02、m-08、n-01 | 轨迹/提示/verdicts/session/report 写入前均经 `redact_text`/`redact_obj`（含 `safety.redact` 与 LLM token 字面量）；实查 `smoke3-*` 的 report/trace/verdicts/plan/run 无本机主目录路径、邮箱或 `sk-` 模式；报告 Markdown 对不可信文本做 HTML/Markdown 转义（`tests/report/test_markdown.py` 注入用例通过）。**缺口**：令牌经 3xx 重定向外发（M-02）；受控文档含本机路径（m-08）；Chrome profile 日志含路径（n-01）；截图脱敏依赖合成数据（无图像级检查）。 |
 | §14 测试与验证 | ✅ 基本符合（见 m-06） | `TAPJURY_HEADLESS=1 uv run pytest -q` → 227 passed, 3 skipped；假执行器/假模型/假报告测试文件头均显式标注“非实机证据 / NOT real-device evidence”；真实 Chrome 测试（`tests/web` 10 项、`tests/samples` 28 项）实际运行无跳过；`test_live_smoke` 默认跳过并注明原因。**不足**：CLI 真实端到端仍为 2 个过期 skip 占位（m-06）。 |
 
 ## 5. 产品验收表（A01–A09）代码/证据层面核对
@@ -214,7 +214,7 @@ Minor/Nit（m-01～m-08、n-01～n-04）可在同一修复批次或后续补丁�
 3. **桌面 / Android / iOS**：T-010 尚在进行，无真实运行证据；按要求平台声明保持 `not_verified`。
 4. **上游核对（离线）**：未联网核对 `browser-use/jev-ultrafast@86e0096bf086cc327dccfc365e6cf06af38ac7e6` 与 `browser-harness==0.1.13.1` 的许可证文本与源码内容，仅依据仓库内记录复核了版本/复用范围/声明；m-07 需联网复核后落盘。
 5. **截图内容脱敏**：代码仅保证截图是隔离浏览器视口的页面 PNG，没有图像级遮挡/PII 检测；本审查未验证包含真实个人数据的页面或截图。
-6. **跨平台脱敏**：`shared.redact` 仅覆盖 `/Users/...` 与 `/home/...`，未覆盖 Windows 路径（`C:\Users\...`）；当前仅 macOS 环境验证。
+6. **跨平台脱敏**：`shared.redact` 仅覆盖 macOS/Linux 的 home 主目录绝对路径前缀（对应 `~/...`），未覆盖 Windows 路径（`C:\Users\...`）；当前仅 macOS 环境验证。
 7. **实机停止/中断竞态**：stop 语义由真实 Chrome 测试、真实 CLI + 假执行器测试与只读运行目录核对，未由审查员在真实 Chrome + 真实模型长跑中独立注入 SIGINT（TJQA T-008 E 项覆盖）。
 8. **网络外联抓包**：仅通过样例/fixture 测试断言本地页面无外部请求，未对真实 Chrome 做流量抓包；m-04 的越界导航为代码审阅结论。
 9. **第三方依赖供应链**：`uv.lock` 锁定版本已读；未独立核验 PyPI 包来源/哈希签名（离线环境）。
