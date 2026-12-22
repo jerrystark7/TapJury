@@ -2124,7 +2124,24 @@ def run_plan(
                 raise PlanError(
                     f"无法加载 Web 执行器 tapjury.web.WebExecutor：{exc}"
                 ) from None
-            actual_executor = WebExecutor(run_dir, snapshot.target)
+            def _on_frame(
+                case_id: str, rel_path: str, captured_ts_ms: int
+            ) -> None:
+                try:
+                    journal.emit(
+                        "frame",
+                        case_id=str(case_id),
+                        data={
+                            "path": str(rel_path),
+                            "ts_ms": int(captured_ts_ms),
+                        },
+                    )
+                except Exception:
+                    pass  # 帧事件失败绝不能影响执行循环
+
+            actual_executor = WebExecutor(
+                run_dir, snapshot.target, on_frame=_on_frame
+            )
         stop_state = _StopState()
         results: list[dict[str, Any] | None] = [None] * len(must_cases)
 
