@@ -110,7 +110,13 @@ def match_irreversible(
 
 
 def is_public_ip(address: str) -> bool:
-    """True only for public unicast IPs (rejects loopback/private/link-local/metadata/reserved)."""
+    """True only for public unicast IPs.
+
+    Rejects loopback, private, CGNAT/shared (100.64.0.0/10), link-local,
+    metadata, reserved, multicast and unspecified addresses, including
+    IPv4-mapped IPv6 forms (``::ffff:a.b.c.d``). ``is_global`` is required so
+    shared/reserved ranges that lack ``is_private`` (e.g. CGNAT) still fail.
+    """
     text = str(address or "").strip()
     if not text:
         return False
@@ -122,6 +128,8 @@ def is_public_ip(address: str) -> bool:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    if not ip.is_global:
+        return False
     return not (
         ip.is_private
         or ip.is_loopback

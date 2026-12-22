@@ -1094,3 +1094,74 @@ def test_public_limits_self_target_rate_and_cleanup(public_env, monkeypatch) -> 
     _write_json(orig / "plan.json", hardened)
     status, data = a.post(f"/api/runs/{orig.name}/retest", {"case_id": "N-01", "target_version": "C", "model_config": mc})
     assert status == 202 and data["run_id"]
+
+
+def test_public_ip_rejects_cgnat_and_public_shells_require_ownership(public_env, monkeypatch) -> None:
+    from tapjury.core import models as core_models
+
+    web_dir = public_env.config.web_dir
+    (web_dir / "live").mkdir(parents=True, exist_ok=True)
+    (web_dir / "live" / "live.html").write_text("<!doctype html><title>live</title>", encoding="utf-8")
+    (web_dir / "report").mkdir(parents=True, exist_ok=True)
+    (web_dir / "report" / "report.html").write_text("<!doctype html><title>report</title>", encoding="utf-8")
+
+    for bad in (
+        "100.64.0.1",
+        "100.100.100.200",
+        "100.127.255.254",
+        "::ffff:100.64.0.1",
+        "[::ffff:100.64.0.1]",
+        "127.0.0.1",
+        "::ffff:127.0.0.1",
+        "169.254.169.254",
+        "10.0.0.1",
+        "0.0.0.0",
+        "::1",
+        "198.18.0.1",
+    ):
+        assert server_app._is_public_ip(bad) is False, bad
+    for good in ("8.8.8.8", "93.184.216.34", "2606:4700:4700::1111", "::ffff:8.8.8.8"):
+        assert server_app._is_public_ip(good) is True, good
+    assert server_app._validate_public_target("http://100.64.0.1/") is False
+    assert server_app._validate_public_target("http://[::ffff:100.64.0.1]/") is False
+    assert server_app._validate_public_target("https://100.100.100.200/") is False
+    assert server_app._validate_public_target("https://93.184.216.34/") is True
+
+    monkeypatch.setattr(
+        core_models,
+        "test_connection",
+        lambda kind, config, **kw: {"ok": True, "status": "connected", "message": "ok", "http_status": 200, "latency_ms": 1},
+    )
+    spawned: list[str] = []
+
+    def fake_spawn(config, plan_path, run_id, max_steps=None, env_extra=None):
+        spawned.append(run_id)
+
+    monkeypatch.setattr(server_app, "spawn_plan_run", fake_spawn)
+    a = _Browser(public_env)
+    b = _Browser(public_env)
+    assert a.get("/")[0] == 200 and b.get("/")[0] == 200
+    mc = {"deepseek": {"api_key": "sk-USER-A-KEY-000000000000"}}
+    status, data = a.post("/api/analyze", {"url": "http://100.64.0.1/", "model_config": mc})
+    assert status == 400 and data["code"] == "target_not_allowed"
+    status, data = a.post("/api/analyze", {"url": "http://[::ffff:100.64.0.1]/", "model_config": mc})
+    assert status == 400 and data["code"] == "target_not_allowed"
+    # Unknown safe run ids return 404 shells in public mode; replay stays public.
+    assert a.get("/live/r-20261222T000000Z-0000")[0] == 404
+    assert a.get("/report/r-20261222T000000Z-0000")[0] == 404
+    assert b.get("/live/replay-demo")[0] == 200
+    assert b.get("/report/replay-demo")[0] == 200
+    # Owned pending run: owner gets the shell, another session gets 404.
+    status, data = a.post("/api/runs", {"plan": _public_plan_dict(), "model_config": mc})
+    assert status == 202 and data["run_id"]
+    run_id = data["run_id"]
+    assert a.get(f"/live/{run_id}")[0] == 200
+    assert b.get(f"/live/{run_id}")[0] == 404
+    assert b.get(f"/report/{run_id}")[0] == 404
+    # Completed on-disk run: owner allowed, foreign session 404.
+    run_dir = public_env.runs_dir / run_id
+    _write_json(run_dir / "run.json", {"schema_version": 1, "run_id": run_id, "status": "completed", "cases_planned": ["N-01"]})
+    assert a.get(f"/live/{run_id}")[0] == 200
+    assert a.get(f"/report/{run_id}")[0] == 200
+    assert b.get(f"/live/{run_id}")[0] == 404
+    assert b.get(f"/report/{run_id}")[0] == 404

@@ -628,6 +628,20 @@ class TapJuryServer(ThreadingHTTPServer):
                 pass
             threading.Thread(target=self._ttl_loop, daemon=True).start()
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Avoid noisy tracebacks (with local paths) for dropped connections."""
+        exc = sys.exc_info()[1]
+        if isinstance(
+            exc,
+            (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError),
+        ):
+            return
+        name = type(exc).__name__ if exc is not None else "error"
+        try:
+            sys.stderr.write(f"tapjury server: request handling failed ({name})\n")
+        except Exception:
+            pass
+
     # -- v3.1 public-mode resource governance (T-032 V-04) ------------------
     def allow_rate(self, session_id: str, bucket: str, limit: int, window: float) -> bool:
         now = time.monotonic()
@@ -913,6 +927,17 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         owner = self.server.owner_of(run_id)  # type: ignore[attr-defined]
         return bool(owner) and owner == self._session()
 
+    def _run_shell_allowed(self, run_id: str) -> bool:
+        """Public mode only serves live/report shells for accessible runs (F-07)."""
+        cfg = self.cfg
+        if not cfg.public_mode:
+            return True
+        found = _run_dir_for(cfg, run_id)
+        if found is not None:
+            return self._can_access_run(run_id, found[1])
+        pending = self.server.pending_entry(run_id)  # type: ignore[attr-defined]
+        return bool(pending) and pending.get("owner") == self._session()
+
     def _send_bytes(
         self,
         status: int,
@@ -921,23 +946,27 @@ class TapJuryHandler(BaseHTTPRequestHandler):
         *,
         close: bool = False,
     ) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        new_session = getattr(self, "_new_session", "")
-        if self.cfg.public_mode and new_session:
-            secret = self.server.session_secret  # type: ignore[attr-defined]
-            value = _make_session_cookie_value(secret, new_session)
-            self.send_header(
-                "Set-Cookie",
-                f"{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Secure",
-            )
-            self._new_session = ""
-        if close:
-            self.send_header("Connection", "close")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            new_session = getattr(self, "_new_session", "")
+            if self.cfg.public_mode and new_session:
+                secret = self.server.session_secret  # type: ignore[attr-defined]
+                value = _make_session_cookie_value(secret, new_session)
+                self.send_header(
+                    "Set-Cookie",
+                    f"{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Secure",
+                )
+                self._new_session = ""
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             self.close_connection = True
-        self.end_headers()
+            return
         if self.command != "HEAD":
             try:
                 self.wfile.write(body)
@@ -1259,6 +1288,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             if _serve_static_child(self, web / "live", rest):
                 return
             if is_safe_run_id(rest):
+                if not self._run_shell_allowed(rest):
+                    return self._not_found()
                 return self._send_file(web / "live" / "live.html")
             return self._not_found()
         if decoded.startswith("/report/assets/"):
@@ -1268,6 +1299,8 @@ class TapJuryHandler(BaseHTTPRequestHandler):
             if _serve_static_child(self, web / "report", rest):
                 return
             if is_safe_run_id(rest):
+                if not self._run_shell_allowed(rest):
+                    return self._not_found()
                 return self._send_file(web / "report" / "report.html")
             return self._not_found()
         if decoded.startswith("/runs/"):
