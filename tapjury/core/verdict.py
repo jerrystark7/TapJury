@@ -6,8 +6,10 @@ Implements the TJCore validation rules in docs/contracts.md section 6:
    cases that never started).
 2. PASS/FAIL require every ``evidence_required`` checkpoint to appear in
    ``evidence`` with an integer step that has an observation event in the trace
-   and a non-empty summary; otherwise downgrade to BLOCKED and list what is
-   missing.
+   and a non-empty summary that states a positively observed fact; a summary
+   that admits the checkpoint condition was not observed / does not exist /
+   has no positive evidence is not legal evidence; otherwise downgrade to
+   BLOCKED and list what is missing.
 3. FAIL requires ``issue.category`` in {data_loss, functional, ux} and a
    non-empty ``issue.signature``; otherwise downgrade to BLOCKED with missing
    containing "判定输出不完整：issue".
@@ -17,7 +19,8 @@ Implements the TJCore validation rules in docs/contracts.md section 6:
 """
 from __future__ import annotations
 
-from typing import Any, Iterable
+import re
+from typing import Any, Iterable, Mapping
 
 from tapjury.shared.models import PRIORITY_BY_CATEGORY, Case
 from tapjury.shared.paths import utc_now
@@ -81,14 +84,209 @@ def _redact_verdict(verdict: dict[str, Any], literals: tuple[str, ...]) -> dict[
     return out
 
 
+# Explicit self-admissions that the reference is not positive evidence. These
+# are rejected regardless of the checkpoint wording.
+_NEGATIVE_SUMMARY_META_PHRASES = (
+    "无正面证据",
+    "没有正面证据",
+    "缺少正面证据",
+    "缺乏正面证据",
+    "无任何正面证据",
+    "无证据可引用",
+    "无可引用证据",
+    "没有可引用的证据",
+    "无有效证据",
+    "没有有效证据",
+    "无合法证据",
+    "无法作为证据",
+    "不能作为证据",
+    "不能作为有效证据",
+    "不构成证据",
+    "无法提供证据",
+    "未提供证据",
+    "无证据支持",
+    "没有证据支持",
+    "指向不存在的",
+    "no positive evidence",
+    "no evidence available",
+    "cannot be used as evidence",
+    "not valid evidence",
+)
+
+# Negated observation statements ("未出现", "未观察到", "不存在", "未见"...).
+# A matched phrase is only rejected when it is not a safe absence-of-defect
+# observation such as "页面未出现报错，保存成功" for a no-error checkpoint.
+_NEGATED_OBSERVATION_ZH_RE = re.compile(
+    r"(?:"
+    r"(?:均|都|始终|一直|全程|全部|从未|从没|并|也|却|仍|仍未|尚未|还未|还)?未(?:曾)?(?:能|可)?"
+    r"(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现)"
+    r"|(?:没有|没)(?:观察到|观察|出现|看到|看见|见到|发现|找到|显示|展示|呈现)"
+    r"|不存在"
+    r"|未见(?:到)?"
+    r"|无法(?:观察到|观察|看到|看见|查看|确认到)"
+    r"|未能(?:观察到|观察|看到|看见|确认到)"
+    r"|(?:看|找)不到|看不见"
+    r"|(?:(?:没有|没|并无)(?:任何|该|此|这个|那个)?"
+    r"|无(?!需|须|论|疑|比|限|关|误|穷|缘|视|线|声|形|色|数|尽|止|瑕|缝))"
+    r"[^，。；;,\n]{0,12}"
+    r"(?:按钮|控件|入口|选项|字段|文本|文字|标签|链接|标题|正文|列表|页面|界面|提示|元素|图标|菜单|弹窗|内容|结果)"
+    r")"
+)
+_NEGATED_OBSERVATION_EN_RE = re.compile(
+    r"(?:"
+    r"\bnot\s+(?:observed|seen|visible|found|shown|displayed|present)\b"
+    r"|\bnever\s+(?:appeared|shown|displayed|observed)\b"
+    r"|\bdid\s+not\s+(?:appear|show|display)\b"
+    r"|\bdoes\s+not\s+exist\b|\bnon-?existent\b"
+    r"|\bcannot\s+be\s+(?:observed|seen)\b"
+    r"|\bunable\s+to\s+observe\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Defect/error words whose absence ("未出现报错", "无异常") is a positive
+# observation, not a self-admission of missing evidence.
+_ABSENCE_SAFE_DEFECT_TERMS = (
+    "报错",
+    "错误",
+    "异常",
+    "失败",
+    "崩溃",
+    "闪退",
+    "乱码",
+    "截断",
+    "丢失",
+    "警告",
+    "告警",
+    "缺陷",
+    "故障",
+    "卡顿",
+    "卡死",
+    "白屏",
+    "黑屏",
+    "遮挡",
+    "残留",
+    "重复",
+    "空值",
+    "空白",
+    "问题",
+    "弹窗",
+    "error",
+    "exception",
+    "crash",
+    "failure",
+    "failed",
+    "truncat",
+    "garbled",
+    "data loss",
+)
+
+# Checkpoint obligations that are about the absence of something.
+_NEGATIVE_CONDITION_RE = re.compile(
+    r"(?:"
+    r"未出现|没有出现|不出现|未显示|不显示|未发现|未找到|未见|"
+    r"不包含|不含|不再(?:出现|显示)|消失|不可见|"
+    r"未报错|不出错|没有报错|没有错误|没有异常|"
+    r"无(?:报错|错误|异常|失败|乱码|截断|警告|告警|问题|缺陷|故障|白屏|空白|弹窗|残留|丢失|重复)|"
+    r"无误|不存在(?!的)|"
+    r"未(?:发生|触发)|没有(?:发生|触发)|无任何|"
+    r"\bno\s+(?:errors?|exceptions?|failures?|warnings?|issues?)\b|"
+    r"\bwithout\s+(?:errors?|exceptions?|failures?|warnings?)\b|"
+    r"\bnot\s+(?:shown|displayed|visible|present)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_NEGATIVE_SUMMARY_META_RE = re.compile(
+    r"(?:无|没有|缺少|缺乏|未提供|无法提供)[^，。；;,\n]{0,12}正面证据"
+    r"|(?:无|没有)[^，。；;,\n]{0,10}可引用[^，。；;,\n]{0,10}证据"
+    r"|指向不存在的"
+)
+
+_SCOPE_BOUNDARY_RE = re.compile(r"[，。；;！!？?\n,/]|并且|同时|但是|不过|然而|且|但|而")
+
+
+def _negation_scope(text: str, start: int, end: int) -> str:
+    """Return the local phrase governed by a negated-observation match."""
+    next_boundary = _SCOPE_BOUNDARY_RE.search(text, end)
+    after_end = next_boundary.start() if next_boundary else len(text)
+    after = text[end:after_end].strip()
+    if after:
+        return after
+    boundaries = list(_SCOPE_BOUNDARY_RE.finditer(text, 0, start))
+    before_start = boundaries[-1].end() if boundaries else 0
+    return text[before_start:start].strip()
+
+
+def _negative_evidence_reason(summary: str, condition: str | None) -> str | None:
+    """Return a failure reason when a summary admits no positive observation.
+
+    Positive observations of absence-of-defect conditions (e.g. "页面未出现
+    报错，保存成功") are kept legal, while negative self-statements used to
+    satisfy an unobservable checkpoint (e.g. "均未出现…，无正面证据可引用")
+    are rejected.
+    """
+    text = summary.strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    for phrase in _NEGATIVE_SUMMARY_META_PHRASES:
+        haystack = lowered if phrase.isascii() else text
+        if phrase in haystack:
+            return (
+                "引用自述无正面证据/检查点条件未观察到"
+                f"（命中“{phrase}”）"
+            )
+    meta_match = _NEGATIVE_SUMMARY_META_RE.search(text)
+    if meta_match:
+        return (
+            "引用自述无正面证据/检查点条件未观察到"
+            f"（命中“{meta_match.group(0)}”）"
+        )
+
+    condition_text = condition.strip() if isinstance(condition, str) else ""
+    condition_is_absence = bool(condition_text) and bool(
+        _NEGATIVE_CONDITION_RE.search(condition_text)
+    )
+    condition_lower = condition_text.lower()
+    condition_mentions_defect = any(
+        term in condition_lower for term in _ABSENCE_SAFE_DEFECT_TERMS
+    )
+
+    for regex in (_NEGATED_OBSERVATION_ZH_RE, _NEGATED_OBSERVATION_EN_RE):
+        for match in regex.finditer(text):
+            scope = _negation_scope(text, match.start(), match.end()).lower()
+            scope_or_match = f"{match.group(0).lower()} {scope}"
+            has_defect_term = any(
+                term in scope_or_match for term in _ABSENCE_SAFE_DEFECT_TERMS
+            )
+            if has_defect_term and (
+                not condition_text
+                or condition_is_absence
+                or not condition_mentions_defect
+            ):
+                # Absence of a defect is a positive observation for this
+                # checkpoint (e.g. "未出现报错" when the condition is about
+                # no error rather than a visible failure).
+                continue
+            matched = match.group(0).strip()
+            return (
+                "引用自述无正面证据/检查点条件未观察到"
+                f"（命中“{matched}”）"
+            )
+    return None
+
+
 def _normalize_evidence(
     raw_evidence: Any,
     required_ids: list[str],
     observed_steps: set[int],
+    conditions: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Return (legal evidence references, failure reason per required id)."""
     entries = raw_evidence if isinstance(raw_evidence, list) else []
     required_set = set(required_ids)
+    condition_map = conditions or {}
     legal: list[dict[str, Any]] = []
     seen: set[tuple[str, int, str]] = set()
     failures: dict[str, list[str]] = {cp_id: [] for cp_id in required_ids}
@@ -104,7 +302,12 @@ def _normalize_evidence(
         summary = item.get("summary")
         step_ok = isinstance(step, int) and not isinstance(step, bool) and step in observed_steps
         summary_ok = isinstance(summary, str) and bool(summary.strip())
-        if step_ok and summary_ok:
+        negative_reason = (
+            _negative_evidence_reason(summary, condition_map.get(checkpoint))
+            if summary_ok
+            else None
+        )
+        if step_ok and summary_ok and negative_reason is None:
             key = (checkpoint, step, summary)
             if key not in seen:
                 seen.add(key)
@@ -118,6 +321,8 @@ def _normalize_evidence(
             )
         if not summary_ok:
             failures[checkpoint].append("summary 为空")
+        elif negative_reason is not None:
+            failures[checkpoint].append(negative_reason)
 
     missing_reasons: dict[str, str] = {}
     for cp_id in required_ids:
@@ -139,8 +344,9 @@ def evidence_reference_problems(
 
     Returns an empty list when every ``evidence_required`` checkpoint has at
     least one legal reference (verbatim id, observed integer step, non-empty
-    summary). This is used to drive the runner's single limited re-judgment;
-    final validation still goes through :func:`finalize_verdict`.
+    positively observed summary). This is used to drive the runner's single
+    limited re-judgment; final validation still goes through
+    :func:`finalize_verdict`.
     """
     if not isinstance(data, dict):
         return []
@@ -150,8 +356,9 @@ def evidence_reference_problems(
         return []
 
     required_ids = [cp.id for cp in case.evidence_required]
+    conditions = {cp.id: cp.when for cp in case.evidence_required}
     _legal, missing_by_checkpoint = _normalize_evidence(
-        data.get("evidence"), required_ids, observed_steps
+        data.get("evidence"), required_ids, observed_steps, conditions
     )
     if not missing_by_checkpoint:
         return []
@@ -228,8 +435,9 @@ def finalize_verdict(
     reason = _text(data.get("reason"))
     judge_missing = _dedupe(data.get("missing") if isinstance(data.get("missing"), list) else [])
     required_ids = [cp.id for cp in case.evidence_required]
+    conditions = {cp.id: cp.when for cp in case.evidence_required}
     legal_evidence, missing_by_checkpoint = _normalize_evidence(
-        data.get("evidence"), required_ids, observed_steps
+        data.get("evidence"), required_ids, observed_steps, conditions
     )
     ux_findings = _normalize_ux_findings(data.get("ux_findings"))
 

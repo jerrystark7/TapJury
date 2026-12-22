@@ -488,3 +488,68 @@ def test_operator_system_prompt_requires_closing_steps_before_done(
         "版本",
     ):
         assert forbidden not in rendered, f"operator prompt leaked {forbidden!r}"
+
+
+def test_judge_system_prompt_requires_positive_observation_not_negative_self_admission() -> None:
+    """非实机证据：仅断言判定器系统提示文本，不调用真实模型或浏览器。"""
+    system = JUDGE_SYSTEM_PROMPT
+    assert "evidence 的 summary 只能写该步画面中正面观察到的事实" in system
+    assert "引用可见文本/状态" in system
+    assert "未出现、不存在或无法观察，禁止在 evidence 中引用该检查点" in system
+    assert "必须列入 missing 并给 BLOCKED" in system
+    assert "禁止用“未出现/不存在/无正面证据”之类的负面自述充当证据引用" in system
+    assert "禁止用“未出现/不存在/无正面证据可引用”之类的负面自述充当证据引用" in system
+    assert "无法观察的检查点不得编造正面证据" in system
+    assert "必须保持缺失、在 missing 中说明原因并给 BLOCKED" in system
+    for forbidden in (
+        SECRET_USER_NAME,
+        SECRET_PERSONA,
+        SECRET_GOAL,
+        SECRET_PRECONDITIONS,
+        SECRET_PRODUCT_NAME,
+        SECRET_VERSION,
+        SECRET_TARGET_NOTES,
+        SECRET_CASE_TITLE,
+        SECRET_FEATURE,
+    ):
+        assert forbidden not in system
+
+
+def test_review_and_rejudge_prompts_require_missing_blocked_without_fabrication(
+    tmp_path: Path,
+) -> None:
+    """非实机证据：仅断言复核/重判提示文本与隔离，不调用真实模型或浏览器。"""
+    plan = make_plan(tmp_path)
+    case = plan.case("N-01")
+    system, messages = build_judge_request(
+        case,
+        sample_trace(),
+        finish_reason="stopped",
+        operator_summary="被停止",
+        redact_literals=plan.safety.redact,
+        review=True,
+    )
+    content = messages[0]["content"]
+    assert "复核与重判不得新增或编造证据" in system
+    assert "不得编造正面证据" in system
+    assert "无法观察、未出现或不存在的检查点必须保持缺失并给 BLOCKED" in system
+    assert "在 missing 中写入缺失检查点 id 与原因" in system
+
+    system_done, messages_done = build_judge_request(
+        case,
+        sample_trace(),
+        finish_reason="done",
+        operator_summary="完成",
+        redact_literals=plan.safety.redact,
+        correction="证据引用校验未通过：impossible_probe：引用自述无正面证据",
+    )
+    correction_content = messages_done[0]["content"]
+    assert "上一次输出无效" in correction_content
+    assert "重判要求" in correction_content
+    assert "不得新增操作、编造观察或新增正面证据" in correction_content
+    assert "不得新增或编造证据" in correction_content
+    assert "必须保持缺失并写入 missing" in correction_content
+    assert "并给 BLOCKED" in correction_content
+    assert "停止/受阻复核" not in system_done
+    assert "停止/受阻复核" in content
+    assert "停止/受阻复核" in system

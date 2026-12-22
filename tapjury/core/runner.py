@@ -1160,7 +1160,12 @@ def _format_rejudge_correction(
     )
     lines.append(
         "要求：仅为每个必须检查点引用上述合法 id（逐字一致），step 只能取上述整数步，"
-        "summary 非空；FAIL 仍需完整 issue。请基于同一轨迹重新输出完整 JSON。"
+        "summary 必须陈述该步画面中正面观察到的事实（不得使用“未出现/不存在/无正面证据”等负面自述）；"
+        "FAIL 仍需完整 issue。"
+    )
+    lines.append(
+        "不可观察的检查点（条件在轨迹中未出现、不存在或无法观察）不得编造正面证据或勉强引用："
+        "必须写入 missing 并给 BLOCKED（含检查点 id 与原因）。请基于同一轨迹重新输出完整 JSON。"
     )
     return "\n".join(lines)
 
