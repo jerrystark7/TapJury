@@ -64,15 +64,18 @@
 
   // T-036 B4: stable short name + role. Names containing "·" keep their
   // explicit split; otherwise map known user ids to brand short names and
-  // keep the original name as the role (unknown ids keep the original name).
+  // keep the original name as the role. Unknown ids use the original name as
+  // the short name with no role (same as tapjury/report/identity.py and
+  // web/report/report.js), so a single-token name is never shown twice.
   function resolveIdentity(userId, rawName) {
     const uid = String(userId || '').trim();
     const raw = String(rawName || '').trim();
     if (raw) {
       const parts = splitName(raw);
       if (parts.role && parts.short) return { short: parts.short, role: parts.role };
-      const mapped = BRAND_SHORT_NAMES[uid] || BRAND_SHORT_NAMES[uid.toUpperCase()] || raw;
-      return { short: mapped, role: raw };
+      const mapped = BRAND_SHORT_NAMES[uid] || BRAND_SHORT_NAMES[uid.toUpperCase()];
+      if (mapped) return { short: mapped, role: raw };
+      return { short: raw, role: '' };
     }
     const mapped = BRAND_SHORT_NAMES[uid] || BRAND_SHORT_NAMES[uid.toUpperCase()] || uid;
     return { short: mapped, role: '' };

@@ -134,9 +134,13 @@
     `safety.require_public_ips: true` 时，在上述 HTTP/CDP Fetch（主页、每跳 3xx、
     子资源、OOPIF/worker 子 target）与 WebSocket 放行前，每次请求都调用
     `tapjury.shared.safety.resolve_public_host(host, getaddrinfo=socket.getaddrinfo)`
-    重新解析并拒绝任何非公网单播地址（含解析失败/重绑定）；阻断记入
+    重新解析并拒绝任何非公网单播地址（含解析失败）；阻断记入
     `blocked_requests`（顶层为 blocked navigation），WS 以 code 1008 关闭。
     `start_session` / `open_app` 入口导航同样经过守卫；缺省/False 行为不变。
+    **已知残余（N-10，check-then-use）**：每次请求前复验 DNS 并拒绝非公网地址，
+    但校验查询与 Chromium 自身连接解析是两次独立 DNS 查询，校验结果未与浏览器
+    连接解析绑定（未把已校验 IP 固定给浏览器），短 TTL DNS 重绑定仍存在竞争窗口；
+    生产部署应以出站网络策略限制访问私网/元数据网段作为纵深防御。
   - **WebSocket（`context.route_web_socket`）**：`ws://` 映射 `http://`、
     `wss://` 映射 `https://` 后套用同一 allow-list 与回环/`allow_remote`
     规则；允许的连接 `connect_to_server()` 正常建立，越界连接不连接服务端并以

@@ -265,6 +265,13 @@ probe_connection(
   等）→ `Fetch.failRequest("BlockedByClient")`（WS 不连接并 `close(code=1008)`），
   脱敏 URL 记入 `blocked_requests`（≤5），顶层导航记入 blocked navigation。
   `about:`/`data:`/`blob:` 仍按原规则直接放行；非 http(s) 其他 scheme 仍阻断。
+- **已知残余（N-10，DNS check-then-use）**：运行时对每个请求/重定向/子资源/OOPIF/WS
+  都用 `resolve_public_host` 重新解析并拒绝非公网地址，但校验查询与 Chromium 自身
+  连接解析是两次独立 DNS 查询，校验结果未与浏览器连接解析绑定（未把已校验 IP
+  固定给浏览器，未使用 host-resolver-rules/连接层 IP 校验），短 TTL DNS 重绑定仍
+  存在“校验时公网、浏览器解析时私网”的竞争窗口；现有测试用假解析器模拟第二次
+  查询失败，未覆盖检查组与浏览器视图不一致的真实时序。生产部署应以出站网络策略
+  限制访问私网/元数据网段作为纵深防御。
 - 初始 `start_session` 入口导航与 `open_app` 新页面入口都在 `Fetch.enable` 之后
   `goto`，因此同样经过该守卫；被阻断时 `start_session` 抛
   `WebExecutorError("blocked out-of-scope navigation: …")`，`open_app` 返回

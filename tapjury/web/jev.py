@@ -67,6 +67,7 @@ DEFAULT_TEXT_MODEL = "deepseek-chat"
 JEV_RETRY_STATUSES = frozenset({429, 529, 503})
 JEV_MAX_ATTEMPTS = 3
 JEV_BACKOFF_S = 0.5
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # N-07: bounded response read (2 MiB)
 
 # Instructions copied from jev_ultrafast/questions.py (MIT, Browser Use).
 NEXT_ACTION = """Advance the user's entire goal from the CURRENT page using one operation.
@@ -251,6 +252,44 @@ def _is_timeout(exc: BaseException) -> bool:
     return "timed out" in str(reason).lower()
 
 
+def _read_response_limited(response: Any) -> bytes:
+    """Read a Jev response body with the module size limit (N-07).
+
+    Rejects an oversized ``Content-Length`` up front and otherwise reads at
+    most ``MAX_RESPONSE_BYTES + 1`` bytes, so a hostile/broken endpoint can
+    never grow memory without bound. Never includes response data in errors.
+    """
+    limit = MAX_RESPONSE_BYTES
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        try:
+            declared = headers.get("Content-Length")
+        except Exception:
+            declared = None
+        if declared is not None:
+            try:
+                if int(str(declared).strip()) > limit:
+                    raise JevProtocolError("Jev response too large; no action executed.")
+            except ValueError:
+                pass
+    try:
+        raw = response.read(limit + 1)
+    except TypeError:
+        # Test doubles may implement read() without a size argument.
+        raw = response.read()
+    if raw is None:
+        return b""
+    if isinstance(raw, str):
+        data = raw.encode("utf-8", "replace")
+    elif isinstance(raw, (bytes, bytearray)):
+        data = bytes(raw)
+    else:
+        data = str(raw).encode("utf-8", "replace")
+    if len(data) > limit:
+        raise JevProtocolError("Jev response too large; no action executed.")
+    return data
+
+
 def _post_json(
     url: str,
     api_key: str,
@@ -281,7 +320,7 @@ def _post_json(
         )
         try:
             with _OPENER.open(request, timeout=timeout_s) as response:
-                raw = response.read()
+                raw = _read_response_limited(response)
         except urllib.error.HTTPError as exc:
             code = int(exc.code)
             if code in JEV_RETRY_STATUSES and attempt < JEV_MAX_ATTEMPTS - 1:
