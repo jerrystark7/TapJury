@@ -31,6 +31,7 @@ LIVE_EVENT_TYPES = (
     "status",
     "observation",
     "action",
+    "frame",
     "verdict",
     "run_finished",
 )

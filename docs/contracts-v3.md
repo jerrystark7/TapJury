@@ -70,3 +70,17 @@ T-025 · 负责人 TJLead · 2026-12-22 · 基线 main `fb5d1cf`（其前 `68545
 | T-028 模型设置 UI + Skill | TJBridge | T-026 | 模型设置界面（状态/测试连接/清除/错误）、Skill 实况链接与命令 |
 | T-029 设备/App 状态 | TJDevice | — | 本地执行器连接与 App 页状态（不可用如实显示） |
 | T-030 验收/审查/发布 | TJQA、TJReview、TJLead | 全部 | 真实验收（15s+ 三窗录屏、自测、DeepSeek+Jev）、同 SHA 审查、推送与腾讯云部署 |
+
+## 7. v3.2 活动画面（T-030R R2/R4，T-049 起）——`frame` 事件与执行器回调契约
+
+为满足 T-030R“连续活动画面及采集时序证据”要求，新增真实浏览器源画面连续采集（CDP `Page.startScreencast` 真实帧，不补造中间帧）：
+
+- **共享事件**：`tapjury/shared/live.py` `LIVE_EVENT_TYPES` 新增 `"frame"`。事件形状（经 `LiveJournal.emit`）：
+  `{"seq": n, "ts": "...", "ts_ms": <emit epoch ms>, "run_id": "...", "case_id": "N-01", "type": "frame", "data": {"path": "live/frames/N-01/f-000001.jpg", "ts_ms": <capture epoch ms>}}`
+  - `path` 为相对 run 目录的安全路径（`live/frames/<case_id>/<file>.jpg`），经脱敏；不含任何凭据/思考。
+  - 可选附加键：`step`（采集时该 case 当前 step 整数，若可得）、`seq_in_case`（帧序号，可选）。
+- **执行器回调（TJWeb `WebExecutor`）**：`WebExecutor(run_dir, target, on_frame=None)`；`on_frame` 可选可调用对象，签名 `on_frame(case_id: str, rel_path: str, captured_ts_ms: int)`。仅在真实 screencast 帧落盘后调用；静止/无变化时不产生新帧（同内容去重），节流上限约 5 fps，每 session 有帧数上限；frame 文件写入 `<run_dir>/live/frames/<case_id>/`（JPEG，≤1280×800）。文件为真实浏览器画面（测试仅合成数据；不得含真实密钥）。
+- **Runner（TJCore）**：`run_plan` 自建 `WebExecutor` 时传入回调，将 `frame` 事件写入 live journal（`journal.emit("frame", case_id=case_id, data={"path": rel, "ts_ms": captured_ts_ms, "step": <当前 step 若可得>})`）；不得阻塞/抛错影响执行循环。
+- **服务端（TJLead）**：`/runs/<run_id>/live/frames/...` 已由既有 `/runs/<id>/<rel>` 白名单（`live` 目录，无 `browser/**`）提供，`Content-Type: image/jpeg`，跨会话隔离沿用。
+- **实况页（TJWeb `web/live/live.js`）**：收到 `frame` 事件时预加载并显示该真实活动帧（含采集时刻/间隔/最近命中信息，供逐窗核对采集时刻与显示延迟）；仅当运行存在 frame 事件时方可显示“活动画面”（如 badge 文本），无 frame 的旧运行/回放保留“步骤快照”标识且不补造中间帧；不得破坏 T-036 B1 时序（移动期间操作前画面、单次涟漪、预加载换帧无白屏）与 B4 身份/判定。
+- **样例（R4）**：`samples/replay-demo` 从新候选真实运行重新生成（脱敏、含真实 `moves` 与真实活动帧/采集时序），官网固定样例链接与测试随新 run_id 更新，不借用访客运行、不给旧落点补动画。
