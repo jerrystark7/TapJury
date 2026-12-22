@@ -1778,3 +1778,520 @@ def test_live_stub_sse_helper_unit():
     assert ev["schema_version"] == 1 and ev["seq"] == 5 and ev["type"] == "action"
     assert ev["case_id"] == "A-01" and ev["run_id"] == RUN_ID
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", ev["ts"])
+
+
+# ------------------------------------- T-049 R1: one ripple per hit across renders
+
+_RIPPLE_ANIM_OBSERVER_JS = """() => {
+  const win = document.querySelector('.window[data-case-id="A-01"]');
+  const layer = win.querySelector('.ripples');
+  window.__rippleAnimStarts = [];
+  window.__rippleNodesAdded = [];
+  document.addEventListener('animationstart', (e) => {
+    const t = e.target;
+    if (t && t.classList && t.classList.contains('ripple')) {
+      window.__rippleAnimStarts.push({step: t.dataset.step || '', name: e.animationName, t: performance.now()});
+    }
+  }, true);
+  new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      for (const node of m.addedNodes || []) {
+        if (node && node.nodeType === 1 && node.classList && node.classList.contains('ripple')) {
+          window.__rippleNodesAdded.push({step: node.dataset.step || '', t: performance.now()});
+        }
+      }
+    }
+  }).observe(layer, {childList: true});
+}"""
+
+
+@requires_chrome
+def test_live_r1_ripple_animates_once_across_frames_rerenders_and_other_updates(browser):
+    events: list[dict[str, Any]] = []
+    seq = 0
+
+    def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+    add("run_started", {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": [
+            {"user_id": "U1", "name": "小禾·新手", "color_index": 0},
+            {"user_id": "U2", "name": "阿迅·高频用户", "color_index": 1},
+        ],
+        "cases": [
+            {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建笔记", "priority": "P1", "scope": "must", "goal": "创建笔记"},
+            {"case_id": "A-02", "user_id": "U2", "user_name": "阿迅·高频用户", "title": "编辑笔记", "priority": "P1", "scope": "must", "goal": "编辑笔记"},
+        ],
+        "must_total": 2, "explore_total": 0,
+    })
+    add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建笔记", "priority": "P1", "title": "创建笔记"}, "A-01")
+    add("case_started", {"case_id": "A-02", "user_id": "U2", "user_name": "阿迅·高频用户", "goal": "编辑笔记", "priority": "P1", "title": "编辑笔记"}, "A-02")
+    add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01")
+    add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-02")
+    add("observation", _obs_data(0, "A-01"), "A-01")
+    add("observation", _obs_data(0, "A-02"), "A-02")
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(2)
+            page.wait_for_function("""() => {
+                const img = document.querySelector('.window[data-case-id="A-01"] .frame-img');
+                return !!(img && img.complete && img.naturalWidth > 0);
+            }""")
+            page.evaluate(_RIPPLE_ANIM_OBSERVER_JS)
+
+            moves = [[100, 100, 0], [200, 150, 150], [320, 220, 300]]
+            srv.state.push(make_event(101, "action", {
+                "step": 1, "type": "click", "ok": True, "error": None,
+                "description": "点击「保存」",
+                "target": {"id": "e1", "role": "button", "name": "保存"},
+                "hit": {"x": 320, "y": 220}, "focus": None, "scroll": None,
+                "element_box": {"x": 280, "y": 200, "width": 80, "height": 40},
+                "moves": moves,
+            }, case_id="A-01", ts=iso_at(30), run_id=RUN_ID))
+            srv.state.push(make_event(102, "observation", _obs_data(1, "A-01"), case_id="A-01", ts=iso_at(30.1), run_id=RUN_ID))
+            expect(page.locator('.window[data-case-id="A-01"] .ripple')).to_have_count(1, timeout=3000)
+
+            # While the ripple node is alive: focus/zoom/overview rerenders, another
+            # case's events, a same-step observation preload switch and a duplicate
+            # action must never restart the CSS animation (T-030R R1).
+            page.evaluate("""() => {
+                const win = document.querySelector('.window[data-case-id="A-01"]');
+                win.querySelector('.win-focus').click();
+                const zoom = win.querySelector('.win-zoom');
+                if (zoom && !zoom.hidden) zoom.click();
+                document.querySelector('#btn-overview').click();
+            }""")
+            srv.state.push(make_event(103, "status", {"state": "thinking", "label": "正在判断下一步"}, case_id="A-02", ts=iso_at(30.2), run_id=RUN_ID))
+            srv.state.push(make_event(104, "observation", _obs_data(1, "A-02"), case_id="A-02", ts=iso_at(30.3), run_id=RUN_ID))
+            srv.state.push(make_event(105, "observation", _obs_data(1, "A-01"), case_id="A-01", ts=iso_at(30.4), run_id=RUN_ID))
+            srv.state.push(make_event(106, "action", {
+                "step": 1, "type": "click", "ok": True, "error": None,
+                "description": "点击「保存」",
+                "target": {"id": "e1", "role": "button", "name": "保存"},
+                "hit": {"x": 320, "y": 220}, "focus": None, "scroll": None,
+                "element_box": {"x": 280, "y": 200, "width": 80, "height": 40},
+                "moves": moves,
+            }, case_id="A-01", ts=iso_at(30.5), run_id=RUN_ID))
+            page.wait_for_timeout(250)
+            data = page.evaluate("() => ({anim: window.__rippleAnimStarts, nodes: window.__rippleNodesAdded})")
+            step1_nodes = [n for n in data["nodes"] if n["step"] == "1"]
+            step1_anim = [a for a in data["anim"] if a["step"] == "1"]
+            assert len(step1_nodes) == 1, data["nodes"]
+            assert len(step1_anim) == 1, data["anim"]
+            assert all(a["name"] == "lj-ripple" for a in step1_anim)
+            expect(page.locator('.window[data-case-id="A-01"] .ripple')).to_have_count(0, timeout=3000)
+            assert errors == [], f"page errors: {errors}"
+
+
+# --------------------------------------------- T-049 R2: activity frames
+
+def _epoch_ms(iso: str) -> int:
+    from datetime import datetime, timezone
+    return int(datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def _frame_data(case_id: str, index: int | str, ts_ms: int, *, step: int | None = None) -> dict[str, Any]:
+    name = f"f-{index:06d}.jpg" if isinstance(index, int) else index
+    data: dict[str, Any] = {"path": f"live/frames/{case_id}/{name}", "ts_ms": ts_ms}
+    if step is not None:
+        data["step"] = step
+    return data
+
+
+_VIEW_OBSERVER_JS = """() => {
+  const win = document.querySelector('.window[data-case-id="A-01"]');
+  const img = win.querySelector('.frame-img');
+  const fit = win.querySelector('.frame-fit');
+  window.__viewLog = [];
+  const snap = () => window.__viewLog.push({
+    src: img.getAttribute('src') || '',
+    hidden: !!fit.hidden,
+    imgFrameTs: img.dataset.frameTs || '',
+    imgInterval: img.dataset.frameIntervalMs || '',
+    imgLatency: img.dataset.frameDisplayLatencyMs || '',
+    winFrameTs: win.dataset.frameTs || '',
+    winLatency: win.dataset.frameDisplayLatencyMs || '',
+    winCount: win.dataset.frameCount || '',
+  });
+  snap();
+  new MutationObserver(snap).observe(img, {attributes: true, attributeFilter: ['src', 'data-frame-step', 'data-frame-ts']});
+  new MutationObserver(snap).observe(fit, {attributes: true, attributeFilter: ['hidden']});
+}"""
+
+
+@requires_chrome
+def test_live_r2_frame_events_badge_preload_timing_order_and_trace(browser):
+    base_ms = _epoch_ms(iso_at(0))
+    events: list[dict[str, Any]] = []
+    seq = 0
+
+    def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+    add("run_started", {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": [{"user_id": "U1", "name": "小禾·新手", "color_index": 0}],
+        "cases": [{"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建笔记", "priority": "P1", "scope": "must", "goal": "创建一条笔记"}],
+        "must_total": 1, "explore_total": 0,
+    })
+    add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建一条笔记", "priority": "P1", "title": "创建笔记"}, "A-01")
+    add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01")
+    add("observation", _obs_data(0, "A-01"), "A-01")
+    events[0]["ts"] = iso_at(0)  # run start = base_ms; frame offsets are readable
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(1)
+            expect(page.locator("#snapshot-badge")).to_have_text("步骤快照")
+            page.wait_for_function("""() => {
+                const img = document.querySelector('.window[data-case-id="A-01"] .frame-img');
+                return !!(img && img.complete && img.naturalWidth > 0);
+            }""")
+            page.evaluate(_VIEW_OBSERVER_JS)
+
+            # First real activity frame -> badge switches to 活动画面.
+            srv.state.push(make_event(120, "frame", _frame_data("A-01", 1, base_ms + 1000, step=0), case_id="A-01", ts=iso_at(10), run_id=RUN_ID))
+            img = page.locator('.window[data-case-id="A-01"] .frame-img')
+            win = page.locator('.window[data-case-id="A-01"]')
+            expect(img).to_have_attribute("src", re.compile(rf"/runs/{RUN_ID}/live/frames/A-01/f-000001\.jpg"))
+            expect(page.locator("#snapshot-badge")).to_have_text("活动画面")
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 1000))
+            expect(img).to_have_attribute("data-frame-interval-ms", "0")
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 1000))
+            expect(win).to_have_attribute("data-frame-interval-ms", "0")
+            latency1 = int(img.get_attribute("data-frame-display-latency-ms") or "-1")
+            assert latency1 >= 0
+            assert int(win.get_attribute("data-frame-display-latency-ms") or "-1") >= 0
+            page.wait_for_function("""() => {
+                const i = document.querySelector('.window[data-case-id="A-01"] .frame-img');
+                return !!(i && i.complete && i.naturalWidth > 0);
+            }""")
+
+            # Second frame: interval from the previous displayed frame, preloaded swap.
+            srv.state.push(make_event(121, "frame", _frame_data("A-01", 2, base_ms + 1400, step=0), case_id="A-01", ts=iso_at(10.4), run_id=RUN_ID))
+            expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000002\.jpg"))
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 1400))
+            expect(img).to_have_attribute("data-frame-interval-ms", "400")
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 1400))
+            expect(win).to_have_attribute("data-frame-interval-ms", "400")
+            assert int(img.get_attribute("data-frame-display-latency-ms") or "-1") >= 0
+
+            # Out-of-order stale frame (older capture ts) is ignored, never rolls back.
+            srv.state.push(make_event(122, "frame", _frame_data("A-01", "stale-000099.jpg", base_ms + 1100, step=0), case_id="A-01", ts=iso_at(10.5), run_id=RUN_ID))
+            page.wait_for_timeout(250)
+            assert img.get_attribute("src") == f"/runs/{RUN_ID}/live/frames/A-01/f-000002.jpg"
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 1400))
+            expect(win).to_have_attribute("data-frame-count", "2")
+
+            # Trace drawer records activity frame timing evidence.
+            page.click("#btn-trace")
+            drawer = page.locator("#trace-drawer")
+            expect(drawer).to_be_visible()
+            trace_text = drawer.inner_text()
+            assert "活动帧 #1 · 采集 +1.00s · 间隔 0ms" in trace_text, trace_text
+            assert "活动帧 #2 · 采集 +1.40s · 间隔 400ms" in trace_text, trace_text
+            assert "stale-000099" not in trace_text
+            links = drawer.locator('.trace-link')
+            hrefs = links.evaluate_all("els => els.map(e => e.getAttribute('href'))")
+            assert any(h and h.endswith("/live/frames/A-01/f-000002.jpg") for h in hrefs), hrefs
+            page.click("#btn-trace-close")
+
+            # A newer observation switches the picture; a newer frame then takes over again.
+            srv.state.push(make_event(130, "observation", _obs_data(1, "A-01"), case_id="A-01", ts=iso_at(11), run_id=RUN_ID))
+            expect(img).to_have_attribute("src", re.compile(r"evidence/A-01/step-0001\.png"))
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 1400))  # last frame stats kept on window
+            srv.state.push(make_event(131, "frame", _frame_data("A-01", 3, base_ms + 2000, step=1), case_id="A-01", ts=iso_at(11.5), run_id=RUN_ID))
+            expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000003\.jpg"))
+            expect(img).to_have_attribute("data-frame-ts", str(base_ms + 2000))
+            expect(img).to_have_attribute("data-frame-interval-ms", "600")
+            expect(win).to_have_attribute("data-frame-count", "3")
+
+            log = page.evaluate("() => window.__viewLog")
+            assert log and all(entry["src"] for entry in log), log
+            assert all(not entry["hidden"] for entry in log), log
+            srcs = [entry["src"] for entry in log]
+            assert not any("stale-000099" in s for s in srcs), srcs
+            f1 = next(i for i, s in enumerate(srcs) if "f-000001.jpg" in s)
+            f2 = next(i for i, s in enumerate(srcs) if "f-000002.jpg" in s)
+            f3 = next(i for i, s in enumerate(srcs) if "f-000003.jpg" in s)
+            assert f1 < f2 < f3, srcs
+            assert errors == [], f"page errors: {errors}"
+
+
+@requires_chrome
+def test_live_r2_replay_advances_frames_and_seek_shows_latest_no_fabrication(browser):
+    base_ms = _epoch_ms(iso_at(0))
+    events: list[dict[str, Any]] = []
+    seq = 0
+
+    def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None, ts: float | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.1 if ts is None else ts), run_id=RUN_ID))
+
+    add("run_started", {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": [{"user_id": "U1", "name": "小禾·新手", "color_index": 0}],
+        "cases": [{"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建笔记", "priority": "P1", "scope": "must", "goal": "创建一条笔记"}],
+        "must_total": 1, "explore_total": 0,
+    }, ts=0.0)
+    add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建一条笔记", "priority": "P1", "title": "创建笔记"}, "A-01", ts=0.1)
+    add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01", ts=0.2)
+    add("observation", _obs_data(0, "A-01"), "A-01", ts=0.3)
+    add("frame", _frame_data("A-01", 1, base_ms + 400, step=0), "A-01", ts=0.4)
+    add("frame", _frame_data("A-01", 2, base_ms + 900, step=0), "A-01", ts=0.5)
+    add("frame", _frame_data("A-01", "stale-000009.jpg", base_ms + 300, step=0), "A-01", ts=0.55)
+    add("observation", _obs_data(1, "A-01"), "A-01", ts=0.6)
+    add("frame", _frame_data("A-01", 3, base_ms + 1500, step=1), "A-01", ts=0.7)
+    add("verdict", {"case_id": "A-01", "result": "PASS", "reason": "内容一致", "issue": None, "missing": []}, "A-01", ts=0.8)
+    add("run_finished", {"status": "completed"}, None, ts=0.9)
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.meta.update({"status": "completed", "source": "replay", "report_available": True})
+        srv.state.set_events(events, hold_open=False)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}?replay=1")
+            expect(page.locator("#replay-badge")).to_be_visible()
+            expect(page.locator(".window")).to_have_count(1)
+            expect(page.locator("#replay-slider")).to_be_enabled()
+            if page.locator("#btn-replay-toggle").inner_text() == "暂停":
+                page.click("#btn-replay-toggle")
+            expect(page.locator("#snapshot-badge")).to_have_text("活动画面")
+            img = page.locator('.window[data-case-id="A-01"] .frame-img')
+            win = page.locator('.window[data-case-id="A-01"]')
+
+            def seek(index: int) -> None:
+                page.eval_on_selector(
+                    "#replay-slider",
+                    "(el, v) => { el.value = String(v); el.dispatchEvent(new Event('input', {bubbles: true})); }",
+                    index,
+                )
+
+            # index 3 = step-0 observation: before any frame, shows the step snapshot only.
+            seek(3)
+            expect(img).to_have_attribute("src", re.compile(r"evidence/A-01/step-0000\.png"))
+            seek(4)  # f-000001
+            expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000001\.jpg"))
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 400))
+            expect(img).to_have_attribute("data-frame-interval-ms", "0")
+            seek(5)  # f-000002
+            expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000002\.jpg"))
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 900))
+            expect(img).to_have_attribute("data-frame-interval-ms", "500")
+            seek(6)  # out-of-order stale frame (older ts_ms): ignored
+            expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000002\.jpg"))
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 900))
+            expect(win).to_have_attribute("data-frame-count", "2")
+            seek(7)  # newer observation snapshot
+            expect(img).to_have_attribute("src", re.compile(r"evidence/A-01/step-0001\.png"))
+            seek(8)  # f-000003
+            expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000003\.jpg"))
+            expect(win).to_have_attribute("data-frame-ts", str(base_ms + 1500))
+            expect(img).to_have_attribute("data-frame-interval-ms", "600")
+            seek(len(events) - 1)
+            expect(img).to_have_attribute("src", re.compile(r"live/frames/A-01/f-000003\.jpg"))
+            expect(win).to_have_attribute("data-frame-count", "3")
+            # No fabricated intermediate frames: only the three real frame files were loaded.
+            jpg_requests = [p for _m, p in srv.state.requests if p.endswith(".jpg")]
+            assert jpg_requests, srv.state.requests
+            assert all("stale-000009" not in p for p in jpg_requests), jpg_requests
+            assert all(re.search(r"f-00000[123]\.jpg$", p) for p in jpg_requests), jpg_requests
+            assert errors == [], f"page errors: {errors}"
+
+
+# ------------------------------------------- T-030R R6: full short names in rail
+
+@requires_chrome
+def test_live_r6_focus_and_zoom_rail_keeps_full_short_name_and_role_below(browser):
+    events = _events_three_users()
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(3)
+            page.click('.window[data-user-id="U1"] .win-focus')
+            expect(page.locator("#live-grid")).to_have_class(re.compile("is-focused"))
+
+            def check_rail() -> None:
+                for uid, short, role in (("U2", "阿迅", "急性子"), ("U3", "小岚", "回访者")):
+                    win = page.locator(f'.window[data-user-id="{uid}"]')
+                    short_el = win.locator(".win-name-short")
+                    role_el = win.locator(".win-name-role")
+                    expect(short_el).to_have_text(short)
+                    expect(role_el).to_have_text(role)
+                    expect(win.locator(".win-badge")).to_have_text("02" if uid == "U2" else "03")
+                    sbox = _bbox(short_el)
+                    rbox = _bbox(role_el)
+                    wbox = _bbox(win)
+                    assert sbox["x"] >= wbox["x"] - 1 and sbox["x"] + sbox["width"] <= wbox["x"] + wbox["width"] + 1, (sbox, wbox)
+                    assert rbox["y"] >= sbox["y"] + sbox["height"] - 1, (sbox, rbox)
+                    assert short_el.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+                    head_text = win.locator(".win-head").inner_text()
+                    assert "…" not in head_text, head_text
+                    assert short in head_text and role in head_text
+
+            check_rail()
+            # Zoomed focused window still leaves the rail headers intact.
+            page.click('.window[data-user-id="U1"] .win-zoom')
+            expect(page.locator('.window[data-user-id="U1"] .stage')).to_have_class(re.compile("zoomed"))
+            check_rail()
+            assert errors == [], f"page errors: {errors}"
+
+
+# -------------------------------------- T-030R R7: stopped/done wording + missing
+
+@requires_chrome
+def test_live_r7_done_action_wording_and_blocked_missing_verification(browser):
+    events: list[dict[str, Any]] = []
+    seq = 0
+
+    def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+    add("run_started", {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": [
+            {"user_id": "U1", "name": "小禾·新手", "color_index": 0},
+            {"user_id": "U2", "name": "阿迅·高频用户", "color_index": 1},
+        ],
+        "cases": [
+            {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建并保存", "priority": "P1", "scope": "must", "goal": "创建并保存"},
+            {"case_id": "A-02", "user_id": "U2", "user_name": "阿迅·高频用户", "title": "连续修改", "priority": "P1", "scope": "must", "goal": "连续修改"},
+        ],
+        "must_total": 2, "explore_total": 0,
+    })
+    add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "创建并保存", "priority": "P1", "title": "创建并保存"}, "A-01")
+    add("case_started", {"case_id": "A-02", "user_id": "U2", "user_name": "阿迅·高频用户", "goal": "连续修改", "priority": "P1", "title": "连续修改"}, "A-02")
+    add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01")
+    add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-02")
+    add("observation", _obs_data(0, "A-01"), "A-01")
+    add("observation", _obs_data(0, "A-02"), "A-02")
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            win1 = page.locator('.window[data-case-id="A-01"]')
+            win2 = page.locator('.window[data-case-id="A-02"]')
+            expect(page.locator(".window")).to_have_count(2)
+
+            # S-01-like trail: operator "done" ("完成") then a BLOCKED verdict with missing checks.
+            srv.state.push(make_event(401, "action", {
+                "step": 5, "type": "done", "ok": True, "error": None, "description": "完成",
+                "target": None, "hit": None, "focus": None, "scroll": None, "element_box": None,
+            }, case_id="A-01", ts=iso_at(30), run_id=RUN_ID))
+            srv.state.push(make_event(402, "status", {"state": "done", "label": "已完成"}, case_id="A-01", ts=iso_at(30.1), run_id=RUN_ID))
+            expect(win1.locator(".win-action")).to_have_text("操作结束")
+            srv.state.push(make_event(403, "observation", _obs_data(5, "A-01"), case_id="A-01", ts=iso_at(30.15), run_id=RUN_ID))
+            expect(win1.locator(".win-step")).to_have_text("第 5 步")
+            srv.state.push(make_event(404, "verdict", {
+                "case_id": "A-01", "result": "BLOCKED", "reason": "操作者保存后直接结束会话，无法验证重进后正文",
+                "issue": None, "missing": ["重新打开后的内容"],
+            }, case_id="A-01", ts=iso_at(30.2), run_id=RUN_ID))
+            expect(win1.locator(".win-action")).to_contain_text("操作结束")
+            expect(win1.locator(".win-action")).to_contain_text("未验证：重新打开后的内容")
+            expect(win1.locator(".win-verdict")).to_contain_text("阻塞 BLOCKED")
+            assert "完成" not in win1.locator(".win-action").inner_text()
+            assert "第 5 步\n操作结束" in win1.inner_text()
+
+            # S-02-like stop while pending: action wording + stop reason, no fabricated missing.
+            srv.state.push(make_event(405, "action", {
+                "step": 3, "type": "click", "ok": True, "error": None, "description": "点击「保存」",
+                "target": {"id": "e1", "role": "button", "name": "保存"},
+                "hit": {"x": 200, "y": 200}, "focus": None, "scroll": None,
+                "element_box": {"x": 160, "y": 180, "width": 80, "height": 40},
+            }, case_id="A-02", ts=iso_at(31), run_id=RUN_ID))
+            srv.state.push(make_event(406, "status", {"state": "stopped", "label": "已停止"}, case_id="A-02", ts=iso_at(31.1), run_id=RUN_ID))
+            expect(win2.locator(".win-action")).to_contain_text("点击「保存」")
+            expect(win2.locator(".win-action")).to_contain_text("已停止")
+            expect(win2.locator(".win-state")).to_have_text("操作已停，正在核验")
+            srv.state.push(make_event(407, "verdict", {
+                "case_id": "A-02", "result": "BLOCKED", "reason": "无法确认保存结果", "issue": None, "missing": [],
+            }, case_id="A-02", ts=iso_at(31.2), run_id=RUN_ID))
+            expect(win2.locator(".win-action")).to_contain_text("点击「保存」")
+            expect(win2.locator(".win-action")).to_contain_text("阻塞原因：无法确认保存结果")
+            assert "未验证：" not in win2.locator(".win-action").inner_text()
+            assert errors == [], f"page errors: {errors}"
+
+
+# ------------------------------------ T-048/T-032R2 N-17: brand lookup own props
+
+@requires_chrome
+def test_live_n17_brand_short_name_lookup_ignores_prototype_properties(browser):
+    events: list[dict[str, Any]] = []
+    seq = 0
+
+    def add(etype: str, data: dict[str, Any] | None = None, case_id: str | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(make_event(seq, etype, data, case_id=case_id, ts=iso_at(seq * 0.3), run_id=RUN_ID))
+
+    users = [
+        {"user_id": "constructor", "name": "访客甲", "color_index": 0},
+        {"user_id": "toString", "name": "访客乙", "color_index": 1},
+        {"user_id": "hasOwnProperty", "name": "访客丙", "color_index": 2},
+        {"user_id": "__proto__", "name": "访客丁", "color_index": 3},
+        {"user_id": "CONSTRUCTOR", "color_index": 4},
+    ]
+    cases = []
+    for i, u in enumerate(users, start=1):
+        cases.append({
+            "case_id": f"A-0{i}", "user_id": u["user_id"], "user_name": u.get("name", ""),
+            "title": f"任务 {i}", "priority": "P1", "scope": "must", "goal": f"目标 {i}",
+        })
+    add("run_started", {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": users, "cases": cases, "must_total": 5, "explore_total": 0,
+    })
+    for i, u in enumerate(users, start=1):
+        case_id = f"A-0{i}"
+        add("case_started", {
+            "case_id": case_id, "user_id": u["user_id"], "user_name": u.get("name", ""),
+            "goal": f"目标 {i}", "priority": "P1", "title": f"任务 {i}",
+        }, case_id)
+        add("status", {"state": "thinking", "label": "正在判断下一步"}, case_id)
+        add("observation", _obs_data(0, case_id), case_id)
+    for i, u in enumerate(users, start=1):
+        add("action", {
+            "step": 1, "type": "click", "ok": True, "error": None, "description": "点击「查看」",
+            "target": {"id": "e1", "role": "button", "name": "查看"},
+            "hit": {"x": 400 + i * 20, "y": 300}, "focus": None, "scroll": None,
+            "element_box": {"x": 380, "y": 280, "width": 80, "height": 40},
+        }, f"A-0{i}")
+    expected = [
+        ("A-01", "constructor", "访客甲"),
+        ("A-02", "toString", "访客乙"),
+        ("A-03", "hasOwnProperty", "访客丙"),
+        ("A-04", "__proto__", "访客丁"),
+        ("A-05", "CONSTRUCTOR", "CONSTRUCTOR"),
+    ]
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(5)
+            for case_id, uid, name in expected:
+                win = page.locator(f'.window[data-case-id="{case_id}"]')
+                expect(win).to_have_attribute("data-user-id", uid)
+                expect(win.locator(".win-name")).to_have_text(name)
+                expect(win.locator(".win-name-short")).to_have_text(name)
+                expect(win.locator(".win-name-role")).to_have_text("")
+                expect(win.locator(".cursor-tag")).to_have_text(name)
+            body_text = page.inner_text("body")
+            for leaked in ("function", "[object", "native code", "prototype"):
+                assert leaked not in body_text, f"prototype lookup leaked {leaked!r}"
+            assert errors == [], f"page errors: {errors}"

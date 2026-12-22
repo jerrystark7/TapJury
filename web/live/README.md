@@ -33,6 +33,10 @@
   用当前选中用户的 `case_id`，「停止全部」用 `null`；失败显示“停止请求未送达，
   请重试（…）”，成功显示“已请求停止 …”（不把请求当作已停止）。
 - 截图：`GET /runs/<id>/<evidence path>`（`evidence/<case>/step-XXXX.png`）。
+- 活动画面（T-049，contracts-v3 §7）：`GET /runs/<id>/<frame path>`
+  （`live/frames/<case>/f-XXXXXX.jpg`，执行器经 CDP `Page.startScreencast`
+  采集的真实 Chrome 帧；同内容去重、节流约 5 fps、每会话上限 400 帧）。
+  `frame` 事件形状 `{type:"frame", case_id, data:{path, ts_ms, step?}}`。
 
 ## 界面与行为
 
@@ -48,9 +52,13 @@
   5 窗首行 3 窗、次行 2 窗居中；聚焦时主窗 + 其余窗口缩略列，主窗支持
   “原尺寸/适配画面”切换；`≤820px` 手机单主窗 + 缩略条（含“已选”文字）。
   窗口位置稳定，不因事件换位。
-- 每窗：固定身份色编号徽标、`短名 · 角色`（T-036 B4：`user.name` 含 `·` 时
+- 每窗：固定身份色编号徽标、`短名 · 角色`（聚焦右栏缩略窗新增
+  `.win-name-short` / `.win-name-role`：首行保留编号与完整短名，角色与任务
+  编号换行，T-030R R6；T-036 B4：`user.name` 含 `·` 时
   拆为短名+角色；否则按 `user_id` 映射品牌短名 `U1→小禾 / U2→阿迅 / U3→小岚 /
-  U4→阿简 / U5→安安`，未知用原名，原 `name` 作为角色；窗头显示“编号 短名 · 角色”，
+  U4→阿简 / U5→安安`，未知用原名，原 `name` 作为角色；品牌短名查表用自有
+  属性判断，`constructor`/`toString`/`hasOwnProperty`/`__proto__` 等未知 id
+  不读取原型属性（T-048 N-17）；窗头显示“编号 短名 · 角色”，
   指针姓名标签只显示短名；同一映射见 `docs/web/live-b1-b4.md` 供报告页沿用）、
   `case_id` 标签、状态文字、案例标题/目标、真实浏览器画面（`object-fit` 按
   视口比例居中留白，覆盖层用百分比坐标与视口严格对齐）、步数、最近真实动作/
@@ -85,9 +93,30 @@
   不编造任何中间点，旧点击仍在真实 `hit` 处涟漪。旧 `≤120ms 且 ≤32px` 阈值
   插值已删除。`scroll` 仍按真实坐标同步滚动指示。无动作时指针静止，窗内显示
   真实 `status.label`（如“正在判断下一步”）。
-- **步骤快照标识（B1）**：当前只有步骤级 `observation` 截图来源，在“实时”/
-  “回放”状态旁常驻第二枚 `#snapshot-badge`“步骤快照”小标（连接重试/已结束期间
-  同样保留；旧运行无实时事件时沿用原“步骤快照”提示），不宣称连续活动帧。
+- **步骤快照 / 活动画面标识（B1，T-049 R2）**：在“实时”/“回放”状态旁常驻
+  第二枚 `#snapshot-badge`。运行收到真实 `frame` 事件后显示“活动画面”
+  （`badge-activity`）；没有 `frame` 事件的运行/旧回放保留“步骤快照”标识，
+  绝不补造中间帧。旧运行无实时事件时仍显示“步骤快照”提示。
+- **活动画面与采集时序（T-049 R2）**：`frame` 事件先 `new Image()` 预加载
+  `/runs/<run_id>/<path>`，成功后替换窗口 `<img>`（不清空、不闪白）；按事件
+  `seq` 与采集 `ts_ms` 忽略乱序旧帧，观察快照与活动帧按最新事件顺序切换
+  （旧快照不会回跳覆盖新帧）。每窗在 `.window` 与当前 `.frame-img` 上记录
+  `data-frame-ts`（采集 epoch ms）、`data-frame-interval-ms`（与上一显示帧
+  间隔）、`data-frame-display-latency-ms`（显示时 `Date.now() - ts_ms`）、
+  `data-frame-index`/`data-frame-count`/`data-frame-path` 与
+  `data-last-hit-ts`/`data-hit-ts`（最近真实 `hit` 时间）；轨迹抽屉对每个
+  已显示活动帧记录“活动帧 #n · 采集 +x.xxs · 间隔 Nms”并提供原图链接。
+  回放模式按事件时间推进 `frame`；拖动进度条（seek）显示该时刻最近帧或
+  步骤快照，不补帧。移动/点击流程保持 B1：移动期间显示真实当前画面、
+  单次涟漪、预加载换帧无白屏。
+- **单次涟漪（T-030R R1）**：`(case_id, step)` 去重之外，窗口列表只在新增或
+  顺序变化时 `insertBefore`，不再每次渲染 `appendChild` 已有 `.window`；
+  避免 DOM 重挂导致仍在场的 `.ripple` CSS 动画重新启动。换帧、其他窗口
+  更新、聚焦/缩放/布局变化都不会重起涟漪。
+- **操作结束措辞（T-030R R7）**：`done` 动作显示“操作结束”（不写“完成”），
+  `blocked` 显示“操作已停”；BLOCKED 判定时在底栏追加 `verdict.missing`
+  （“未验证：…”），缺失为空时显示判定原因，停止待核验时显示真实停止
+  状态/reason，不编造验证内容。
 - 顶部：产品/平台、回放徽标、连接状态（实时/连接重试中·最后更新于/已结束/
   步骤快照）、**实际运行模式与执行位置**（`#runtime-label`，带 `data-runtime`；
   只由 `GET /api/runs/<id>` 的 `runtime` 计算：`local-chrome` 显示
@@ -125,3 +154,11 @@ T-036 B1/B4：真实 Chrome 下 `moves` 播放期间保持上一帧与 `data-fra
 涟漪/焦点到达才出现、预加载切帧无空白 src、乱序新 step 取消旧动画与旧涟漪、
 `close_app` 占位/`open_app` 预加载、回放每 step 单次涟漪、步骤快照徽标、
 “新手/U1 → 小禾 · 新手”、blocked→FAIL/BLOCKED 状态与计数回归。
+
+T-049：R1 单次涟漪（`animationstart`/节点计数跨重渲染、换帧、他窗事件、
+聚焦/缩放/布局不变）；R2 活动画面（badge 切换、预加载无白屏、乱序旧帧
+忽略、时序 DOM 属性、轨迹“活动帧 #n · 采集 +x.xxs · 间隔 Nms”、回放
+frame 推进与 seek 不补帧、旧运行保留步骤快照）；R6 聚焦/缩放右栏完整
+短名；R7 操作结束/未验证缺失；N-17 品牌短名自有属性；执行器真实 Chrome
+`on_frame` 帧文件（FFD8）、去重、节流、上限、`open_app` 重启与回调异常
+隔离。

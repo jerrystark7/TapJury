@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>活动画面样例</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #f2f3f0; }
+  #box { position: absolute; left: 80px; top: 120px; width: 240px; height: 140px; border-radius: 8px;
+         background: #2455C3; color: #fff; font: 600 28px/1 sans-serif; display: flex;
+         align-items: center; justify-content: center; }
+</style>
+</head>
+<body>
+  <div id="box">0</div>
+  <script>
+    let n = 0;
+    const box = document.getElementById('box');
+    setInterval(() => {
+      n += 1;
+      box.textContent = String(n);
+      box.style.background = 'hsl(' + ((n * 37) % 360) + ', 65%, 45%)';
+      box.style.left = (80 + (n % 9) * 14) + 'px';
+      box.style.top = (120 + (n % 5) * 10) + 'px';
+    }, 35);
+  </script>
+</body>
+</html>

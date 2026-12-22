@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import socket
 import threading
 import time
@@ -25,6 +26,7 @@ import pytest
 from fixture_server import FixtureServer
 from tapjury.shared.executor import Action, Observation
 from tapjury.shared.models import Acceptance, Case, EvidenceCheckpoint, Target, UserProfile
+import tapjury.web.executor as executor_module
 from tapjury.web import (
     WebExecutor,
     WebExecutorError,
@@ -1469,3 +1471,169 @@ def test_origin_helpers_plan_allowed_origins_and_blocked_meta_unit(tmp_path):
         assert session._blocked_meta() == {}  # already reported, not repeated
     finally:
         session.close()
+
+
+# ------------------------------------------- T-049 R2: real activity frames
+
+@requires_chrome
+def test_activity_frames_real_chrome_files_timing_and_static_dedupe(server, tmp_path):
+    static_dir = tmp_path / "static"
+    static_frames: list[tuple[str, int]] = []
+
+    def static_cb(case_id: str, rel_path: str, captured_ts_ms: int) -> None:
+        assert case_id == "F-01"
+        assert re.fullmatch(r"live/frames/F-01/f-\d{6}\.jpg", rel_path), rel_path
+        path = static_dir / rel_path
+        assert path.is_file(), f"callback fired before file was saved: {rel_path}"
+        raw = path.read_bytes()
+        assert raw[:2] == b"\xff\xd8", "frame is not a JPEG"
+        assert len(raw) > 1000, "frame JPEG is suspiciously small"
+        static_frames.append((rel_path, captured_ts_ms))
+
+    executor = WebExecutor(static_dir, make_target(server, "/page2"), static_cb)
+    with open_session(executor, make_case("F-01"), make_user()) as session:
+        session.observe(0)
+        session.act(Action(type="wait"), 1)
+        session.act(Action(type="wait"), 2)
+        baseline = len(static_frames)
+        assert baseline >= 1, "no real activity frame captured on static page"
+        session.act(Action(type="wait"), 3)
+        session.act(Action(type="wait"), 4)
+        assert len(static_frames) == baseline, f"static wait produced repeated frames: {static_frames}"
+    assert not list((static_dir / "evidence").rglob("*.jpg"))
+    assert not list((static_dir / "browser").rglob("*.jpg"))
+
+    anim_dir = tmp_path / "animated"
+    frames: list[tuple[str, str, int, bytes]] = []
+
+    def anim_cb(case_id: str, rel_path: str, captured_ts_ms: int) -> None:
+        assert case_id == "F-02"
+        path = anim_dir / rel_path
+        assert path.is_file(), f"callback fired before file was saved: {rel_path}"
+        frames.append((case_id, rel_path, captured_ts_ms, path.read_bytes()[:2]))
+
+    executor2 = WebExecutor(anim_dir, make_target(server, "/animated"), anim_cb)
+    with open_session(executor2, make_case("F-02"), make_user()) as session:
+        session.observe(0)
+        for step in range(1, 6):
+            session.act(Action(type="wait"), step)
+    assert len(frames) >= 2, f"expected >=2 activity frames, got {frames}"
+    assert all(magic == b"\xff\xd8" for *_rest, magic in frames)
+    rels = [rel for _case, rel, _ts, _magic in frames]
+    assert len(set(rels)) == len(rels)
+    assert all(re.fullmatch(r"live/frames/F-02/f-\d{6}\.jpg", rel) for rel in rels), rels
+    seqs = [int(rel.rsplit("-", 1)[1].split(".")[0]) for rel in rels]
+    assert seqs == list(range(1, len(seqs) + 1)), seqs
+    stamps = [ts for _case, _rel, ts, _magic in frames]
+    assert all(isinstance(ts, int) for ts in stamps)
+    assert all(later > earlier for earlier, later in zip(stamps, stamps[1:])), stamps
+    assert all((anim_dir / rel).is_file() for rel in rels)
+    assert not list((anim_dir / "evidence").rglob("*.jpg"))
+    assert not list((anim_dir / "browser").rglob("*.jpg"))
+
+    # Without on_frame no screencast and no frame directory is produced.
+    plain_dir = tmp_path / "plain"
+    plain = WebExecutor(plain_dir, make_target(server, "/animated"))
+    with open_session(plain, make_case("F-03"), make_user()) as session:
+        session.observe(0)
+        session.act(Action(type="wait"), 1)
+    assert not (plain_dir / "live" / "frames").exists()
+
+
+@requires_chrome
+def test_activity_frames_throttle_and_session_cap(server, tmp_path, monkeypatch):
+    throttle_dir = tmp_path / "throttle"
+    throttled: list[tuple[str, int]] = []
+    executor = WebExecutor(
+        throttle_dir,
+        make_target(server, "/animated"),
+        lambda c, r, t: throttled.append((r, t)),
+    )
+    with open_session(executor, make_case("F-10"), make_user()) as session:
+        session.observe(0)
+        for step in range(1, 5):
+            session.act(Action(type="wait"), step)
+    assert len(throttled) >= 3, throttled
+    diffs = [later[1] - earlier[1] for earlier, later in zip(throttled, throttled[1:])]
+    assert all(diff >= 180 for diff in diffs), f"frames were not throttled (~200ms): {diffs}"
+
+    monkeypatch.setattr(executor_module, "SCREENCAST_MAX_FRAMES", 2)
+    cap_dir = tmp_path / "cap"
+    capped: list[str] = []
+    executor2 = WebExecutor(
+        cap_dir,
+        make_target(server, "/animated"),
+        lambda c, r, t: capped.append(r),
+    )
+    with open_session(executor2, make_case("F-11"), make_user()) as session:
+        session.observe(0)
+        for step in range(1, 6):
+            session.act(Action(type="wait"), step)
+    assert len(capped) == 2, capped
+    saved = sorted(p.name for p in (cap_dir / "live" / "frames" / "F-11").iterdir())
+    assert saved == ["f-000001.jpg", "f-000002.jpg"], saved
+
+
+@requires_chrome
+def test_activity_frames_open_app_restart_and_callback_failure_isolated(server, tmp_path):
+    err_dir = tmp_path / "callback-error"
+    callback_calls: list[str] = []
+
+    def failing_cb(case_id: str, rel_path: str, captured_ts_ms: int) -> None:
+        callback_calls.append(rel_path)
+        raise RuntimeError("journal write exploded")
+
+    executor = WebExecutor(err_dir, make_target(server, "/app"), failing_cb)
+    with open_session(executor, make_case("F-20"), make_user()) as session:
+        obs = session.observe(0)
+        field = find_element(obs, role="textbox", name="笔记内容")
+        res = session.act(Action(type="fill", target=field.id, text="回调失败不影响执行"), 1)
+        assert res.ok, res.error
+        save = find_element(res.observation, role="button", name="保存")
+        res = session.act(Action(type="click", target=save.id), 2)
+        assert res.ok, res.error
+        res = session.act(Action(type="close_app"), 3)
+        assert res.ok and res.observation.app_state == "closed"
+        res = session.act(Action(type="open_app"), 4)
+        assert res.ok, res.error
+        assert res.observation.app_state == "open"
+        assert "回调失败不影响执行" in res.observation.text
+        res = session.act(Action(type="wait"), 5)
+        assert res.ok
+        obs = session.observe(6)
+        assert obs.app_state == "open"
+    assert callback_calls, "failing callback was never invoked"
+    assert all((err_dir / rel).is_file() for rel in callback_calls)
+    assert not list((err_dir / "evidence").rglob("*.jpg"))
+
+    restart_dir = tmp_path / "restart"
+    frames: list[tuple[str, int]] = []
+    executor2 = WebExecutor(
+        restart_dir,
+        make_target(server, "/animated"),
+        lambda c, r, t: frames.append((r, t)),
+    )
+    with open_session(executor2, make_case("F-21"), make_user()) as session:
+        session.observe(0)
+        session.act(Action(type="wait"), 1)
+        before = len(frames)
+        assert before >= 1
+        res = session.act(Action(type="close_app"), 2)
+        assert res.ok and res.observation.app_state == "closed"
+        res = session.act(Action(type="open_app"), 3)
+        assert res.ok, res.error
+        assert res.observation.app_state == "open"
+        session.act(Action(type="wait"), 4)
+        session.act(Action(type="wait"), 5)
+        after = len(frames)
+    assert after > before, (before, after, frames)
+    rels = [rel for rel, _ts in frames]
+    assert all(re.fullmatch(r"live/frames/F-21/f-\d{6}\.jpg", rel) for rel in rels), rels
+    seqs = [int(rel.rsplit("-", 1)[1].split(".")[0]) for rel in rels]
+    assert seqs == list(range(1, len(seqs) + 1)), seqs
+
+
+def test_web_executor_on_frame_must_be_callable_unit(tmp_path):
+    target = Target(name="本地测试页", entry="http://127.0.0.1:8765/", version="A", platform="web")
+    with pytest.raises(WebExecutorError):
+        WebExecutor(tmp_path, target, on_frame="not-callable")  # type: ignore[arg-type]

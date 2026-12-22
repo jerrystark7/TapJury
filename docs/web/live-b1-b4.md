@@ -20,8 +20,10 @@
   旧动画、旧涟漪与旧待切帧，跳过过期动作动画，直接跳到最新有效状态（最新帧 +
   最新真实落点）；过期旧 step 的动作/观察不覆盖新画面。迟到的重复同 step
   action 不再触发第二次涟漪或覆盖帧。
-- 步骤快照标识：`#snapshot-badge` 在“实时”/“回放”状态旁常驻显示“步骤快照”
-  （连接重试/已结束同样保留；无实时事件的旧运行沿用原提示），不宣称连续活动帧。
+- 步骤快照/活动画面标识：`#snapshot-badge` 在“实时”/“回放”状态旁常驻显示
+  “步骤快照”（连接重试/已结束同样保留；无实时事件的旧运行沿用原提示）；
+  T-049 起收到真实 `frame` 事件后改显“活动画面”，仅无 frame 的运行/旧回放保留
+  “步骤快照”，不补造中间帧。
 - 回放：按事件时间推进，移动动画时长随回放倍速缩放，每 step 涟漪一次；seek
   使用静态状态（不补造动画）。
 
@@ -59,3 +61,19 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
 `test_live_b1_close_open_placeholder_and_preloaded_return_no_blank`、
 `test_live_b1_replay_with_moves_ripples_once_per_step`、
 `test_live_b4_short_names_roles_terminal_status_and_verdict_states`。
+
+
+## T-049 增补（R1/R2/R6/R7/N-17）
+
+- R1 单次涟漪：`ensureWindows()` 仅在新增/乱序时 `insertBefore`，不重挂已有
+  `.window`；避免每次 `renderAll` 重启仍在场 `.ripple` 的 CSS 动画。
+- R2 活动画面：`frame` 事件预加载后替换 `.frame-img`，按 `seq`/`ts_ms` 丢弃
+  乱序旧帧，观察快照与活动帧按最新事件切换；`.window`/`.frame-img` 记录
+  `data-frame-ts`、`data-frame-interval-ms`、`data-frame-display-latency-ms`、
+  `data-last-hit-ts`；轨迹抽屉显示“活动帧 #n · 采集 +x.xxs · 间隔 Nms”。
+- R6 聚焦右栏：`.win-name-short` 首行完整短名，`.win-name-role` 与任务编号
+  换行；编号徽标保留。
+- R7 停止文案：`done` 动作显示“操作结束”；BLOCKED 追加 `verdict.missing`
+  （“未验证：…”）或判定原因，停止待核验显示真实停止原因，不编造。
+- N-17：品牌短名查表用自有属性判断，`constructor`/`toString`/`__proto__`
+  等未知 id 不读取原型属性。
