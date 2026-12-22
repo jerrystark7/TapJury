@@ -860,6 +860,27 @@
       .replace(/^-+|-+$/g, "") || "runtime";
   }
 
+  function isCredentialLikeRuntimeText(text) {
+    if (typeof text !== "string") return false;
+    const value = text.trim();
+    if (!value) return false;
+    if (/^sk-/i.test(value)) return true;
+    return /(?:sk-[A-Za-z0-9_-]{6,}|bearer\s+[A-Za-z0-9._~+/=-]{8,}|api[_-]?key\s*[:=]|secret\s*[:=]|password\s*[:=]|token\s*[:=])/i.test(value);
+  }
+
+  // A recorded model_mode outside the known DeepSeek/Jev modes is shown as-is
+  // only when it passes the same identifier check as report build; unsafe,
+  // overlong or credential-like values stay "模型模式未记录".
+  function safeRecordedModelMode(raw) {
+    if (typeof raw !== "string") return "";
+    const value = raw.trim();
+    if (!value || !/^[A-Za-z0-9_.+-]{1,40}$/.test(value)) return "";
+    if (isCredentialLikeRuntimeText(value)) return "";
+    const low = value.toLowerCase();
+    if (low.includes("deepseek") || low.includes("jev") || low.includes("ultrafast")) return "";
+    return value;
+  }
+
   function deriveRuntimeDisplay() {
     const report = state.report && typeof state.report === "object" ? state.report : {};
     const runMeta = state.runMeta && typeof state.runMeta === "object" ? state.runMeta : {};
@@ -883,10 +904,12 @@
     let jev = false;
     let jevExplicitFalse = false;
     let fallbackText = "";
+    let recordedModelMode = "";
     const visitString = (text) => {
       if (typeof text !== "string") return;
       const value = text.trim();
       if (!value) return;
+      if (isCredentialLikeRuntimeText(value)) return;
       const low = value.toLowerCase();
       if (!location) {
         const normalized = normalizeRuntimeLocation(value);
@@ -898,14 +921,26 @@
         if (!negated) jev = true;
       }
     };
-    const visit = (value, depth) => {
+    const visitModelModeString = (text) => {
+      if (typeof text !== "string") return;
+      const value = text.trim();
+      if (!value || isCredentialLikeRuntimeText(value)) return;
+      const low = value.toLowerCase();
+      if (low.includes("deepseek")) deepseek = true;
+      if (low.includes("jev") || low.includes("ultrafast")) {
+        const negated = /未启用|未调用|without|no.?jev|not.?used|disabled|\boff\b/.test(low);
+        if (!negated) jev = true;
+      }
+    };
+    const visit = (value, depth, modelField) => {
       if (value === undefined || value === null || depth > 4) return;
       if (typeof value === "string") {
-        visitString(value);
+        if (modelField) visitModelModeString(value);
+        else visitString(value);
         return;
       }
       if (Array.isArray(value)) {
-        value.forEach((item) => visit(item, depth + 1));
+        value.forEach((item) => visit(item, depth + 1, modelField));
         return;
       }
       if (typeof value !== "object") return;
@@ -914,19 +949,34 @@
       }
       if (value.jev === true) jev = true;
       else if (value.jev === false) jevExplicitFalse = true;
-      else if (value.jev !== undefined) visit(value.jev, depth + 1);
+      else if (value.jev !== undefined) visit(value.jev, depth + 1, false);
       if (value.jev_enabled === true || value.jev_used === true || value.jev_called === true) jev = true;
       if (value.deepseek === true) deepseek = true;
-      else if (value.deepseek !== undefined && value.deepseek !== false) visit(value.deepseek, depth + 1);
+      else if (value.deepseek !== undefined && value.deepseek !== false) visit(value.deepseek, depth + 1, false);
       Object.keys(value).forEach((key) => {
         if (["jev", "deepseek", "run_id", "id", "schema_version"].includes(key)) return;
-        if (value[key] !== undefined && value[key] !== null) visit(value[key], depth + 1);
+        if (value[key] !== undefined && value[key] !== null) visit(value[key], depth + 1, key === "model_mode");
       });
+    };
+    const captureModelMode = (source) => {
+      if (!source || typeof source !== "object" || recordedModelMode) return;
+      const runtime = source.runtime && typeof source.runtime === "object" ? source.runtime : null;
+      const candidates = [];
+      if (runtime) candidates.push(runtime.model_mode);
+      candidates.push(source.model_mode);
+      for (const candidate of candidates) {
+        const safe = safeRecordedModelMode(candidate);
+        if (safe) {
+          recordedModelMode = safe;
+          return;
+        }
+      }
     };
     sources.forEach((source) => {
       if (!source || typeof source !== "object") return;
+      captureModelMode(source);
       ["runtime", "model_mode", "execution_location", "execution", "mode", "model", "models", "provider", "action_model"].forEach((key) => {
-        if (source[key] !== undefined && source[key] !== null) visit(source[key], 0);
+        if (source[key] !== undefined && source[key] !== null) visit(source[key], 0, key === "model_mode");
       });
     });
     if (jevExplicitFalse) jev = false;
@@ -934,6 +984,7 @@
     if (jev && deepseek) modelLabel = "DeepSeek + Jev";
     else if (jev) modelLabel = "Jev";
     else if (deepseek) modelLabel = "DeepSeek";
+    else if (recordedModelMode) modelLabel = recordedModelMode;
     const locLabel = location || "本地隔离 Chrome";
     // Missing model-mode record is shown as unknown; never inferred from the plan.
     const modelText = modelLabel || "模型模式未记录";
