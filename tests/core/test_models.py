@@ -210,10 +210,20 @@ def test_test_connection_connected_deepseek_and_jev(caplog: pytest.LogCaptureFix
     assert payload["messages"]
     assert TOKEN not in caplog.text
 
+    jev_choice_response = {
+        "answers": {
+            "operation": {
+                "choice": "DONE",
+                "probabilities": {"DONE": 0.99, "BLOCKED": 0.01},
+                "confidence": 0.99,
+            }
+        },
+        "model": "jev-latest",
+    }
     with local_server(
         lambda path, headers, body: (
             200,
-            {"choices": [{"message": {"role": "assistant", "content": "pong"}}]},
+            jev_choice_response,
             "application/json",
             0,
         )
@@ -228,12 +238,19 @@ def test_test_connection_connected_deepseek_and_jev(caplog: pytest.LogCaptureFix
     assert_result_shape(result2)
     assert result2["ok"] is True
     assert result2["status"] == "connected"
-    assert result2["http_status"] == 200
+    # T-033/T-034: the web probe validates System One answers and reports no HTTP status on success.
+    assert result2["http_status"] is None
+    assert "jev-action-model" in result2["message"]
+    assert TOKEN not in result2["message"]
     assert len(server2.requests) == 1
     request2 = server2.requests[0]
     assert request2["path"] == "/jev/act"
     assert request2["headers"]["authorization"] == f"Bearer {TOKEN}"
-    assert json.loads(request2["body"].decode("utf-8"))["model"] == "jev-action-model"
+    body2 = json.loads(request2["body"].decode("utf-8"))
+    assert body2["model"] == "jev-action-model"
+    operation_question = body2["questions"]["operation"]
+    assert operation_question["type"] == "choice"
+    assert {"DONE", "BLOCKED"} <= set(operation_question["criteria"])
 
 
 @pytest.mark.parametrize(
