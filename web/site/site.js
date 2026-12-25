@@ -95,6 +95,8 @@
     sampleDrag: false,
     sampleFrameSizes: {},
     sampleTagSizes: {},
+    samplePointerSizes: {},
+    sampleMetricsMobile: null,
     sampleImages: {},
     sampleResizeRaf: 0,
     demo: { raf: 0, running: false, start: 0, elapsed: 0, hiddenPaused: false, geo: null, skipped: false },
@@ -564,6 +566,7 @@
       ready = key ? key === "ready" : modelSettingsReady();
     }
     updateModelGateNotice(ready);
+    updatePlanModeLine();
   }
 
   function showModelSettingsFallback() {
@@ -668,30 +671,121 @@
     }
   }
 
+  function modelConfigEntry(value) {
+    if (value === undefined || value === null || value === false) return null;
+    if (typeof value === "string") {
+      const model = value.trim();
+      return model ? { model: model } : null;
+    }
+    if (typeof value !== "object") return null;
+    let model = "";
+    for (const key of ["model", "model_name", "name", "id"]) {
+      if (typeof value[key] === "string" && value[key].trim()) {
+        model = value[key].trim();
+        break;
+      }
+    }
+    const hasAny =
+      Boolean(model) ||
+      Object.keys(value).some(
+        (key) => value[key] !== undefined && value[key] !== null && value[key] !== false && value[key] !== ""
+      );
+    return hasAny ? { model: model } : null;
+  }
+
+  /* V3-02: show the actual intended model name(s), including the model selected
+     in this session. Only an empty/absent config produces an empty label. */
   function describeModelConfig(config) {
-    if (!config || typeof config !== "object") return "未配置";
-    const deepseek = config.deepseek;
-    let hasDeepseek = false;
-    if (deepseek && typeof deepseek === "object") {
-      hasDeepseek = Object.keys(deepseek).some(
-        (key) => deepseek[key] !== undefined && deepseek[key] !== null && deepseek[key] !== ""
-      );
-    } else if (typeof deepseek === "string") {
-      hasDeepseek = Boolean(deepseek.trim());
+    if (!config || typeof config !== "object") return "";
+    const deepseek = modelConfigEntry(config.deepseek);
+    const jev = modelConfigEntry(config.jev);
+    if (!deepseek && !jev) return "";
+    const label = (name, entry) => (entry.model ? name + " · " + entry.model : name);
+    if (deepseek && jev) return label("DeepSeek", deepseek) + " + " + label("Jev", jev);
+    if (deepseek) return label("DeepSeek", deepseek);
+    return label("Jev", jev);
+  }
+
+  function describePlanModelValue(value) {
+    if (typeof value === "string") return value.trim();
+    if (Array.isArray(value)) {
+      return value.map(describePlanModelValue).filter(Boolean).join(" + ");
     }
-    const jev = config.jev;
-    let hasJev = false;
-    if (jev && typeof jev === "object") {
-      hasJev = Object.keys(jev).some(
-        (key) => jev[key] !== undefined && jev[key] !== null && jev[key] !== false && jev[key] !== ""
-      );
-    } else if (typeof jev === "string") {
-      hasJev = Boolean(jev.trim());
+    if (!value || typeof value !== "object") return "";
+    if (
+      Object.prototype.hasOwnProperty.call(value, "deepseek") ||
+      Object.prototype.hasOwnProperty.call(value, "jev")
+    ) {
+      const nested = describeModelConfig(value);
+      if (nested) return nested;
     }
-    if (hasDeepseek && hasJev) return "DeepSeek + Jev";
-    if (hasDeepseek) return "DeepSeek";
-    if (hasJev) return "Jev";
-    return "未配置";
+    let model = "";
+    for (const key of ["model", "model_name", "name", "id"]) {
+      if (typeof value[key] === "string" && value[key].trim()) {
+        model = value[key].trim();
+        break;
+      }
+    }
+    const rawProvider = typeof value.provider === "string" ? value.provider.trim() : "";
+    let provider = rawProvider;
+    if (rawProvider.toLowerCase() === "deepseek") provider = "DeepSeek";
+    else if (rawProvider.toLowerCase() === "jev") provider = "Jev";
+    if (model) return provider ? provider + " · " + model : model;
+    return provider;
+  }
+
+  function planDeclaredModelLabel(plan, analysis) {
+    const modelKeys = [
+      "model",
+      "model_name",
+      "model_config",
+      "models",
+      "llm_model",
+      "planner_model",
+      "planning_model",
+    ];
+    for (const source of [plan, analysis]) {
+      if (!source || typeof source !== "object") continue;
+      for (const key of modelKeys) {
+        const label = describePlanModelValue(source[key]);
+        if (label) return label;
+      }
+      for (const nested of [source.preview, source.runtime]) {
+        if (!nested || typeof nested !== "object") continue;
+        for (const key of modelKeys) {
+          const label = describePlanModelValue(nested[key]);
+          if (label) return label;
+        }
+      }
+    }
+    return "";
+  }
+
+  /* V3-02: the plan's actual model first, then the model selected in this
+     session. A generated plan without any model field is "计划未注明模型"
+     (never "未配置" while the session reports ready / env-provided planning).
+     The configuration prompt only appears when the session genuinely lacks a
+     ready model. */
+  function describePlanModel() {
+    const declared = planDeclaredModelLabel(state.baselinePlan, state.analysis);
+    if (declared) return declared;
+    const ready = modelSettingsReady();
+    const liveConfig = readModelConfig();
+    const sessionConfig = liveConfig || (ready ? state.lastModelConfig : null);
+    const sessionLabel = describeModelConfig(sessionConfig);
+    if (sessionLabel) return sessionLabel;
+    if (state.baselinePlan || state.analysis) {
+      if (ready) return "计划未注明模型";
+      return "未配置 · 请先在“模型设置”中配置测试用户模型";
+    }
+    return ready ? "计划未注明模型" : "未配置";
+  }
+
+  function updatePlanModeLine() {
+    if (!state.baselinePlan) return;
+    const modeEl = $("#plan-mode");
+    if (!modeEl) return;
+    modeEl.textContent = "执行位置：本地隔离 Chrome · 拟使用模型：" + describePlanModel();
   }
 
   /* ------------------------------------------------------------------ */
@@ -1152,11 +1246,7 @@
     if (targetLabel) {
       targetLabel.textContent = [target.name, target.version, target.entry].filter(Boolean).join(" · ");
     }
-    const modeEl = $("#plan-mode");
-    if (modeEl) {
-      modeEl.textContent =
-        "执行位置：本地隔离 Chrome · 拟使用模型：" + describeModelConfig(state.lastModelConfig);
-    }
+    updatePlanModeLine();
     const usersEl = $("#plan-users");
     if (usersEl) {
       clear(usersEl);
@@ -2008,7 +2098,7 @@
     if (ptrRect.width <= 0 || ptrRect.height <= 0) return;
     const tagW = tag ? tag.offsetWidth : 52;
     const tagH = tag ? tag.offsetHeight : 24;
-    const pad = 4;
+    const pad = SAMPLE_CROP.margin;
     if (ptrRect.left + 14 + tagW > frameRect.right - pad && ptrRect.left + 4 - tagW >= frameRect.left + pad) {
       ptr.classList.add("flip-x");
     }
@@ -2064,193 +2154,543 @@
     applyPointerFlip(ptr, win);
   }
 
-  /* Dynamic local crop: follow the current step's real target geometry
-     (element_box + landing point + pointer tag bounds) with padding. If the
-     target/pointer/tag cannot fit inside a local crop, fall back to the whole
-     frame (never moving the real landing/pointer coordinates). */
+  /* V3-01: action-segment framing.
+     One real operation (start point, sampled path, landing, focus/click feedback,
+     first stable result image) keeps one crop/zoom/pan. The frame is precomputed
+     from the action's real target box, moves, landing, pointer, name tag and
+     feedback with 16 px tolerance on all four sides. If the local frame cannot
+     hold all of it, the whole action uses the full frame — decided before the
+     move starts, never switched at hit/feedback/result. Only a stationary gap
+     after the previous result is stable and before the next action starts may
+     proportionally reframe (<= 140 ms). Real moves/hit/result order is unchanged. */
   const SAMPLE_CROP = {
-    padding: 40,
+    margin: 16,
     minVisibleWidth: 480,
-    maxIterations: 8,
+    minVisibleHeight: 320,
+    maxIterations: 32,
+    fitEps: 0.25,
     tagFallbackWidth: 52,
     tagFallbackHeight: 24,
-    pointerWidth: 26,
-    pointerHeight: 30,
+    pointerFallbackWidth: 26,
+    pointerFallbackHeight: 30,
     tagOffsetX: 14,
     tagOffsetY: 16,
-    flipPad: 4,
+    tagFlipInset: 4,
+    transitionMs: 140,
+    rippleRadius: 19,
+    rippleRadiusMobile: 10,
   };
 
   function sampleFrameSizeKey(frame) {
     return Math.round(frame.clientWidth) + "x" + Math.round(frame.clientHeight);
   }
 
-  function computeSampleCrop(win, obs, pointerState, tagSize, extraBox) {
-    const frame = win ? win.querySelector(".sample-frame") : null;
-    if (!frame) return null;
+  function sampleMetricsMobile() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(max-width: 767px)").matches);
+    } catch (err) {
+      return typeof window.innerWidth === "number" && window.innerWidth <= 767;
+    }
+  }
+
+  function sampleRippleRadius() {
+    return sampleMetricsMobile() ? SAMPLE_CROP.rippleRadiusMobile : SAMPLE_CROP.rippleRadius;
+  }
+
+  function ensureSampleMetrics(entry, win) {
+    const empty = { tag: null, pointer: null };
+    if (!entry || !win) return empty;
+    const mobile = sampleMetricsMobile();
+    if (state.sampleMetricsMobile !== mobile) {
+      state.sampleMetricsMobile = mobile;
+      state.sampleTagSizes = {};
+      state.samplePointerSizes = {};
+    }
+    const cachedTag = state.sampleTagSizes[entry.caseId] || null;
+    const cachedPtr = state.samplePointerSizes[entry.caseId] || null;
+    if (cachedTag && cachedPtr) return { tag: cachedTag, pointer: cachedPtr };
+    const ptr = win.querySelector('[data-landing="' + entry.caseId + '"]');
+    if (!ptr) return { tag: cachedTag, pointer: cachedPtr };
+    fillPointer(ptr, entry.slot, entry.name);
+    const tag = ptr.querySelector(".ptr-tag");
+    const wasHidden = ptr.hidden;
+    const prevVisibility = ptr.style.visibility;
+    if (wasHidden) {
+      ptr.hidden = false;
+      ptr.style.visibility = "hidden";
+    }
+    const pr = ptr.getBoundingClientRect();
+    const tr = tag ? tag.getBoundingClientRect() : null;
+    if (wasHidden) {
+      ptr.hidden = true;
+      ptr.style.visibility = prevVisibility;
+    }
+    const pointer =
+      pr.width > 0 && pr.height > 0
+        ? { width: pr.width, height: pr.height }
+        : {
+            width: mobile ? 18 : SAMPLE_CROP.pointerFallbackWidth,
+            height: mobile ? 20.8 : SAMPLE_CROP.pointerFallbackHeight,
+          };
+    const tagSize =
+      tr && tr.width > 0 && tr.height > 0
+        ? { width: tr.width, height: tr.height }
+        : cachedTag || { width: SAMPLE_CROP.tagFallbackWidth, height: SAMPLE_CROP.tagFallbackHeight };
+    state.samplePointerSizes[entry.caseId] = pointer;
+    state.sampleTagSizes[entry.caseId] = tagSize;
+    return { tag: tagSize, pointer: pointer };
+  }
+
+  function buildActionStageSpec(entry, action, results) {
+    const boxes = [];
+    const points = [];
+    const pointerPoints = [];
+    const ripplePoints = [];
+    const addBox = (box) => {
+      if (!box) return;
+      const l = Number(box.left !== undefined ? box.left : box.x);
+      const t = Number(box.top !== undefined ? box.top : box.y);
+      const r = Number(box.right !== undefined ? box.right : l + Number(box.width));
+      const b = Number(box.bottom !== undefined ? box.bottom : t + Number(box.height));
+      if (![l, t, r, b].every(Number.isFinite)) return;
+      boxes.push([Math.min(l, r), Math.min(t, b), Math.max(l, r), Math.max(t, b)]);
+    };
+    const addPoint = (point, list) => {
+      if (!point) return;
+      const x = Number(point.x);
+      const y = Number(point.y);
+      if (![x, y].every(Number.isFinite)) return;
+      (list || points).push([x, y]);
+    };
+    addBox(action.elementBox);
+    (action.moves || []).forEach((move) => addPoint(move, points));
+    (results || []).forEach((obs) => {
+      addBox(obs.elementBox);
+      addPoint(obs.landing, points);
+    });
+    addPoint(action.landing, points);
+    addPoint(action.hit, points);
+    addPoint(action.focus, points);
+    if (action.type === "fill" && action.focus && !action.elementBox) {
+      addBox({
+        left: action.focus.x - 32,
+        top: action.focus.y - 14,
+        right: action.focus.x + 32,
+        bottom: action.focus.y + 14,
+      });
+    }
+    if (action.hasMoves && action.moves && action.moves.length) {
+      action.moves.forEach((move) => addPoint(move, pointerPoints));
+      for (let i = 1; i < action.moves.length; i += 1) {
+        const a = action.moves[i - 1];
+        const b = action.moves[i];
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        addPoint(mid, pointerPoints);
+        addPoint(mid, points);
+      }
+      if (action.landing) addPoint(action.landing, pointerPoints);
+    } else if (action.landing) {
+      addPoint(action.landing, pointerPoints);
+    } else {
+      (results || []).forEach((obs) => addPoint(obs.landing, pointerPoints));
+    }
+    if ((action.type === "click" || action.type === "select") && action.hit) {
+      if (!actionIsSupersededBeforeArrival(entry, action)) addPoint(action.hit, ripplePoints);
+    }
+    return {
+      hasTarget: boxes.length > 0 || points.length > 0,
+      boxes: boxes,
+      points: points,
+      pointerPoints: pointerPoints,
+      ripplePoints: ripplePoints,
+    };
+  }
+
+  function buildSampleStages(entry) {
+    if (entry._stages) return entry._stages;
+    const stages = [];
+    let order = 0;
+    const fallbackViewport = { width: 1280, height: 800 };
+    const firstObs = (entry.observations || [])[0] || null;
+    stages.push({
+      id: "initial",
+      kind: "static",
+      start: 0,
+      order: order++,
+      resultStableAt: 0,
+      viewport: (firstObs && firstObs.viewport) || fallbackViewport,
+      spec: null,
+    });
+    const observations = entry.observations || [];
+    const resultsFor = (action) =>
+      observations
+        .filter((obs) => !obs.cancelled && (obs.action === action || obs.ownerAction === action))
+        .sort((a, b) => a.displayAt - b.displayAt || a.seq - b.seq);
+    (entry.actions || []).forEach((action) => {
+      const results = resultsFor(action);
+      const visual = Boolean(action.hasMoves || action.landing || action.elementBox);
+      if (visual) {
+        const start = Math.max(0, action.relT || 0);
+        const arrive = Math.max(start, action.arriveRelT !== undefined ? action.arriveRelT : start);
+        let stable = arrive;
+        results.forEach((obs) => {
+          stable = Math.max(stable, obs.displayAt || obs.relT || 0);
+        });
+        if ((action.type === "click" || action.type === "select") && action.hit) {
+          stable = Math.max(stable, arrive + SAMPLE_RIPPLE_LIFETIME_MS);
+        }
+        stages.push({
+          id: "action:" + String(action.step) + ":" + String(action.seq),
+          kind: "action",
+          action: action,
+          resultObs: results,
+          start: start,
+          resultStableAt: stable,
+          order: order++,
+          viewport: (results[0] && results[0].viewport) || (firstObs && firstObs.viewport) || fallbackViewport,
+          spec: buildActionStageSpec(entry, action, results),
+        });
+      } else {
+        results.forEach((obs) => {
+          const at = Math.max(0, obs.displayAt || obs.relT || 0);
+          stages.push({
+            id: "obs:" + String(obs.step) + ":" + String(obs.seq),
+            kind: "static",
+            resultObs: [obs],
+            start: at,
+            resultStableAt: at,
+            order: order++,
+            viewport: obs.viewport || fallbackViewport,
+            spec: null,
+          });
+        });
+      }
+    });
+    let skippedInitial = false;
+    observations.forEach((obs) => {
+      if (obs.cancelled) return;
+      if (obs.action || obs.ownerAction) return;
+      if (!skippedInitial) {
+        skippedInitial = true;
+        return;
+      }
+      const at = Math.max(0, obs.displayAt || obs.relT || 0);
+      stages.push({
+        id: "obs:" + String(obs.step) + ":" + String(obs.seq),
+        kind: "static",
+        resultObs: [obs],
+        start: at,
+        resultStableAt: at,
+        order: order++,
+        viewport: obs.viewport || fallbackViewport,
+        spec: null,
+      });
+    });
+    stages.sort((a, b) => a.start - b.start || a.order - b.order);
+    entry._stages = stages;
+    return stages;
+  }
+
+  function sampleFullCrop(viewport, frameW, frameH) {
+    if (!(frameW > 0 && frameH > 0)) return null;
+    const W = viewport && Number(viewport.width) > 0 ? Number(viewport.width) : 1280;
+    const H = viewport && Number(viewport.height) > 0 ? Number(viewport.height) : 800;
+    const scale = Math.min(1, (frameH * W) / (frameW * H));
+    const canvasW = scale * frameW;
+    const canvasH = (canvasW * H) / W;
+    return {
+      mode: "full",
+      viewport: { width: W, height: H },
+      frame: { width: frameW, height: frameH },
+      region: { x: 0, y: 0, width: W, height: H },
+      scale: scale,
+      offsetX: (frameW - canvasW) / 2,
+      offsetY: (frameH - canvasH) / 2,
+    };
+  }
+
+  /* Fit the whole action segment into a local window. Boxes, path points
+     (start..landing), the ripple/focus feedback and the full name tag keep a
+     16 px margin on all four sides; the pointer glyph stays inside the frame.
+     Unfit geometry returns null so the caller uses the full frame for the whole
+     segment (decided when the stage is resolved, before any movement). */
+  function computeSampleCrop(spec, viewport, frameW, frameH, tagSize, pointerSize, rippleRadius) {
+    if (!spec || !spec.hasTarget) return null;
+    const W = viewport && Number(viewport.width) > 0 ? Number(viewport.width) : 0;
+    const H = viewport && Number(viewport.height) > 0 ? Number(viewport.height) : 0;
+    if (!(W > 0 && H > 0 && frameW > 0 && frameH > 0)) return null;
+    const margin = SAMPLE_CROP.margin;
+    const usableW = frameW - margin * 2;
+    const usableH = frameH - margin * 2;
+    if (!(usableW > 0 && usableH > 0)) return null;
+    const aspect = frameW / frameH;
+    const tagW = tagSize && tagSize.width > 0 ? tagSize.width : SAMPLE_CROP.tagFallbackWidth;
+    const tagH = tagSize && tagSize.height > 0 ? tagSize.height : SAMPLE_CROP.tagFallbackHeight;
+    const ptrW = pointerSize && pointerSize.width > 0 ? pointerSize.width : SAMPLE_CROP.pointerFallbackWidth;
+    const ptrH = pointerSize && pointerSize.height > 0 ? pointerSize.height : SAMPLE_CROP.pointerFallbackHeight;
+    const rippleR = Number(rippleRadius) > 0 ? Number(rippleRadius) : SAMPLE_CROP.rippleRadius;
+    let L = Infinity;
+    let T = Infinity;
+    let R = -Infinity;
+    let B = -Infinity;
+    const include = (l, t, r, b) => {
+      if (![l, t, r, b].every(Number.isFinite)) return;
+      L = Math.min(L, Math.min(l, r));
+      T = Math.min(T, Math.min(t, b));
+      R = Math.max(R, Math.max(l, r));
+      B = Math.max(B, Math.max(t, b));
+    };
+    spec.boxes.forEach((rect) => include(rect[0], rect[1], rect[2], rect[3]));
+    spec.points.forEach((pt) => include(pt[0], pt[1], pt[0], pt[1]));
+    if (![L, T, R, B].every(Number.isFinite)) return null;
+    const eps = SAMPLE_CROP.fitEps;
+    const minW = Math.min(
+      W,
+      Math.max(SAMPLE_CROP.minVisibleWidth, SAMPLE_CROP.minVisibleHeight * aspect)
+    );
+    for (let iter = 0; iter < SAMPLE_CROP.maxIterations; iter += 1) {
+      const spanW = Math.max(R - L, 1e-6);
+      const spanH = Math.max(B - T, 1e-6);
+      const needW = (spanW * frameW) / usableW;
+      const needH = (spanH * frameW) / usableH;
+      const rw = Math.max(needW, needH, minW);
+      const rh = rw / aspect;
+      if (rw > W + 1e-6 || rh > H + 1e-6) return null;
+      const cx = (L + R) / 2;
+      const cy = (T + B) / 2;
+      const rx = clamp(cx - rw / 2, 0, W - rw);
+      const ry = clamp(cy - rh / 2, 0, H - rh);
+      const k = frameW / rw;
+      let eL = 0;
+      let eT = 0;
+      let eR = 0;
+      let eB = 0;
+      let impossible = false;
+      const checkRect = (rect, marginPx) => {
+        const l = rect[0];
+        const t = rect[1];
+        const r = rect[2];
+        const b = rect[3];
+        if (l < marginPx - eps) {
+          if (rx > 0.05) eL = Math.max(eL, (marginPx - l) / k);
+          else impossible = true;
+        }
+        if (r > frameW - marginPx + eps) {
+          if (rx < W - rw - 0.05) eR = Math.max(eR, (r - (frameW - marginPx)) / k);
+          else impossible = true;
+        }
+        if (t < marginPx - eps) {
+          if (ry > 0.05) eT = Math.max(eT, (marginPx - t) / k);
+          else impossible = true;
+        }
+        if (b > frameH - marginPx + eps) {
+          if (ry < H - rh - 0.05) eB = Math.max(eB, (b - (frameH - marginPx)) / k);
+          else impossible = true;
+        }
+      };
+      spec.boxes.forEach((rect) => {
+        checkRect(
+          [
+            (rect[0] - rx) * k,
+            (rect[1] - ry) * k,
+            (rect[2] - rx) * k,
+            (rect[3] - ry) * k,
+          ],
+          margin
+        );
+      });
+      spec.points.forEach((pt) => {
+        const fx = (pt[0] - rx) * k;
+        const fy = (pt[1] - ry) * k;
+        checkRect([fx, fy, fx, fy], margin);
+        checkRect([fx, fy, fx + ptrW, fy + ptrH], 0);
+      });
+      spec.pointerPoints.forEach((pt) => {
+        const fx = (pt[0] - rx) * k;
+        const fy = (pt[1] - ry) * k;
+        const flipX =
+          fx + SAMPLE_CROP.tagOffsetX + tagW > frameW - margin &&
+          fx + SAMPLE_CROP.tagFlipInset - tagW >= margin;
+        const flipY =
+          fy + SAMPLE_CROP.tagOffsetY + tagH > frameH - margin &&
+          fy - SAMPLE_CROP.tagFlipInset - tagH >= margin;
+        const tl = flipX ? fx + SAMPLE_CROP.tagFlipInset - tagW : fx + SAMPLE_CROP.tagOffsetX;
+        const tt = flipY ? fy - SAMPLE_CROP.tagFlipInset - tagH : fy + SAMPLE_CROP.tagOffsetY;
+        checkRect([tl, tt, tl + tagW, tt + tagH], margin);
+      });
+      spec.ripplePoints.forEach((pt) => {
+        const fx = (pt[0] - rx) * k;
+        const fy = (pt[1] - ry) * k;
+        checkRect([fx - rippleR, fy - rippleR, fx + rippleR, fy + rippleR], margin);
+      });
+      if (impossible) return null;
+      if (eL <= 0 && eT <= 0 && eR <= 0 && eB <= 0) {
+        return {
+          mode: "target",
+          viewport: { width: W, height: H },
+          frame: { width: frameW, height: frameH },
+          region: { x: rx, y: ry, width: rw, height: rh },
+          scale: W / rw,
+          offsetX: -rx * k,
+          offsetY: -ry * k,
+          zoom: k,
+        };
+      }
+      L -= eL;
+      R += eR;
+      T -= eT;
+      B += eB;
+    }
+    return null;
+  }
+
+  function sampleFramingKey(frameW, frameH, metrics) {
+    const tag = (metrics && metrics.tag) || {};
+    const ptr = (metrics && metrics.pointer) || {};
+    return [
+      Math.round(frameW),
+      Math.round(frameH),
+      Number(tag.width || 0).toFixed(1),
+      Number(tag.height || 0).toFixed(1),
+      Number(ptr.width || 0).toFixed(1),
+      Number(ptr.height || 0).toFixed(1),
+      sampleRippleRadius(),
+    ].join(":");
+  }
+
+  function sampleStageCrops(entry, runtime, frameW, frameH, metrics) {
+    const stages = buildSampleStages(entry);
+    const key = sampleFramingKey(frameW, frameH, metrics);
+    if (runtime.cropCache && runtime.cropCache.key === key) return runtime.cropCache;
+    const crops = stages.map((stage) => {
+      const viewport =
+        stage.viewport ||
+        (entry.observations && entry.observations[0] && entry.observations[0].viewport) ||
+        { width: 1280, height: 800 };
+      if (stage.kind !== "action" || !stage.spec || !stage.spec.hasTarget) {
+        return sampleFullCrop(viewport, frameW, frameH);
+      }
+      return (
+        computeSampleCrop(stage.spec, viewport, frameW, frameH, metrics.tag, metrics.pointer, sampleRippleRadius()) ||
+        sampleFullCrop(viewport, frameW, frameH)
+      );
+    });
+    runtime.cropCache = { key: key, stages: stages, crops: crops };
+    return runtime.cropCache;
+  }
+
+  function sampleStageTransition(stages, index) {
+    if (index <= 0 || index >= stages.length) return null;
+    const prev = stages[index - 1];
+    const next = stages[index];
+    const prevStable =
+      prev.kind === "action" ? Math.max(prev.start, prev.resultStableAt || prev.start) : prev.start;
+    const available = next.start - prevStable;
+    const duration = Math.min(SAMPLE_CROP.transitionMs, Math.max(0, available));
+    if (!(duration > 0.001)) return null;
+    return { start: next.start - duration, end: next.start, duration: duration };
+  }
+
+  function sampleCropMapping(crop) {
+    const W = crop.viewport.width;
+    const canvasW = crop.scale * crop.frame.width;
+    return {
+      W: W,
+      canvasW: canvasW,
+      offsetX: crop.offsetX,
+      offsetY: crop.offsetY,
+      k: canvasW / W,
+    };
+  }
+
+  function interpolateSampleCrop(prev, next, progress, frameW, frameH) {
+    const a = sampleCropMapping(prev);
+    const b = sampleCropMapping(next);
+    const p = clamp01(progress);
+    const canvasW = a.canvasW + (b.canvasW - a.canvasW) * p;
+    const offsetX = a.offsetX + (b.offsetX - a.offsetX) * p;
+    const offsetY = a.offsetY + (b.offsetY - a.offsetY) * p;
+    const viewport = prev.viewport || next.viewport;
+    const W = viewport.width;
+    const H = viewport.height;
+    const k = canvasW / W;
+    return {
+      mode: "transition",
+      viewport: { width: W, height: H },
+      frame: { width: frameW, height: frameH },
+      region: {
+        x: k > 0 ? -offsetX / k : 0,
+        y: k > 0 ? -offsetY / k : 0,
+        width: k > 0 ? frameW / k : W,
+        height: k > 0 ? frameH / k : H,
+      },
+      scale: canvasW / frameW,
+      offsetX: offsetX,
+      offsetY: offsetY,
+      zoom: k,
+    };
+  }
+
+  function resolveSampleCrop(entry, win, timeMs, frame, metrics) {
+    if (!win || !frame) return null;
     const frameRect = frame.getBoundingClientRect();
     const frameW = frame.clientWidth || frameRect.width;
     const frameH = frame.clientHeight || frameRect.height;
     if (!(frameW > 0 && frameH > 0)) return null;
-    const W = obs && obs.viewport ? Number(obs.viewport.width) : 0;
-    const H = obs && obs.viewport ? Number(obs.viewport.height) : 0;
-    if (!(W > 0 && H > 0)) return null;
-    const aspect = frameW / frameH;
-    const fullCrop = () => {
-      const scale = Math.min(1, (frameH * W) / (frameW * H));
-      const canvasW = scale * frameW;
-      const canvasH = (canvasW * H) / W;
-      return {
-        mode: "full",
-        viewport: { width: W, height: H },
-        frame: { width: frameW, height: frameH },
-        region: { x: 0, y: 0, width: W, height: H },
-        scale: scale,
-        offsetX: (frameW - canvasW) / 2,
-        offsetY: (frameH - canvasH) / 2,
+    const runtime = entry.runtime;
+    if (!runtime) return null;
+    const cache = sampleStageCrops(entry, runtime, frameW, frameH, metrics || {});
+    const stages = cache.stages;
+    const crops = cache.crops;
+    if (!stages.length || !crops.length) return null;
+    let index = 0;
+    for (let i = 0; i < stages.length; i += 1) {
+      if (stages[i].start <= timeMs + 0.0001) index = i;
+      else break;
+    }
+    const active = stages[index];
+    const activeCrop = crops[index];
+    let transitioning = false;
+    let transition = null;
+    let nextStage = null;
+    let nextCrop = null;
+    if (index + 1 < stages.length) {
+      transition = sampleStageTransition(stages, index + 1);
+      if (
+        transition &&
+        timeMs > transition.start + 0.0001 &&
+        timeMs < transition.end - 0.0001
+      ) {
+        transitioning = true;
+        nextStage = stages[index + 1];
+        nextCrop = crops[index + 1];
+      }
+    }
+    let crop;
+    if (transitioning && activeCrop && nextCrop) {
+      const progress = clamp01((timeMs - transition.start) / transition.duration);
+      crop = interpolateSampleCrop(activeCrop, nextCrop, progress, frameW, frameH);
+      crop.mode = activeCrop.mode === nextCrop.mode ? activeCrop.mode : "transition";
+      crop.meta = {
+        stageId: active.id,
+        locked: "0",
+        transition: "1",
+        transitionMs: String(Math.round(transition.duration)),
+        transitionSpan: transition.start.toFixed(1) + "-" + transition.end.toFixed(1),
       };
-    };
-    let minL = Infinity;
-    let minT = Infinity;
-    let maxR = -Infinity;
-    let maxB = -Infinity;
-    let hasTarget = false;
-    const include = (l, t, r, b) => {
-      if (![l, t, r, b].every(Number.isFinite)) return;
-      hasTarget = true;
-      minL = Math.min(minL, Math.min(l, r));
-      minT = Math.min(minT, Math.min(t, b));
-      maxR = Math.max(maxR, Math.max(l, r));
-      maxB = Math.max(maxB, Math.max(t, b));
-    };
-    if (obs && obs.elementBox) {
-      const box = obs.elementBox;
-      include(box.left, box.top, box.right, box.bottom);
+    } else if (activeCrop) {
+      crop = Object.assign({}, activeCrop);
+      crop.meta = {
+        stageId: active.id,
+        locked: active.kind === "action" ? "1" : "0",
+        transition: "0",
+        transitionMs: "0",
+        transitionSpan: "",
+      };
+    } else {
+      return null;
     }
-    if (obs && obs.landing) {
-      include(obs.landing.x, obs.landing.y, obs.landing.x, obs.landing.y);
-    }
-    if (extraBox) {
-      include(extraBox.left, extraBox.top, extraBox.right, extraBox.bottom);
-    }
-    const pointerPoint = pointerState && pointerState.point ? pointerState.point : null;
-    if (pointerPoint) {
-      include(pointerPoint.x, pointerPoint.y, pointerPoint.x, pointerPoint.y);
-    }
-    if (!hasTarget) return fullCrop();
-    if (maxR < 0 || maxB < 0 || minL > W || minT > H) return fullCrop();
-    const base = { l: minL, t: minT, r: maxR, b: maxB };
-    const pad = SAMPLE_CROP.padding;
-    const tagW =
-      tagSize && Number(tagSize.width) > 0 ? Number(tagSize.width) : SAMPLE_CROP.tagFallbackWidth;
-    const tagH =
-      tagSize && Number(tagSize.height) > 0 ? Number(tagSize.height) : SAMPLE_CROP.tagFallbackHeight;
-    let tagRect = null;
-    let iconRect = null;
-    let region = null;
-    let k = 0;
-    const sameRect = (a, b) => {
-      if (!a || !b) return a === b;
-      return (
-        Math.abs(a.l - b.l) <= 0.25 &&
-        Math.abs(a.t - b.t) <= 0.25 &&
-        Math.abs(a.r - b.r) <= 0.25 &&
-        Math.abs(a.b - b.b) <= 0.25
-      );
-    };
-    let converged = false;
-    for (let iter = 0; iter < SAMPLE_CROP.maxIterations; iter += 1) {
-      let l = base.l;
-      let t = base.t;
-      let r = base.r;
-      let b = base.b;
-      if (tagRect) {
-        l = Math.min(l, tagRect.l);
-        t = Math.min(t, tagRect.t);
-        r = Math.max(r, tagRect.r);
-        b = Math.max(b, tagRect.b);
-      }
-      if (iconRect) {
-        l = Math.min(l, iconRect.l);
-        t = Math.min(t, iconRect.t);
-        r = Math.max(r, iconRect.r);
-        b = Math.max(b, iconRect.b);
-      }
-      l -= pad;
-      t -= pad;
-      r += pad;
-      b += pad;
-      const bw = r - l;
-      const bh = b - t;
-      if (!(bw > 0 && bh > 0) || bw > W || bh > H) return fullCrop();
-      const minWidth = Math.min(W, SAMPLE_CROP.minVisibleWidth);
-      const rw = Math.max(bw, bh * aspect, minWidth);
-      const rh = rw / aspect;
-      if (rw > W + 0.001 || rh > H + 0.001) return fullCrop();
-      const cx = (l + r) / 2;
-      const cy = (t + b) / 2;
-      const rx = clamp(cx - rw / 2, 0, W - rw);
-      const ry = clamp(cy - rh / 2, 0, H - rh);
-      const nextK = frameW / rw;
-      let nextTag = null;
-      let nextIcon = null;
-      if (pointerPoint) {
-        const fx = (pointerPoint.x - rx) * nextK;
-        const fy = (pointerPoint.y - ry) * nextK;
-        const flipX =
-          fx + SAMPLE_CROP.tagOffsetX + tagW > frameW - SAMPLE_CROP.flipPad &&
-          fx + 4 - tagW >= SAMPLE_CROP.flipPad;
-        const flipY =
-          fy + SAMPLE_CROP.tagOffsetY + tagH > frameRect.height - SAMPLE_CROP.flipPad &&
-          fy - 4 - tagH >= SAMPLE_CROP.flipPad;
-        const tagScreenLeft = flipX ? fx + 4 - tagW : fx + SAMPLE_CROP.tagOffsetX;
-        const tagScreenTop = flipY ? fy - 4 - tagH : fy + SAMPLE_CROP.tagOffsetY;
-        nextTag = {
-          l: pointerPoint.x + (tagScreenLeft - fx) / nextK,
-          t: pointerPoint.y + (tagScreenTop - fy) / nextK,
-          r: pointerPoint.x + (tagScreenLeft - fx + tagW) / nextK,
-          b: pointerPoint.y + (tagScreenTop - fy + tagH) / nextK,
-        };
-        nextIcon = {
-          l: pointerPoint.x,
-          t: pointerPoint.y,
-          r: pointerPoint.x + SAMPLE_CROP.pointerWidth / nextK,
-          b: pointerPoint.y + SAMPLE_CROP.pointerHeight / nextK,
-        };
-      }
-      const stableRegion =
-        region &&
-        Math.abs(region.x - rx) <= 0.25 &&
-        Math.abs(region.y - ry) <= 0.25 &&
-        Math.abs(region.width - rw) <= 0.25;
-      const stableExtras = sameRect(tagRect, nextTag) && sameRect(iconRect, nextIcon);
-      region = { x: rx, y: ry, width: rw, height: rh };
-      k = nextK;
-      tagRect = nextTag;
-      iconRect = nextIcon;
-      if (stableRegion && stableExtras) {
-        converged = true;
-        break;
-      }
-    }
-    if (!region) return fullCrop();
-    const eps = 0.75;
-    const inside = (rect) =>
-      !rect ||
-      (rect.l >= region.x - eps &&
-        rect.t >= region.y - eps &&
-        rect.r <= region.x + region.width + eps &&
-        rect.b <= region.y + region.height + eps);
-    if (!converged || !inside(base) || !inside(tagRect) || !inside(iconRect)) return fullCrop();
-    return {
-      mode: "target",
-      viewport: { width: W, height: H },
-      frame: { width: frameW, height: frameH },
-      region: region,
-      scale: W / region.width,
-      offsetX: -region.x * k,
-      offsetY: -region.y * k,
-    };
+    return crop;
   }
 
   function applySampleCrop(win, crop) {
@@ -2262,12 +2702,19 @@
       "translate(" + crop.offsetX.toFixed(2) + "px, " + crop.offsetY.toFixed(2) + "px)";
     if (canvas.style.width !== widthValue) canvas.style.width = widthValue;
     if (canvas.style.transform !== transformValue) canvas.style.transform = transformValue;
+    const meta = crop.meta || {};
     win.dataset.cropMode = crop.mode;
     win.dataset.cropViewport = crop.viewport.width + "x" + crop.viewport.height;
     win.dataset.cropFrame = crop.frame.width + "x" + crop.frame.height;
     win.dataset.cropRegion = [crop.region.x, crop.region.y, crop.region.width, crop.region.height]
       .map((value) => value.toFixed(2))
       .join(",");
+    win.dataset.cropStage = meta.stageId || "";
+    win.dataset.cropLocked = meta.locked || "0";
+    win.dataset.cropTransition = meta.transition || "0";
+    win.dataset.cropTransitionMs = meta.transitionMs || "0";
+    win.dataset.cropTransitionSpan = meta.transitionSpan || "";
+    win.dataset.cropZoom = ((crop.scale * crop.frame.width) / crop.viewport.width).toFixed(4);
   }
 
   function sampleTextForObservation(obs) {
@@ -2469,24 +2916,12 @@
     if (frame) state.sampleFrameSizes[entry.caseId] = sampleFrameSizeKey(frame);
     const ptr = win.querySelector('[data-landing="' + entry.caseId + '"]');
     const pointerState = viewState.pointerState;
-    let tagSize = state.sampleTagSizes[entry.caseId] || null;
-    if (ptr && pointerState) {
-      fillPointer(ptr, entry.slot, entry.name);
-      ptr.hidden = false;
-      const tag = ptr.querySelector(".ptr-tag");
-      if (tag) {
-        const width = tag.offsetWidth;
-        const height = tag.offsetHeight;
-        if (width > 0 && height > 0) {
-          tagSize = { width: width, height: height };
-          state.sampleTagSizes[entry.caseId] = tagSize;
-        }
-      }
-    }
+    const metrics = ensureSampleMetrics(entry, win);
     // Arrival comes first: pointer at hit/focus and one feedback ring/focus
     // frame appear before the pending new frame/text is committed below.
     if (ptr) {
       if (pointerState) {
+        fillPointer(ptr, entry.slot, entry.name);
         positionSamplePointer(
           ptr,
           win,
@@ -2531,12 +2966,7 @@
         if (state.sample && state.mode === "sample") renderSampleAt(state.sampleTime);
       });
     }
-    const visualObs = runtime.committed || targetObs;
-    const extraBox =
-      viewState.activeAction && viewState.activeAction.elementBox
-        ? viewState.activeAction.elementBox
-        : null;
-    const crop = computeSampleCrop(win, visualObs, pointerState, tagSize, extraBox);
+    const crop = resolveSampleCrop(entry, win, timeMs, frame, metrics);
     if (crop) applySampleCrop(win, crop);
   }
 
@@ -4250,6 +4680,8 @@
     state.sampleShowingStill = false;
     state.sampleFrameSizes = {};
     state.sampleTagSizes = {};
+    state.samplePointerSizes = {};
+    state.sampleMetricsMobile = null;
     const heroDemo = $("#hero-demo");
     if (heroDemo) heroDemo.dataset.demoTime = "0";
     state.demo.fired = {};
@@ -4266,6 +4698,12 @@
       delete win.dataset.cropRegion;
       delete win.dataset.cropViewport;
       delete win.dataset.cropFrame;
+      delete win.dataset.cropStage;
+      delete win.dataset.cropLocked;
+      delete win.dataset.cropTransition;
+      delete win.dataset.cropTransitionMs;
+      delete win.dataset.cropTransitionSpan;
+      delete win.dataset.cropZoom;
       delete win.dataset.viewport;
       const taskEl = win.querySelector(".window-task");
       if (taskEl) {

@@ -9,6 +9,8 @@ surfaces. They are NOT live-model or real-product end-to-end acceptance evidence
 """
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import time
@@ -24,6 +26,7 @@ from web_fixtures import (
     MODEL_SETTINGS_STUB_JS,
     StubServer,
     StubState,
+    default_analyze_result,
     moves_replay_events_jsonl,
     register_replay_sample,
 )
@@ -1813,3 +1816,537 @@ def test_v3_focus_ring_spec_and_report_preserved_real_chrome(chrome_browser: Any
             assert report["outlineOffset"] == "2px", report
             assert report["shadow"] == "rgb(255, 255, 255) 0px 0px 0px 4px", report
             assert errors["page"] == [], errors["page"]
+
+
+# ---------------------------------------------------------------------------
+# T-090: V3-01 action-segment framing + V3-02 plan model copy
+# ---------------------------------------------------------------------------
+
+_T090_SNAP_JS = r"""() => {
+  const hero = document.querySelector('#hero-demo');
+  if (!hero || hero.dataset.demoState !== 'sample') return null;
+  const t = Number(hero.dataset.sampleTime || 0);
+  return {
+    t,
+    cases: [...document.querySelectorAll('.sample-window')].map((w) => {
+      const ptr = w.querySelector('.sample-pointer');
+      const img = w.querySelector('[data-sample-img]');
+      const focus = w.querySelector('.sample-focus');
+      const frame = w.querySelector('.sample-frame');
+      const canvas = w.querySelector('.frame-canvas');
+      const fr = frame.getBoundingClientRect();
+      const cr = canvas.getBoundingClientRect();
+      const pr = ptr ? ptr.getBoundingClientRect() : null;
+      const tag = ptr ? ptr.querySelector('.ptr-tag') : null;
+      const tr = tag ? tag.getBoundingClientRect() : null;
+      return {
+        cid: w.dataset.caseId,
+        step: w.dataset.step || '',
+        src: img ? (img.getAttribute('src') || '') : '',
+        pHidden: ptr ? Boolean(ptr.hidden) : true,
+        pMoving: ptr ? (ptr.dataset.moving || '') : '',
+        pKind: ptr ? (ptr.dataset.kind || '') : '',
+        pSnap: ptr ? (ptr.dataset.snapshot || '') : '',
+        px: ptr ? Number(ptr.dataset.x || -1) : -1,
+        py: ptr ? Number(ptr.dataset.y || -1) : -1,
+        pr: pr ? [pr.left - fr.left, pr.top - fr.top, pr.width, pr.height] : null,
+        tag: tr ? [tr.left - fr.left, tr.top - fr.top, tr.width, tr.height] : null,
+        canvas: [cr.left - fr.left, cr.top - fr.top, cr.width, cr.height],
+        fw: fr.width,
+        fh: fr.height,
+        cropMode: w.dataset.cropMode || '',
+        cropRegion: w.dataset.cropRegion || '',
+        cropStage: w.dataset.cropStage || '',
+        cropLocked: w.dataset.cropLocked || '',
+        cropTransition: w.dataset.cropTransition || '',
+        cropTransitionMs: w.dataset.cropTransitionMs || '',
+        cropTransitionSpan: w.dataset.cropTransitionSpan || '',
+        cropZoom: w.dataset.cropZoom || '',
+        ripples: w.querySelectorAll('.sample-ripple').length,
+        focus: Boolean(focus && !focus.hidden && focus.getBoundingClientRect().width > 0),
+      };
+    }),
+  };
+}"""
+
+_T090_FLAGGED = [
+    ("N-01", 2),
+    ("N-01", 5),
+    ("N-02", 3),
+    ("N-02", 4),
+    ("N-03", 2),
+    ("N-03", 6),
+    ("N-03", 7),
+]
+
+_T090_SEVEN_NAMES = {
+    ("N-01", 2): "小禾第2步",
+    ("N-01", 5): "小禾第5步",
+    ("N-02", 3): "阿迅第3步",
+    ("N-02", 4): "阿迅第4步",
+    ("N-03", 2): "小岚第2步",
+    ("N-03", 6): "小岚第6步",
+    ("N-03", 7): "小岚第7步",
+}
+
+
+def _t090_events() -> list[dict[str, Any]]:
+    path = Path(__file__).resolve().parents[2] / "samples" / "replay-demo" / "live" / "events.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _t090_timeline() -> dict[str, Any]:
+    events = _t090_events()
+    obs_times = [
+        float(ev["ts_ms"])
+        for ev in events
+        if ev.get("type") == "observation"
+        and (ev.get("data") or {}).get("app_state") == "open"
+        and (ev.get("data") or {}).get("screenshot")
+    ]
+    base = min(obs_times)
+    cases: dict[str, dict[str, Any]] = {"N-01": {"actions": {}, "observations": []}, "N-02": {"actions": {}, "observations": []}, "N-03": {"actions": {}, "observations": []}}
+    for ev in events:
+        cid = ev.get("case_id")
+        if cid not in cases:
+            continue
+        data = ev.get("data") or {}
+        if ev.get("type") == "action":
+            moves = data.get("moves") or []
+            if len(moves) < 2:
+                continue
+            duration = float(moves[-1][2])
+            rel_t = float(ev["ts_ms"]) - base
+            landing = data.get("hit") or data.get("focus") or {"x": moves[-1][0], "y": moves[-1][1]}
+            cases[cid]["actions"][int(data.get("step"))] = {
+                "step": int(data.get("step")),
+                "type": data.get("type"),
+                "relT": rel_t,
+                "arrive": rel_t + duration,
+                "duration": duration,
+                "moves": moves,
+                "landing": {"x": float(landing["x"]), "y": float(landing["y"])},
+                "box": data.get("element_box"),
+                "hit": data.get("hit"),
+            }
+        elif ev.get("type") == "observation":
+            if data.get("app_state") == "open" and data.get("screenshot"):
+                cases[cid]["observations"].append({"step": data.get("step"), "relT": float(ev["ts_ms"]) - base})
+    return {"base": base, "cases": cases}
+
+
+def _t090_scrub_value(page: Page, value: int, *, settle_ms: float = 30.0) -> dict[str, Any]:
+    page.locator("#sample-scrub").evaluate(
+        "(el, v) => { el.value = String(v); el.dispatchEvent(new Event('input', {bubbles: true})); }",
+        int(value),
+    )
+    page.wait_for_timeout(settle_ms)
+    snap = page.evaluate(f"({_T090_SNAP_JS})()")
+    assert snap is not None
+    return {
+        "value": int(value),
+        "snap": snap,
+        "t": snap["t"],
+        "byCid": {item["cid"]: item for item in snap["cases"]},
+    }
+
+
+def _t090_margins(case_snap: dict[str, Any], landing: dict[str, float], box: dict[str, Any]) -> dict[str, float]:
+    canvas = case_snap["canvas"]
+    fw = case_snap["fw"]
+    fh = case_snap["fh"]
+
+    def sx(x: float) -> float:
+        return canvas[0] + (x / 1280.0) * canvas[2]
+
+    def sy(y: float) -> float:
+        return canvas[1] + (y / 800.0) * canvas[3]
+
+    pr = case_snap["pr"]
+    tag = case_snap["tag"]
+    assert pr is not None and tag is not None, case_snap
+    box_screen = [sx(box["x"]), sy(box["y"]), sx(box["x"] + box["width"]), sy(box["y"] + box["height"])]
+    return {
+        "tip": min(pr[0], pr[1], fw - pr[0], fh - pr[1]),
+        "tag": min(tag[0], tag[1], fw - (tag[0] + tag[2]), fh - (tag[1] + tag[3])),
+        "box": min(box_screen[0], box_screen[1], fw - box_screen[2], fh - box_screen[3]),
+        "mapX": abs(pr[0] - sx(case_snap["px"])),
+        "mapY": abs(pr[1] - sy(case_snap["py"])),
+        "targetX": abs(pr[0] - sx(landing["x"])),
+        "targetY": abs(pr[1] - sy(landing["y"])),
+    }
+
+
+def test_v3_sample_action_framing_locked_across_handoffs_and_stationary_reframes_real_chrome(
+    chrome_browser: Any,
+) -> None:
+    """V3-01: one action segment keeps one crop/zoom/pan from start to result; reframes only in stationary gaps."""
+    timeline = _t090_timeline()
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_function(
+                "() => { const b = document.querySelector('#demo-skip'); return b && b.offsetParent !== null; }"
+            )
+            page.locator("#demo-skip").click()
+            page.wait_for_function("() => document.querySelector('#hero-demo').dataset.demoState === 'sample'")
+            _wait_sample_ready(page)
+            page.wait_for_function("() => document.querySelector('#sample-toggle').textContent.trim() === '继续'")
+            page.evaluate(
+                f"""() => {{
+                  const snap = {_T090_SNAP_JS};
+                  window.__t090 = {{ t0: performance.now(), samples: [], done: false }};
+                  const tick = () => {{
+                    if (window.__t090.done) return;
+                    const hero = document.querySelector('#hero-demo');
+                    const s = snap();
+                    if (s) {{ s.wall = performance.now() - window.__t090.t0; window.__t090.samples.push(s); }}
+                    if (hero && Number(hero.dataset.sampleTime || 0) >= Number(hero.dataset.sampleDuration || 99999) - 5) {{
+                      window.__t090.done = true;
+                      return;
+                    }}
+                    requestAnimationFrame(tick);
+                  }};
+                  requestAnimationFrame(tick);
+                }}"""
+            )
+            page.locator("#sample-toggle").click()
+            page.wait_for_function("() => window.__t090 && window.__t090.done === true", timeout=32000)
+            samples = page.evaluate("() => window.__t090.samples")
+            _assert_clean(errors)
+
+    assert len(samples) > 500, len(samples)
+    by_case: dict[str, list[dict[str, Any]]] = {"N-01": [], "N-02": [], "N-03": []}
+    for sample in samples:
+        for case in sample["cases"]:
+            by_case[case["cid"]].append({"wall": sample["wall"], "t": sample["t"], **case})
+
+    handoffs: dict[tuple[str, int], dict[str, Any]] = {}
+    for cid, rows in by_case.items():
+        for index in range(1, len(rows)):
+            before = rows[index - 1]
+            after = rows[index]
+            if before["pMoving"] == "1" and after["pMoving"] != "1" and not after["pHidden"]:
+                try:
+                    step = int(after["step"])
+                except ValueError:
+                    continue
+                handoffs[(cid, step)] = {
+                    "before": before,
+                    "after": after,
+                    "source_delta": math.hypot(after["px"] - before["px"], after["py"] - before["py"]),
+                    "window_delta": math.hypot(after["pr"][0] - before["pr"][0], after["pr"][1] - before["pr"][1]),
+                    "zoom": after["canvas"][2] / 1280.0,
+                }
+    assert len(handoffs) == 15, sorted(handoffs.keys())
+    assert all(key in handoffs for key in _T090_FLAGGED), sorted(handoffs.keys())
+
+    for (cid, step), item in sorted(handoffs.items()):
+        before = item["before"]
+        after = item["after"]
+        label = _T090_SEVEN_NAMES.get((cid, step), f"{cid} step{step}")
+        # Same action segment: identical crop/zoom/pan through the arrival (no reframe at hit/result).
+        assert before["cropLocked"] == "1" and after["cropLocked"] == "1", (label, before, after)
+        assert before["cropTransition"] == "0" and after["cropTransition"] == "0", (label, before, after)
+        assert before["cropStage"] == after["cropStage"], (label, before["cropStage"], after["cropStage"])
+        assert before["cropRegion"] == after["cropRegion"], (label, before["cropRegion"], after["cropRegion"])
+        assert before["cropMode"] == "target" and after["cropMode"] == "target", (label, before["cropMode"], after["cropMode"])
+        expected = item["source_delta"] * item["zoom"]
+        residual = abs(item["window_delta"] - expected)
+        # The only in-window movement at handoff is the projected real source movement.
+        assert residual <= 0.75, (label, item, expected)
+        assert item["window_delta"] <= max(5.0, expected + 0.75), (label, item, expected)
+        assert item["window_delta"] < 50.0, (label, item)
+        action = timeline["cases"][cid]["actions"][step]
+        margins = _t090_margins(after, action["landing"], action["box"])
+        assert margins["tip"] >= 15.0, (label, margins)
+        assert margins["tag"] >= 15.0, (label, margins)
+        assert margins["box"] >= 15.0, (label, margins)
+        assert margins["mapX"] <= 1.5 and margins["mapY"] <= 1.5, (label, margins)
+        assert margins["targetX"] <= 2.0 and margins["targetY"] <= 2.0, (label, margins)
+        assert math.hypot(after["px"] - action["landing"]["x"], after["py"] - action["landing"]["y"]) <= 2.0, (label, after, action)
+
+    for cid, rows in by_case.items():
+        # Locked stages keep one region; moving/feedback/result frames never change it.
+        locked_regions: dict[str, set[str]] = {}
+        for row in rows:
+            if row["cropLocked"] == "1":
+                locked_regions.setdefault(row["cropStage"], set()).add(row["cropRegion"])
+            if row["pMoving"] == "1":
+                assert row["cropLocked"] == "1" and row["cropTransition"] == "0", (cid, row)
+                assert row["cropMode"] == "target", (cid, row)
+            if row["ripples"] > 0:
+                assert row["cropLocked"] == "1" and row["cropTransition"] == "0", (cid, row)
+        assert len(locked_regions) == 5, (cid, sorted(locked_regions.keys()))
+        assert all(len(regions) == 1 for regions in locked_regions.values()), (cid, locked_regions)
+        for index in range(1, len(rows)):
+            prev = rows[index - 1]
+            cur = rows[index]
+            if prev["cropStage"] == cur["cropStage"] and cur["cropLocked"] == "1" and prev["cropLocked"] == "1":
+                assert prev["cropRegion"] == cur["cropRegion"], (cid, prev, cur)
+            # R9: never switch to a new step while the pointer is still moving.
+            if cur["pMoving"] == "1":
+                assert cur["step"] == prev["step"], (cid, prev, cur)
+
+    # Stationary reframing: only after the previous result is stable and before the
+    # next action starts, proportional, with declared/observed duration <= 140 ms.
+    transition_spans: set[tuple[str, str]] = set()
+    for cid, rows in by_case.items():
+        for index, row in enumerate(rows):
+            if row["cropTransition"] != "1":
+                continue
+            assert row["pMoving"] != "1", (cid, row)
+            assert row["ripples"] == 0, (cid, row)
+            assert row["cropLocked"] == "0", (cid, row)
+            declared = int(row["cropTransitionMs"])
+            assert 1 <= declared <= 140, (cid, row)
+            span = row["cropTransitionSpan"]
+            start_s, end_s = [float(part) for part in span.split("-")]
+            duration = end_s - start_s
+            assert 0 < duration <= 140.0 + 0.01, (cid, span)
+            assert abs(duration - declared) <= 1.0, (cid, span, declared)
+            assert start_s - 0.01 <= row["t"] <= end_s + 0.01, (cid, row, span)
+            transition_spans.add((cid, span))
+        # Group consecutive transition samples onto spans and check the observed
+        # wall-clock duration and the stationary gap around each span.
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            if row["cropTransition"] == "1":
+                grouped.setdefault(row["cropTransitionSpan"], []).append(row)
+        for span, group in grouped.items():
+            start_s, end_s = [float(part) for part in span.split("-")]
+            wall_span = max(item["wall"] for item in group) - min(item["wall"] for item in group)
+            assert wall_span <= 140.0 + 70.0, (cid, span, wall_span)
+            assert max(item["t"] for item in group) - min(item["t"] for item in group) < 140.0, (cid, span)
+            stationary = [item for item in rows if start_s - 2.0 <= item["t"] < end_s - 0.01]
+            assert stationary, (cid, span)
+            assert all(item["pMoving"] != "1" and item["ripples"] == 0 for item in stationary), (cid, span, stationary[:3])
+            steps_in_span = {item["step"] for item in stationary}
+            assert len(steps_in_span) == 1, (cid, span, steps_in_span)
+            prev_stage = group[0]["cropStage"]
+            after_span = [item for item in rows if item["t"] > end_s + 0.001]
+            if not after_span:
+                assert end_s >= 16530.0, (cid, span)
+                continue
+            first_after = after_span[0]
+            assert first_after["cropTransition"] in ("0", "1"), first_after
+            if first_after["cropTransition"] == "0":
+                assert first_after["cropStage"] != prev_stage, (cid, span, first_after["cropStage"])
+                next_stage_rows = [item for item in rows if item["cropStage"] == first_after["cropStage"]]
+                moving_rows = [item for item in next_stage_rows if item["pMoving"] == "1"]
+                if moving_rows:
+                    assert min(item["t"] for item in moving_rows) >= end_s - 1.0, (cid, span, moving_rows[0])
+    assert len(transition_spans) >= 12, len(transition_spans)
+    assert any(cid == "N-03" and abs(float(span.split("-")[1]) - 11071.0) <= 1.0 for cid, span in transition_spans)
+
+
+@pytest.mark.parametrize("width,height", [(1440, 900), (1280, 800), (390, 844)])
+def test_v3_sample_action_framing_handoffs_and_transitions_three_viewports_real_chrome(
+    chrome_browser: Any, width: int, height: int
+) -> None:
+    """V3-01 at 1440/1280/390: fixed framing through the 7 reviewed handoffs, reframe only in stationary gaps."""
+    timeline = _t090_timeline()
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=width, height=height, reduced_motion="reduce") as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            duration = float(page.locator("#hero-demo").get_attribute("data-sample-duration") or "0")
+            assert duration > 16000
+            for cid, step in _T090_FLAGGED:
+                label = _T090_SEVEN_NAMES[(cid, step)]
+                action = timeline["cases"][cid]["actions"][step]
+                before_v = max(0, math.floor((action["arrive"] - 1.0) / duration * 1000))
+                before = _t090_scrub_value(page, before_v)
+                for _ in range(3):
+                    if before["byCid"][cid]["pMoving"] == "1":
+                        break
+                    before_v -= 1
+                    before = _t090_scrub_value(page, before_v)
+                after_v = min(1000, math.ceil(action["arrive"] / duration * 1000))
+                after = _t090_scrub_value(page, after_v)
+                for _ in range(3):
+                    if after["byCid"][cid]["pMoving"] != "1":
+                        break
+                    after_v += 1
+                    after = _t090_scrub_value(page, after_v)
+                b = before["byCid"][cid]
+                a = after["byCid"][cid]
+                assert b["pHidden"] is False and a["pHidden"] is False, (width, label, b, a)
+                assert b["pMoving"] == "1" and a["pMoving"] != "1", (width, label, b, a)
+                assert b["cropLocked"] == "1" and a["cropLocked"] == "1", (width, label, b, a)
+                assert b["cropTransition"] == "0" and a["cropTransition"] == "0", (width, label, b, a)
+                assert b["cropStage"] == a["cropStage"], (width, label, b, a)
+                assert b["cropRegion"] == a["cropRegion"], (width, label, b["cropRegion"], a["cropRegion"])
+                assert b["cropMode"] == "target" and a["cropMode"] == "target", (width, label, b, a)
+                ds = math.hypot(a["px"] - b["px"], a["py"] - b["py"])
+                dw = math.hypot(a["pr"][0] - b["pr"][0], a["pr"][1] - b["pr"][1])
+                zoom = a["canvas"][2] / 1280.0
+                expected = ds * zoom
+                assert abs(dw - expected) <= 0.75, (width, label, ds, dw, expected)
+                assert dw <= max(5.0, expected + 0.75), (width, label, ds, dw, expected)
+                for snap_case, tag in ((b, "before"), (a, "after")):
+                    margins = _t090_margins(snap_case, action["landing"], action["box"])
+                    assert margins["tip"] >= 15.0, (width, label, tag, margins)
+                    assert margins["tag"] >= 15.0, (width, label, tag, margins)
+                    assert margins["box"] >= 15.0, (width, label, tag, margins)
+                    assert margins["mapX"] <= 1.5 and margins["mapY"] <= 1.5, (width, label, tag, margins)
+                margins = _t090_margins(a, action["landing"], action["box"])
+                assert margins["targetX"] <= 2.0 and margins["targetY"] <= 2.0, (width, label, margins)
+                assert math.hypot(a["px"] - action["landing"]["x"], a["py"] - action["landing"]["y"]) <= 2.0, (width, label, a)
+
+            # Reframing occurs only in the stationary gap and lasts <= 140 ms:
+            # initial -> action 1, action 6 -> action 7, action 7 -> static open_app obs.
+            transitions = [
+                ("initial", timeline["cases"]["N-03"]["actions"][1]["relT"], "action"),
+                ("action6->7", timeline["cases"]["N-03"]["actions"][7]["relT"], "action"),
+                ("action7->open", 13088.5, "static"),
+            ]
+            for name, end_ms, next_kind in transitions:
+                start_ms = end_ms - 140.0
+                mid_v = round(((start_ms + end_ms) / 2.0) / duration * 1000)
+                mid = _t090_scrub_value(page, mid_v)
+                row = mid["byCid"]["N-03"]
+                assert row["cropTransition"] == "1", (width, name, mid["t"], row)
+                assert int(row["cropTransitionMs"]) <= 140, (width, name, row)
+                span_start, span_end = [float(part) for part in row["cropTransitionSpan"].split("-")]
+                assert span_end - span_start <= 140.0 + 0.01, (width, name, row["cropTransitionSpan"])
+                assert abs(span_end - end_ms) <= 1.5, (width, name, row["cropTransitionSpan"], end_ms)
+                assert row["cropLocked"] == "0" and row["pMoving"] != "1" and row["ripples"] == 0, (width, name, row)
+                assert span_start - 0.01 <= mid["t"] <= span_end + 0.01, (width, name, mid["t"], row)
+
+                before_v = max(0, math.floor((start_ms - 25.0) / duration * 1000))
+                before = _t090_scrub_value(page, before_v)
+                row_before = before["byCid"]["N-03"]
+                assert row_before["cropTransition"] == "0", (width, name, before["t"], row_before)
+                assert row_before["pMoving"] != "1", (width, name, row_before)
+
+                after_v = min(1000, math.ceil((end_ms + 25.0) / duration * 1000))
+                after = _t090_scrub_value(page, after_v)
+                row_after = after["byCid"]["N-03"]
+                assert row_after["cropTransition"] == "0", (width, name, after["t"], row_after)
+                assert row_after["cropStage"] != row_before["cropStage"], (width, name, row_before, row_after)
+                if next_kind == "action":
+                    assert row_after["pMoving"] == "1", (width, name, row_after)
+                    assert row_after["cropLocked"] == "1" and row_after["cropMode"] == "target", (width, name, row_after)
+                else:
+                    assert row_after["cropMode"] == "full" and row_after["pHidden"] is True, (width, name, row_after)
+            _assert_clean(errors)
+
+
+def _t090_real_model_state() -> StubState:
+    from web_fixtures import WEB_DIR
+
+    state = _site_state(real_model_files=True)
+    state.model_settings_js = (WEB_DIR / "site" / "model-settings.js").read_text(encoding="utf-8")
+    state.model_settings_css = (WEB_DIR / "site" / "model-settings.css").read_text(encoding="utf-8")
+    return state
+
+
+def test_v3_plan_preview_model_copy_matches_session_real_chrome(chrome_browser: Any) -> None:
+    """V3-02: plan preview shows the real planned model name, '计划未注明模型' when the plan omits it,
+    and only prompts configuration when the session genuinely has no ready model."""
+    # 1. Real model-settings.js session with a selected model: actual model name.
+    state = _t090_real_model_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1280, height=800) as (page, errors):
+            page.route(
+                "**/api/models/test",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"ok": True, "status": "connected", "latency_ms": 173}),
+                ),
+            )
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_function("() => Boolean(window.TapJuryModelSettings)")
+            page.locator("#tj-model-settings-open").click()
+            page.wait_for_selector("#tj-model-settings-root .tj-ms-panel")
+            page.locator("#tj-model-settings-deepseek-key").fill("sk-t090-placeholder-not-a-real-key")
+            page.locator("#tj-model-settings-deepseek-test").click()
+            page.wait_for_function(
+                "() => { const u = document.querySelector('#tj-model-settings-deepseek-use'); return u && !u.disabled; }",
+                timeout=6000,
+            )
+            page.locator("#tj-model-settings-deepseek-use").click()
+            page.wait_for_function("() => window.TapJuryModelSettings.isReady()")
+            page.locator("#tj-model-settings-close").click()
+            page.wait_for_timeout(80)
+            assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "本次已就绪"
+            page.locator("#url-input").fill("http://127.0.0.1:8765/")
+            page.locator("#start-button").click()
+            page.wait_for_selector("#plan-preview:not([hidden])")
+            mode_text = _normalize(page.locator("#plan-mode").inner_text())
+            assert "DeepSeek" in mode_text and "deepseek-chat" in mode_text, mode_text
+            assert "未配置" not in mode_text and "计划未注明模型" not in mode_text, mode_text
+            assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "本次已就绪"
+            analyze = state.find_requests("POST", "/api/analyze")[-1]["body"]
+            assert analyze["model_config"]["deepseek"]["model"] == "deepseek-chat"
+            assert "sk-t090-placeholder" not in page.locator("body").inner_text()
+
+            # Disconnecting in the same session is a genuine missing config -> prompt.
+            page.locator("#tj-model-settings-open").click()
+            page.wait_for_selector("#tj-model-settings-root .tj-ms-panel")
+            page.locator("#tj-model-settings-deepseek-disconnect").click()
+            page.wait_for_function("() => !window.TapJuryModelSettings.isReady()")
+            page.locator("#tj-model-settings-close").click()
+            page.wait_for_timeout(100)
+            missing_text = _normalize(page.locator("#plan-mode").inner_text())
+            assert "未配置" in missing_text and "请先在“模型设置”中配置测试用户模型" in missing_text, missing_text
+            _assert_clean(errors)
+
+    # 2. Env-provided planning model (session ready, empty session config, plan has no model field):
+    #    must say "计划未注明模型", never "未配置".
+    state_env = _t090_real_model_state()
+    with StubServer(state_env) as srv:
+        with open_page(chrome_browser, width=1280, height=800) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_function("() => Boolean(window.TapJuryModelSettings)")
+            page.evaluate(
+                """() => {
+                  const orig = window.TapJuryModelSettings || {};
+                  window.TapJuryModelSettings = Object.assign({}, orig, {
+                    isReady: () => true,
+                    getModelConfig: () => ({ deepseek: {} }),
+                  });
+                }"""
+            )
+            page.locator("#url-input").fill("http://127.0.0.1:8765/")
+            page.locator("#start-button").click()
+            page.wait_for_selector("#plan-preview:not([hidden])")
+            mode_text = _normalize(page.locator("#plan-mode").inner_text())
+            assert "拟使用模型：计划未注明模型" in mode_text, mode_text
+            assert "未配置" not in mode_text, mode_text
+            assert _normalize(page.locator("#tj-model-settings-status").inner_text()) == "本次已就绪"
+            _assert_clean(errors)
+
+    # 3. Plan provides its own model field -> show that field verbatim.
+    state_plan = _t090_real_model_state()
+
+    def _plan_with_model(body: dict[str, Any]) -> dict[str, Any]:
+        payload = default_analyze_result(body)
+        payload["plan"]["model"] = "deepseek-reasoner"
+        return payload
+
+    state_plan.analyze_result = _plan_with_model
+    with StubServer(state_plan) as srv:
+        with open_page(chrome_browser, width=1280, height=800) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_function("() => Boolean(window.TapJuryModelSettings)")
+            page.evaluate(
+                """() => {
+                  const orig = window.TapJuryModelSettings || {};
+                  window.TapJuryModelSettings = Object.assign({}, orig, {
+                    isReady: () => true,
+                    getModelConfig: () => ({ deepseek: {} }),
+                  });
+                }"""
+            )
+            page.locator("#url-input").fill("http://127.0.0.1:8765/")
+            page.locator("#start-button").click()
+            page.wait_for_selector("#plan-preview:not([hidden])")
+            mode_text = _normalize(page.locator("#plan-mode").inner_text())
+            assert "拟使用模型：deepseek-reasoner" in mode_text, mode_text
+            assert "计划未注明模型" not in mode_text and "未配置" not in mode_text, mode_text
+            _assert_clean(errors)
