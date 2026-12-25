@@ -15,34 +15,36 @@
   <header class="top">
     <div class="top-row">
       <a class="brand" href="/" aria-label="TapJury 首页">
-        <img class="brand-mark" src="/assets/brand/logo-mark.svg" alt="" width="24" height="24">
+        <img class="brand-mark" src="/assets/brand/logo-mark.svg" alt="" width="22" height="22">
         <span class="brand-word">TapJury</span>
       </a>
       <span class="top-sep" aria-hidden="true">/</span>
       <h1 class="top-title">
-        <span>实况</span>
+        <span id="stage-label" class="top-stage">实况</span>
+        <span id="replay-badge" class="top-stage badge-replay" hidden>回放</span>
         <span class="top-dot" aria-hidden="true">·</span>
         <span id="product-label" class="top-product">加载中…</span>
       </h1>
-      <span id="replay-badge" class="badge badge-replay" hidden>回放</span>
       <span id="stream-chip" class="chip chip-connecting" role="status" aria-live="polite">连接中…</span>
       <span id="snapshot-badge" class="badge badge-snapshot" hidden>步骤快照</span>
-      <span id="runtime-label" class="runtime-label" data-runtime="local-chrome-unrecorded">实际模式：本地隔离 Chrome · 模型模式未记录</span>
       <span class="spacer" aria-hidden="true"></span>
       <span id="elapsed" class="mono elapsed" aria-label="实际耗时">00:00</span>
-      <button id="btn-plan" class="btn btn-ghost" type="button">本轮计划</button>
-      <span id="run-id" class="mono run-id" title="运行编号"></span>
+      <button id="btn-plan" class="btn btn-ghost btn-small" type="button">本轮计划</button>
     </div>
     <div class="top-stats" role="group" aria-label="运行统计">
-      <span class="stat" id="stat-active">活跃 0</span>
-      <span class="stat" id="stat-queued">排队 0</span>
-      <span class="stat" id="stat-verified">正在规划</span>
-      <span class="stat" id="stat-issues">已发现问题 0</span>
-      <span class="stat" id="stat-blocked">阻塞 0</span>
+      <span class="stat stat-strong" id="stat-active">活跃 0</span>
+      <span class="stat stat-strong" id="stat-queued">排队 0</span>
+      <span class="stat stat-secondary" id="stat-verified">正在规划</span>
+      <span class="stat stat-secondary" id="stat-issues">已发现问题 0</span>
+      <span class="stat stat-secondary" id="stat-blocked">阻塞 0</span>
+      <span class="top-rule" aria-hidden="true"></span>
+      <button id="runtime-label" class="runtime-label" type="button" data-runtime="local-chrome-unrecorded" aria-expanded="false" title="执行位置与模型">实际模式：本地隔离 Chrome · 模型模式未记录</button>
       <span class="spacer" aria-hidden="true"></span>
+      <span id="run-id" class="mono run-id" title="运行编号"></span>
       <a id="report-link" class="btn btn-primary btn-small" href="#" hidden>查看报告</a>
       <button id="btn-motion" class="btn btn-ghost btn-small" type="button" aria-pressed="false">减弱动效：关</button>
     </div>
+    <div id="runtime-detail" class="runtime-detail" hidden></div>
   </header>
 
   <main id="main" class="main" tabindex="-1">

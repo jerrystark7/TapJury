@@ -40,6 +40,8 @@ def _solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
 
 
 _SHOT_PNG = _solid_png(1280, 800, (242, 243, 240))
+# Half-size 640x400 PNG used to test mismatched observation snapshots (T-083).
+_SHOT_PNG_SMALL = _solid_png(640, 400, (242, 243, 240))
 # Real 1280x800 solid JPEG (matches the screencast viewport geometry).
 _SHOT_JPG = base64.b64decode(
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"
@@ -343,7 +345,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, data, content_type)
                 return
             if path.endswith(".png"):
-                self._send(200, _SHOT_PNG, content_type)
+                name = path.rsplit("/", 1)[-1]
+                self._send(200, _SHOT_PNG_SMALL if name.startswith("small-") else _SHOT_PNG, content_type)
                 return
             name = path.rsplit("/", 1)[-1]
             self._send(200, _SHOT_JPG_SMALL if name.startswith("small-") else _SHOT_JPG, content_type)
