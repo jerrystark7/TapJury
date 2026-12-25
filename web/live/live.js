@@ -210,16 +210,20 @@
     return !!(window.matchMedia && window.matchMedia('(max-width: 820px)').matches);
   }
 
+  // T-086 (T-085 B-01): real live/replay events carry whole-second `ts`
+  // (utc_now()) plus millisecond `ts_ms`. Prefer ts_ms → data.ts_ms → ts,
+  // matching site.js eventTimeRaw so the 6s timeline and trace offsets keep
+  // real millisecond timing.
   function eventTimeMs(ev, d) {
-    const ts = parseTs(ev && ev.ts);
-    if (Number.isFinite(ts)) return ts;
-    if (ev && ev.ts_ms !== undefined && ev.ts_ms !== null && Number.isFinite(Number(ev.ts_ms))) {
-      return Number(ev.ts_ms);
+    if (ev && ev.ts_ms !== undefined && ev.ts_ms !== null) {
+      const ms = Number(ev.ts_ms);
+      if (Number.isFinite(ms)) return ms;
     }
-    if (d && d.ts_ms !== undefined && d.ts_ms !== null && Number.isFinite(Number(d.ts_ms))) {
-      return Number(d.ts_ms);
+    if (d && d.ts_ms !== undefined && d.ts_ms !== null) {
+      const ms = Number(d.ts_ms);
+      if (Number.isFinite(ms)) return ms;
     }
-    return NaN;
+    return parseTs(ev && ev.ts);
   }
 
   function parseRunId() {
@@ -247,8 +251,10 @@
     mustTotal: null,
     exploreTotal: 0,
     runStartedTs: null,
+    runStartedMs: null,
     runFinished: null,
     runFinishedTs: null,
+    runFinishedMs: null,
     selectedCaseId: null,
     focusedCaseId: null,
     zoomedCaseId: null,
@@ -261,6 +267,7 @@
     lastSeq: 0,
     seenSeqs: new Set(),
     events: [],
+    eventsRev: 0,
     hasFrames: false,
     replayHasFrames: false,
     stream: 'init',
@@ -293,6 +300,7 @@
       priority: String(item.priority || ''),
       scope: String(item.scope || 'must'),
       goal: String(item.goal || ''),
+      eventsRev: 0,
       started: false,
       startedTs: null,
       state: null,
@@ -381,12 +389,15 @@
     S.mustTotal = null;
     S.exploreTotal = 0;
     S.runStartedTs = null;
+    S.runStartedMs = null;
     S.runFinished = null;
     S.runFinishedTs = null;
+    S.runFinishedMs = null;
     S.selectedCaseId = null;
     S.focusedCaseId = null;
     S.zoomedCaseId = null;
     S.events = [];
+    S.eventsRev = 0;
     S.lastEventTs = null;
     S.lastDisplayedMs = null;
     S.hasFrames = false;
@@ -433,6 +444,8 @@
 
   function applyRunStarted(ev, d) {
     S.runStartedTs = ev.ts || new Date().toISOString();
+    const startedMs = eventTimeMs(ev, d);
+    if (Number.isFinite(startedMs)) S.runStartedMs = startedMs;
     if (Number.isFinite(Number(d.must_total))) S.mustTotal = Number(d.must_total);
     if (Number.isFinite(Number(d.explore_total))) S.exploreTotal = Number(d.explore_total);
     if (d.target && typeof d.target === 'object') S.product = d.target;
@@ -466,7 +479,7 @@
   }
 
   function applyCaseStarted(ev, d, caseId) {
-    if (!caseId) return;
+    if (!caseId) return false;
     let c = S.cases.get(caseId);
     if (!c) {
       c = makeCaseState(caseId, d);
@@ -502,17 +515,19 @@
       S.userOrder.push(user.userId);
     }
     if (!S.selectedCaseId && S.windowOrder.includes(caseId)) S.selectedCaseId = caseId;
+    return true;
   }
 
   function applyStatus(ev, d, caseId) {
-    if (!caseId) return;
+    if (!caseId) return false;
     const c = S.cases.get(caseId);
-    if (!c) return;
+    if (!c) return false;
     const state = String(d.state || '');
     if (state) c.state = state;
     c.label = String(d.label || DEFAULT_LABELS[state] || state || c.label);
     c.lastStatusSeq = Number.isFinite(Number(ev.seq)) ? Number(ev.seq) : c.lastStatusSeq + 1;
     c.lastUpdateTs = ev.ts || c.lastUpdateTs;
+    return true;
   }
 
   function frameSrc(obs) {
@@ -604,7 +619,9 @@
     if (past) {
       setSvgHidden(past, true);
       past.textContent = '';
+      past.dataset.count = '0';
     }
+    win._pastSig = null;
   }
 
   // T-083: an image whose intrinsic size disagrees with its declared viewport
@@ -1036,13 +1053,13 @@
   }
 
   function applyObservation(ev, d, caseId, animate = true) {
-    if (!caseId) return;
+    if (!caseId) return false;
     const c = S.cases.get(caseId);
-    if (!c) return;
+    if (!c) return false;
     const obs = normalizeObservation(d, ev, c.step);
     const newStep = stepNum(obs.step);
-    if (c.obs && newStep < stepNum(c.obs.step)) return; // never regress to an older frame
-    if (!c.inFlight && c.lastAction && newStep < stepNum(c.lastAction.step)) return;
+    if (c.obs && newStep < stepNum(c.obs.step)) return false; // never regress to an older frame
+    if (!c.inFlight && c.lastAction && newStep < stepNum(c.lastAction.step)) return false;
     if (c.inFlight) {
       if (newStep > c.inFlight.step) {
         // Newer step arrived before the in-flight move finished (backlog /
@@ -1052,29 +1069,26 @@
         cancelInFlightAnimation(caseId, { clearPending: true });
         if (oldFinal) setCursorPos(c, oldFinal, ev.ts || '');
         presentObservation(caseId, obs, ev.ts || '', { animate: true });
-        return;
+        return true;
       }
       if (newStep === c.inFlight.step) {
         // Normal live order: action(moves) then its own observation. Keep
         // displaying the pre-action frame; the new frame switches only after
         // the pointer has reached hit/focus and feedback fired once.
         stashPendingObservation(c, obs, ev.ts || '');
-        return;
+        return true;
       }
-      return; // older observation during animation: ignore
+      return false; // older observation during animation: ignore
     }
     presentObservation(caseId, obs, ev.ts || '', { animate });
+    return true;
   }
 
   function normalizeFrameEvent(d, ev) {
     let capturedMs = Number(d && d.ts_ms);
     if (!Number.isFinite(capturedMs)) {
-      const evMs = Number(ev && ev.ts_ms);
-      if (Number.isFinite(evMs)) capturedMs = evMs;
-      else {
-        const parsed = parseTs(ev && ev.ts);
-        capturedMs = Number.isFinite(parsed) ? parsed : Date.now();
-      }
+      const evMs = eventTimeMs(ev, d);
+      capturedMs = Number.isFinite(evMs) ? evMs : Date.now();
     }
     const hasStep = d && d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step));
     return {
@@ -1461,11 +1475,8 @@
   function noteHit(c, data, step, ev) {
     if (!c || !data) return;
     if (!((data.type === 'click' || data.type === 'select') && data.hit)) return;
-    let tsMs = Number(ev && ev.ts_ms);
-    if (!Number.isFinite(tsMs)) {
-      const parsed = parseTs(ev && ev.ts);
-      tsMs = Number.isFinite(parsed) ? parsed : Date.now();
-    }
+    let tsMs = eventTimeMs(ev, ev && ev.data && typeof ev.data === 'object' ? ev.data : null);
+    if (!Number.isFinite(tsMs)) tsMs = Date.now();
     c.lastHit = {
       x: data.hit.x,
       y: data.hit.y,
@@ -1639,6 +1650,18 @@
     }, FOCUS_ENTER_MS + FOCUS_HOLD_MS);
   }
 
+  // N-12 (T-086): cache the name-tag box size per window (keyed by tier and
+  // text) so per-frame renders never read offsetWidth/offsetHeight.
+  function tagBoxSize(win, tagEl, tier) {
+    const key = `${tier || ''}|${tagEl ? tagEl.textContent || '' : ''}`;
+    if (win && win._tagSize && win._tagSize.key === key) return win._tagSize;
+    const w = (tagEl && tagEl.offsetWidth) || 40;
+    const h = (tagEl && tagEl.offsetHeight) || 22;
+    const box = { key, w, h };
+    if (win) win._tagSize = box;
+    return box;
+  }
+
   function computeTagPlacement(c, win, point, vp) {
     const tagEl = win && win.querySelector('.cursor-tag');
     if (!tagEl) return null;
@@ -1649,11 +1672,12 @@
     const scaleY = fit.h / geom.h;
     const fitW = fit.w;
     const fitH = fit.h;
-    const w = tagEl.offsetWidth || 40;
-    const h = tagEl.offsetHeight || 22;
+    const tier = windowTier(c.caseId);
+    const size = tagBoxSize(win, tagEl, tier);
+    const w = size.w;
+    const h = size.h;
     const tipX = (point.x - fit.ox) * scaleX;
     const tipY = (point.y - fit.oy) * scaleY;
-    const tier = windowTier(c.caseId);
     const offX = tier === 'big' ? 14 : 10;
     const offY = tier === 'big' ? 16 : 12;
     const margin = 6;
@@ -1729,8 +1753,9 @@
     const tipX = (point.x - fit.ox) * sx;
     const tipY = (point.y - fit.oy) * sy;
     const tagEl = win.querySelector('.cursor-tag');
-    const w = tagEl ? (tagEl.offsetWidth || 40) : 40;
-    const h = tagEl ? (tagEl.offsetHeight || 22) : 22;
+    const size = tagBoxSize(win, tagEl, windowTier(c.caseId));
+    const w = size.w;
+    const h = size.h;
     return { left: tipX + pl.dx, top: tipY + pl.dy, right: tipX + pl.dx + w, bottom: tipY + pl.dy + h };
   }
 
@@ -1987,16 +2012,16 @@
   }
 
   function applyAction(ev, d, caseId, animate = true) {
-    if (!caseId) return;
+    if (!caseId) return false;
     const c = S.cases.get(caseId);
-    if (!c) return;
+    if (!c) return false;
     const hasStep = d && d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step));
     const step = hasStep ? Number(d.step) : c.step;
     const data = normalizeActionData(d);
     // A delayed/duplicate action for a frame step already displayed must never
     // be painted on that newer frame.
-    if (hasStep && c.obs && step <= stepNum(c.obs.step)) return;
-    if (hasStep && c.lastAction && step === stepNum(c.lastAction.step) && !c.inFlight) return;
+    if (hasStep && c.obs && step <= stepNum(c.obs.step)) return false;
+    if (hasStep && c.lastAction && step === stepNum(c.lastAction.step) && !c.inFlight) return false;
     if (c.inFlight) {
       if (hasStep && step > c.inFlight.step) {
         // Overlapping/newer step arrived while an animation is still running:
@@ -2009,10 +2034,10 @@
         if (oldFinal && !actionFinalPoint(data)) {
           setCursorPos(c, oldFinal, ev.ts || '');
         }
-        return;
+        return true;
       }
-      if (hasStep && step === c.inFlight.step) return; // same-step duplicate while moving
-      if (hasStep && step < c.inFlight.step) return; // older action during a newer animation
+      if (hasStep && step === c.inFlight.step) return false; // same-step duplicate while moving
+      if (hasStep && step < c.inFlight.step) return false; // older action during a newer animation
       cancelInFlightAnimation(caseId, { clearPending: false });
     }
     const frameReady = hasReadyFrame(c);
@@ -2048,7 +2073,7 @@
         finalPoint,
         token,
         evTs: ev.ts || '',
-        evTsMs: Number.isFinite(Number(ev.ts_ms)) ? Number(ev.ts_ms) : parseTs(ev.ts),
+        evTsMs: eventTimeMs(ev, d || {}),
         startedAt: performance.now(),
         durationMs,
         playbackSpeed,
@@ -2064,18 +2089,19 @@
       renderWindow(caseId);
       if (durationMs <= 0) finishInFlightAnimation(caseId, inFlight);
       else startMoveAnimation(caseId, inFlight);
-      return;
+      return true;
     }
     // Static path: old events without moves, reduced-motion, fold/seek, or
     // no current frame to overlay. Keep the pointer on the real landing point.
     if (c.inFlight) cancelInFlightAnimation(caseId, { clearPending: false });
     applyActionStatic(c, ev, data, step, { animate, spawnRipple: animate, invalidatePendingFrame: true });
+    return true;
   }
 
   function applyVerdict(ev, d, caseId) {
-    if (!caseId) return;
+    if (!caseId) return false;
     const c = S.cases.get(caseId);
-    if (!c) return;
+    if (!c) return false;
     const result = String(d.result || 'BLOCKED');
     c.verdict = {
       result,
@@ -2085,6 +2111,18 @@
     };
     c.result = result;
     c.lastUpdateTs = ev.ts || c.lastUpdateTs;
+    return true;
+  }
+
+  // T-086: record accepted events and bump a per-case revision so cached
+  // overlays (past trails / feedback / tag placement) only refresh when that
+  // case's data actually changed.
+  function recordEvent(ev) {
+    S.events.push(ev);
+    S.eventsRev = (S.eventsRev || 0) + 1;
+    const cid = ev && (ev.case_id || (ev.data && ev.data.case_id));
+    const c = cid ? S.cases.get(cid) : null;
+    if (c) c.eventsRev = (c.eventsRev || 0) + 1;
   }
 
   function applyEvent(ev, opts = {}) {
@@ -2092,39 +2130,47 @@
     if (ev.ts) S.lastEventTs = ev.ts;
     const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
     const evMs = eventTimeMs(ev, d);
-    if (Number.isFinite(evMs)) S.lastDisplayedMs = evMs;
     const caseId = ev.case_id || d.case_id || null;
     let record = true;
+    let accepted = true;
     switch (ev.type) {
       case 'run_started':
         applyRunStarted(ev, d);
         break;
       case 'case_started':
-        applyCaseStarted(ev, d, caseId);
+        accepted = applyCaseStarted(ev, d, caseId);
         break;
       case 'status':
-        applyStatus(ev, d, caseId);
+        accepted = applyStatus(ev, d, caseId);
         break;
       case 'observation':
-        applyObservation(ev, d, caseId, opts.animate !== false);
+        accepted = applyObservation(ev, d, caseId, opts.animate !== false);
         break;
       case 'frame':
         record = applyFrame(ev, d, caseId, opts.animate !== false);
+        accepted = record;
         break;
       case 'action':
-        applyAction(ev, d, caseId, opts.animate !== false);
+        accepted = applyAction(ev, d, caseId, opts.animate !== false);
         break;
       case 'verdict':
-        applyVerdict(ev, d, caseId);
+        accepted = applyVerdict(ev, d, caseId);
         break;
       case 'run_finished':
         S.runFinished = String(d.status || 'completed');
         S.runFinishedTs = ev.ts || new Date().toISOString();
+        if (Number.isFinite(evMs)) S.runFinishedMs = evMs;
         break;
       default:
         break;
     }
-    if (record && !opts.fold) S.events.push(ev);
+    if (record && !opts.fold) recordEvent(ev);
+    // T-086 (B-01 / N-03): only accepted/displayed events advance the live
+    // timeline anchor, and it never moves backwards (late or rejected frames
+    // and observations cannot pull the 6s window back).
+    if (accepted && Number.isFinite(evMs)) {
+      S.lastDisplayedMs = Number.isFinite(S.lastDisplayedMs) ? Math.max(S.lastDisplayedMs, evMs) : evMs;
+    }
     return record;
   }
 
@@ -2257,7 +2303,7 @@
               <path class="arrow-body" d="M3 3 L3 21.4 L8 17 L11.3 23.2 L14.4 21.8 L11.3 15 L18.4 14.6 Z"></path>
             </svg>
             <span class="cursor-tag"></span>
-            <span class="cursor-sign" tabindex="0"></span>
+            <span class="cursor-sign" tabindex="-1" aria-hidden="true"></span>
           </div>
         </div>
       </div>
@@ -2393,20 +2439,15 @@
         (caseId === S.selectedCaseId ? ' is-selected' : '') +
         (caseId === S.focusedCaseId ? ' is-focused' : '');
       applyWindowRole(win, caseId);
+      const slot = ordered.length;
+      win.style.order = String(slot);
+      win.dataset.slot = String(slot);
+      if (win.parentNode !== grid) grid.appendChild(win);
       ordered.push(win);
     }
-    // Reconcile order without moving windows that are already in place.
-    // Re-inserting a node restarts CSS animations on its descendants, which
-    // made an already-finished .ripple replay on every unrelated event/render
-    // (T-030R R1). Only insert nodes that are new or out of order.
-    let ref = grid.firstElementChild;
-    for (const win of ordered) {
-      if (ref === win) {
-        ref = ref.nextElementSibling;
-        continue;
-      }
-      grid.insertBefore(win, ref);
-    }
+    // N-13 (T-086): never move existing window nodes in the DOM (moving them
+    // restarted in-flight ripple/focus CSS animations, T-030R R1). Display
+    // order is expressed with CSS `order` (+ data-slot for the 5-window grid).
     const n = order.length;
     grid.dataset.layout = n <= 5 ? String(n) : 'many';
     grid.classList.toggle('is-focused', !!S.focusedCaseId && wanted.has(S.focusedCaseId));
@@ -2634,6 +2675,48 @@
     svg.style.opacity = v.trail.opacity === undefined ? '1' : String(v.trail.opacity);
   }
 
+  // N-01 (T-086): past-step trails only overlay the page they belong to.
+  // Page identity uses the owning observation's app_state/url/title/viewport;
+  // the current action's own path is always kept.
+  function obsPageIdentity(obs) {
+    if (!obs) return '';
+    const vp = obs.viewport ? `${obs.viewport.width}x${obs.viewport.height}` : 'no-vp';
+    return `${obs.app_state || 'open'}|${obs.url || ''}|${obs.title || ''}|${vp}`;
+  }
+
+  function observationPageIdentity(d) {
+    const vp = normalizeViewport(d && d.viewport);
+    const app = String((d && d.app_state) || 'open');
+    const url = String((d && d.url) || '');
+    const title = String((d && d.title) || '');
+    return `${app}|${url}|${title}|${vp ? `${vp.width}x${vp.height}` : 'no-vp'}`;
+  }
+
+  function currentTrailPageIdentity(c, dispStep) {
+    const obs = c && c.obs;
+    if (!obs) return '';
+    // A newer activity frame shown before its observation arrives has not
+    // confirmed the current page yet; never overlay the old page's trails.
+    if (c.view && c.view.kind === 'frame' && stepNum(obs.step) < stepNum(dispStep)) return '';
+    return obsPageIdentity(obs);
+  }
+
+  function actionOwningObservationPage(events, actionIndex) {
+    const ev = events[actionIndex];
+    const d = ev && ev.data && typeof ev.data === 'object' ? ev.data : {};
+    const step = d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step)) ? Number(d.step) : null;
+    if (step === null) return '';
+    for (let i = actionIndex + 1; i < events.length; i += 1) {
+      const next = events[i];
+      if (!next || next.case_id !== ev.case_id || next.type !== 'observation') continue;
+      const nd = next.data && typeof next.data === 'object' ? next.data : {};
+      const nstep = nd.step !== undefined && nd.step !== null && Number.isFinite(Number(nd.step)) ? Number(nd.step) : null;
+      if (nstep !== null && nstep < step) continue;
+      return observationPageIdentity(nd);
+    }
+    return '';
+  }
+
   function drawPastTrails(c, win) {
     if (!c || !win) return;
     const svg = win.querySelector('.past-trails');
@@ -2641,25 +2724,47 @@
     const active = !!(S.traceOpen && S.traceCaseId === c.caseId && c.view &&
       c.view.app_state === 'open' && c.view.src && win._fit && !isReducedMotion());
     if (!active) {
+      if (win._pastSig === 'inactive' && svg.hasAttribute('hidden') &&
+          !svg.childNodes.length && svg.dataset.count === '0') return;
+      win._pastSig = 'inactive';
       setSvgHidden(svg, true);
       if (svg.childNodes.length) svg.textContent = '';
       svg.dataset.count = '0';
       return;
     }
     const fit = win._fit;
-    svg.setAttribute('viewBox', `0 0 ${Math.max(1, fit.w)} ${Math.max(1, fit.h)}`);
-    svg.textContent = '';
-    const events = S.events.filter((ev) => ev && ev.case_id === c.caseId && ev.type === 'action');
     const dispStep = c.view.kind === 'frame'
       ? Math.max(stepNum(c.step), c.view.frame && c.view.frame.step !== null && c.view.frame.step !== undefined ? stepNum(c.view.frame.step) : 0)
       : (c.view.step !== undefined && c.view.step !== null ? c.view.step : c.step);
+    const currentPage = currentTrailPageIdentity(c, dispStep);
+    // N-12: the overlay only rebuilds when this case's events, displayed step,
+    // current page or frame geometry change (not on every animation frame).
+    const sig = [
+      fit.w, fit.h, fit.vw, fit.vh, fit.ox, fit.oy,
+      dispStep, currentPage, c.view.kind || '', c.view.src || '',
+      c.view.step === undefined || c.view.step === null ? '' : c.view.step,
+      c.eventsRev || 0,
+    ].join('|');
+    if (win._pastSig === sig) return;
+    win._pastSig = sig;
+    svg.setAttribute('viewBox', `0 0 ${Math.max(1, fit.w)} ${Math.max(1, fit.h)}`);
+    svg.textContent = '';
+    const caseEvents = S.events.filter((ev) => ev && ev.case_id === c.caseId);
     let count = 0;
-    for (const ev of events) {
+    for (let i = 0; i < caseEvents.length; i += 1) {
+      const ev = caseEvents[i];
+      if (ev.type !== 'action') continue;
       const d = ev.data || {};
       const moves = normalizeMoves(d.moves);
       if (moves.length < 2) continue;
       const step = d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step)) ? Number(d.step) : null;
       if (step !== null && dispStep && step > stepNum(dispStep)) continue;
+      const isCurrentStep = step !== null && step === stepNum(dispStep);
+      if (!isCurrentStep) {
+        if (!currentPage) continue;
+        const owningPage = actionOwningObservationPage(caseEvents, i);
+        if (!owningPage || owningPage !== currentPage) continue;
+      }
       const pts = moves.map((m) => toCssPoint(fit, m));
       const dAttr = `M${pts.map((p) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' L')}`;
       const path = document.createElementNS(svg.namespaceURI, 'path');
@@ -2676,9 +2781,14 @@
   function renderFeedback(c, win, compact) {
     const wrap = win.querySelector('.win-feedback');
     if (!wrap) return;
-    if (compact || isMobileLayout() || !c.started) {
+    const hide = () => {
+      if (wrap.hidden && !wrap.childNodes.length && wrap._fbSig === '') return;
       wrap.hidden = true;
       wrap.textContent = '';
+      wrap._fbSig = '';
+    };
+    if (compact || isMobileLayout() || !c.started) {
+      hide();
       return;
     }
     const lines = [];
@@ -2708,18 +2818,21 @@
       lines.push({ step: '', text: '浏览器已关闭，等待重新打开', cls: '' });
     }
     if (!lines.length) {
-      wrap.hidden = true;
-      wrap.textContent = '';
+      hide();
       return;
     }
+    const shown = lines.slice(0, 2);
+    const sig = shown.map((line) => `${line.step}|${line.cls}|${line.text}`).join('\n');
+    if (!wrap.hidden && wrap._fbSig === sig && wrap.childNodes.length === shown.length) return;
     wrap.hidden = false;
     wrap.textContent = '';
-    for (const line of lines.slice(0, 2)) {
+    for (const line of shown) {
       const row = el('div', `win-fb ${line.cls || ''}`.trim());
       if (line.step) row.appendChild(el('span', 'win-fb-step', line.step));
       row.appendChild(el('span', 'win-fb-text', line.text));
       wrap.appendChild(row);
     }
+    wrap._fbSig = sig;
   }
 
   function renderWindow(caseId) {
@@ -2896,18 +3009,31 @@
       cursorEl.style.left = pos.left;
       cursorEl.style.top = pos.top;
       const fullLabel = `${num} ${parts.short}`;
-      tagEl.textContent = parts.short;
+      if (tagEl.textContent !== parts.short) tagEl.textContent = parts.short;
       tagEl.title = fullLabel;
-      signEl.textContent = num;
+      if (signEl.textContent !== num) signEl.textContent = num;
       signEl.title = fullLabel;
       signEl.setAttribute('aria-label', `${fullLabel} 的指针`);
       cursorEl.setAttribute('aria-label', `${fullLabel} 的指针`);
-      const pkey = `${c.lastAction ? c.lastAction.step : ''}|${c.lastAction ? c.lastAction.ts : ''}|${parts.short}`;
+      tagBoxSize(win, tagEl, tier);
+      const pkey = `${c.lastAction ? c.lastAction.step : ''}|${c.lastAction ? c.lastAction.ts : ''}|${parts.short}|${tier}`;
       const fitReady = !!(win._fit && win._fit.w > 0 && win._fit.h > 0);
-      if (fitReady && (vis.cursor.placementKey !== pkey || !vis.cursor.placement ||
-          !tagPlacementFits(c, win, vis.cursor, vp, vis.cursor.placement))) {
-        vis.cursor.placement = computeTagPlacement(c, win, vis.cursor, vp);
-        vis.cursor.placementKey = pkey;
+      if (fitReady) {
+        const focusSig = vis.focus
+          ? `${vis.focus.step}|${vis.focus.point ? 'p' : ''}|${vis.focus.box ? 'b' : ''}`
+          : 'n';
+        const checkKey = `${vis.cursor.x}|${vis.cursor.y}|${tier}|${win._fit.w}|${win._fit.h}|${win._fit.ox}|${win._fit.oy}|${focusSig}`;
+        const placementStale = vis.cursor.placementKey !== pkey || !vis.cursor.placement;
+        if (placementStale) {
+          vis.cursor.placement = computeTagPlacement(c, win, vis.cursor, vp);
+          vis.cursor.placementKey = pkey;
+          vis.cursor.placementCheckKey = checkKey;
+        } else if (vis.cursor.placementCheckKey !== checkKey) {
+          if (!tagPlacementFits(c, win, vis.cursor, vp, vis.cursor.placement)) {
+            vis.cursor.placement = computeTagPlacement(c, win, vis.cursor, vp);
+          }
+          vis.cursor.placementCheckKey = checkKey;
+        }
       }
       const pl = fitReady ? vis.cursor.placement : null;
       cursorEl.classList.toggle('tag-left', !!(pl && pl.tagLeft));
@@ -2928,12 +3054,27 @@
         signEl.style.left = '';
         signEl.style.top = '';
       }
-      cursorEl.classList.toggle('is-idle', !staticVisual && !c.inFlight && !!vis.cursor.idle);
+      const idle = !staticVisual && !c.inFlight && !!vis.cursor.idle;
+      cursorEl.classList.toggle('is-idle', idle);
       cursorEl.classList.toggle('is-press', !staticVisual && !!vis.cursor.press);
       cursorEl.dataset.tier = tier;
+      // N-02 (T-086): the numeric sign is only keyboard-focusable while it is
+      // actually idle and visible (not tag-in-head, not mini, not reduced/hidden).
+      const signInteractive = idle && !!(pl && fitReady) && tier !== 'mini';
+      if (signInteractive) {
+        signEl.tabIndex = 0;
+        signEl.removeAttribute('aria-hidden');
+      } else {
+        signEl.tabIndex = -1;
+        signEl.setAttribute('aria-hidden', 'true');
+        if (document.activeElement === signEl) signEl.blur();
+      }
     } else {
       cursorEl.hidden = true;
       cursorEl.classList.remove('is-press', 'is-idle', 'tag-left', 'tag-above', 'tag-in-head', 'is-peek');
+      signEl.tabIndex = -1;
+      signEl.setAttribute('aria-hidden', 'true');
+      if (document.activeElement === signEl) signEl.blur();
     }
     // F-04: focus frame is shown only while the latest action is a fill with focus.
     const focusValid = !!(canOverlay && vis && vis.focus && c.lastAction && c.lastAction.type === 'fill');
@@ -3255,7 +3396,7 @@
   function renderElapsed() {
     const elEl = $('#elapsed');
     if (!elEl) return;
-    const start = parseTs(S.runStartedTs);
+    const start = Number.isFinite(S.runStartedMs) ? S.runStartedMs : parseTs(S.runStartedTs);
     if (!Number.isFinite(start)) {
       elEl.textContent = '00:00';
       return;
@@ -3263,10 +3404,10 @@
     let end;
     if (S.replayMode) {
       const last = S.events.length ? S.events[S.events.length - 1] : null;
-      const lastTs = last ? parseTs(last.ts) : NaN;
-      end = Number.isFinite(lastTs) ? lastTs : start;
+      const lastMs = last ? eventTimeMs(last, last.data && typeof last.data === 'object' ? last.data : {}) : NaN;
+      end = Number.isFinite(lastMs) ? lastMs : start;
     } else if (S.runFinishedTs) {
-      end = parseTs(S.runFinishedTs);
+      end = Number.isFinite(S.runFinishedMs) ? S.runFinishedMs : parseTs(S.runFinishedTs);
     } else {
       end = Date.now();
     }
@@ -3757,7 +3898,7 @@
       body.appendChild(el('p', 'trace-empty', '暂无操作记录'));
       return;
     }
-    const runStartMs = parseTs(S.runStartedTs);
+    const runStartMs = Number.isFinite(S.runStartedMs) ? S.runStartedMs : parseTs(S.runStartedTs);
     let frameIndex = 0;
     let prevCapturedMs = null;
     let landingCount = 0;
@@ -3781,7 +3922,10 @@
       let text = traceEventText(ev, d);
       if (ev.type === 'frame') {
         let capturedMs = Number(d.ts_ms);
-        if (!Number.isFinite(capturedMs)) capturedMs = parseTs(ev.ts);
+        if (!Number.isFinite(capturedMs)) {
+          const fallbackMs = eventTimeMs(ev, d);
+          capturedMs = Number.isFinite(fallbackMs) ? fallbackMs : NaN;
+        }
         frameIndex += 1;
         const offsetS = Number.isFinite(runStartMs) && Number.isFinite(capturedMs)
           ? Math.max(0, (capturedMs - runStartMs) / 1000)
@@ -4309,7 +4453,7 @@
     while (S.replayIndex < target) {
       S.replayIndex += 1;
       const ev = S.replayEvents[S.replayIndex];
-      if (applyEvent(ev, { animate: true, fold: true }) !== false) S.events.push(ev);
+      if (applyEvent(ev, { animate: true, fold: true }) !== false) recordEvent(ev);
     }
     renderAll();
     renderReplayControls();
@@ -4326,7 +4470,7 @@
     const target = Math.max(-1, Math.min(index, S.replayEvents.length - 1));
     for (let i = 0; i <= target; i += 1) {
       const ev = S.replayEvents[i];
-      if (applyEvent(ev, { animate: false, fold: true }) !== false) S.events.push(ev);
+      if (applyEvent(ev, { animate: false, fold: true }) !== false) recordEvent(ev);
     }
     S.replayIndex = target;
     renderAll();

@@ -72,14 +72,17 @@
   `case_id` 标签、状态文字、案例标题/目标、真实浏览器画面（`object-fit` 按
   视口比例居中留白，覆盖层用百分比坐标与视口严格对齐）、步数、最近真实动作/
   错误、判定结果（符号 + 文字）与轨迹按钮（轨迹抽屉只列该 `case_id` 的事件）。
-- 状态与判定（T-036 B4）：操作者进入 `done/blocked/stopped/error` 但 `verdict`
+- 状态与判定（T-036 B4；T-083 起 v3 更新）：操作者进入 `done/blocked/stopped/error` 但 `verdict`
   未到时，窗头状态固定显示“操作已停，正在核验”，**不**把受阻/停止当最终结论；
-  收到 `verdict` 后窗头显示“已结束”，`win-verdict` 显示唯一主结果徽标
-  `✓通过 PASS` / `✗失败 FAIL` / `⏸阻塞 BLOCKED` / `○未测 NOT_RUN`；窗内不再显示
+  收到 `verdict` 后过程状态隐藏、由 `win-verdict` 唯一主结果徽标
+  `✓通过 PASS` / `✗失败 FAIL` / `⏸阻塞 BLOCKED` / `○未测 NOT_RUN` 替代（旧版
+  “窗头显示‘已结束’”的表述已被 T-083 取代；“已结束/连接已关闭”仅用于 `#stream-chip`）；
+  窗内不再显示
   “受阻”，操作停止原因只保留在轨迹抽屉与详情；顶部“阻塞”数只按 BLOCKED 判定
   计数（与最终徽标一致），真实 FAIL 仍计入已验证/问题，不改计阻塞。
-- 光标与反馈：只在动作事件带真实坐标时绘制；`hit` 处指针与约 220ms、
-  8→28px 的涟漪；`focus` + `element_box` 细框**只在当前 step 最近一次动作为
+- 光标与反馈（T-015 旧规格已由 T-083 增补取代）：只在动作事件带真实坐标时绘制；
+  （旧版“约 220ms、8→28px 涟漪”与“细焦点框”已被文末 T-083 的 320ms /
+  38·30·20px 命中环、外扩 3px 焦点框取代）；`focus` + `element_box` 框**只在当前 step 最近一次动作为
   `fill` 且带 `focus` 时显示**（F-04）——收到任何非 `fill` 的新动作（`click`/
   `wait`/`open_app`/`close_app`/`press_key`/`select`/`done`/`blocked` 等）立即清除
   旧焦点框，新 `fill` 替换为新字段框，同一案例更新的 `observation`（step 大于
@@ -160,16 +163,16 @@
   `commitFrameDisplay()` 显示帧时才置位），已有折叠 observation 时回退显示其
   快照。同尺寸但内容缩放的 R11 帧由执行器 metadata/SOF 过滤拦截（见
   `tapjury/web/README.md` 与 `docs/web/live-b1-b4.md` 的 T-069 增补）。
-- **单次涟漪（T-030R R1）**：`(case_id, step)` 去重之外，窗口列表只在新增或
-  顺序变化时 `insertBefore`，不再每次渲染 `appendChild` 已有 `.window`；
-  避免 DOM 重挂导致仍在场的 `.ripple` CSS 动画重新启动。换帧、其他窗口
-  更新、聚焦/缩放/布局变化都不会重起涟漪。
+- **单次涟漪（T-030R R1；T-086 N-13 更新）**：`(case_id, step)` 去重之外，窗口
+  顺序改由 CSS `order` + `data-slot` 表达，不再移动已有 `.window` DOM 节点
+  （旧版 `insertBefore` 已移除）；用户换位、换帧、其他窗口更新、聚焦/缩放/
+  布局变化都不会重起进行中的涟漪/焦点 CSS 动画。
 - **操作结束措辞（T-030R R7）**：`done` 动作显示“操作结束”（不写“完成”），
   `blocked` 显示“操作已停”；BLOCKED 判定时在底栏追加 `verdict.missing`
   （“未验证：…”），缺失为空时显示判定原因，停止待核验时显示真实停止
   状态/reason，不编造验证内容。
-- 顶部：产品/平台、回放徽标、连接状态（实时/连接重试中·最后更新于/已结束/
-  步骤快照）、**实际运行模式与执行位置**（`#runtime-label`，带 `data-runtime`；
+- 顶部：产品/平台、回放徽标、连接状态（实时/已就绪/载入中…/正在重连 · 最后更新于 …/
+  已结束/连接已关闭/步骤快照）、**实际运行模式与执行位置**（`#runtime-label`，带 `data-runtime`；
   只由 `GET /api/runs/<id>` 的 `runtime` 计算：`local-chrome` 显示
   `本地隔离 Chrome`，云/其他可读值显示 `隔离云浏览器` 或原值；`deepseek` →
   `DeepSeek`、`deepseek+jev` → `DeepSeek + Jev`，缺失/空/未知显示
@@ -187,7 +190,9 @@
   窗口始终只有一个按钮、至多一个 `aria-pressed="true"` 高亮，拖动、回退、
   重播与结束后均只保留一组。
 - 键盘：按钮可 Tab 到达，`Escape` 关闭轨迹抽屉/计划弹窗或退出聚焦；焦点
-  可见；颜色之外始终有编号、姓名、状态/结果文字与符号。
+  可见；数字签仅在 idle 且可见（非 `.tag-in-head`、非 mini、非隐藏/减弱动效）时
+  `tabindex=0`，其余 `tabindex=-1` 且 `aria-hidden=true`（T-086 N-02）；颜色之外
+  始终有编号、姓名、状态/结果文字与符号。
 
 ## 测试
 
@@ -284,7 +289,9 @@ T-069：`test_live_t069_mismatched_frame_dimensions_rejected_keep_previous_pictu
   目标框外侧，仍放不下则加 `.tag-in-head`（浮签透明，姓名留在窗头）。方向按
   `step|ts|短名` 锁定并随尖端移动，仅在越界或压到目标框时重选。停止 700ms 后
   `.is-idle`：姓名牌收成同色数字签 `.cursor-sign`（`01`…，`title`/`aria-label`
-  含全名，可 Tab 聚焦；悬停/聚焦加 `.is-peek` 显示全名）。手机次窗不显示浮签。
+  含全名，悬停/聚焦加 `.is-peek` 显示全名；**仅 idle 且可见**时 `tabindex=0` 可 Tab
+  聚焦，非 idle、`.tag-in-head`、mini 或被隐藏时为 `tabindex=-1` + `aria-hidden=true`，
+  T-086 N-02）。手机次窗不显示浮签。
 - **动态短尾**：`.trail-svg > .trail-path` 仅由当前动作连续有效 `moves` 采样
   生成（不连上一动作终点、无惯性/粒子/等待漂移）：取最近 160ms，按 CSS 长度
   上限 80/52/28px（big/small/mini）自箭端回溯裁剪，沿采样折线画渐细带（箭端
@@ -298,7 +305,9 @@ T-069：`test_live_t069_mismatched_frame_dimensions_rejected_keep_previous_pictu
   1px，圆角 = 目标圆角（`element_box.radius`，缺省 4）+3 且最大 10；进入 100ms、
   保持 420ms、之后降至 45%，失焦/切页/新动作/新 observation 立即消失（沿用 F-04）。
   仅 `focus` 坐标无线框时显示 `.focus-corners` 四角短定位角。
-- **坐标共用底图**：`viewGeometry()` 统一完整画幅/局部裁剪（`view.crop`）变换；
+- **坐标共用底图**：`viewGeometry()` 统一完整画幅与 `view.crop` 局部裁剪分支
+  的坐标变换；**`view.crop` 是保留的未来契约、当前暂未启用**——没有事件/状态
+  生产者写入 `crop`，当前所有画面按完整视口映射，不宣称已支持局部取景（T-086 N-11）；
   `layoutFrame()` 等比容纳并同步刷新 `viewBox` 与指针/焦点/轨迹/涟漪位置；窗口
   缩放、聚焦、原尺寸与 viewport resize 均重算。图片固有尺寸与声明视口误差 >2%
   时（含 observation 快照）按不匹配处理：保留最后一张可信图（`trustedView`）、
@@ -306,15 +315,22 @@ T-069：`test_live_t069_mismatched_frame_dimensions_rejected_keep_previous_pictu
   （不把缩左上内容二次拉伸冒充全幅，保留 T-069 R11 活动帧预加载尺寸校验）。
 - **底栏 6 秒时间线**：每个 `.user-btn` 内 `.user-tl`（桌面 96px/手机 54px，
   `data-window-ms=6000`）最右端 = 当前回放事件时刻或最近已展示实况事件时刻
-  （同一 anchor 贯穿所有用户）；按事件真实时间戳计算：`click/select` 画圆点
+  （同一 anchor 贯穿所有用户）；按事件真实毫秒时间戳计算（T-086 B-01：`ts_ms`
+  → `data.ts_ms` → `parseTs(ev.ts)`，与 `site.js` `eventTimeRaw` 一致；真实运行/
+  样例的整秒 `ts` 不再覆盖毫秒 `ts_ms`），实况 `lastDisplayedMs` 只在事件被接受/
+  显示后以 `Math.max` 推进，迟到或被丢弃的旧帧/观察不推进也不回退（N-03）；
+  `click/select` 画圆点
   `.tl-dot`、`fill` 画短竖线 `.tl-tick`，带可靠起止（`moves` 跨度）的动作另画
   `.tl-seg`（left/width 百分比 = 时间比例）；无动作留白；缺可比时间戳时
   `data-mode="latest"` 只列最近一步（`data-phase="latest"`）。几何只由时间与
   身份决定，与事件条数无关。
 - **轨迹详情**：动作行新增“落点 #n (x, y)”，带 `moves` 的动作提供
   `<details class="trace-samples">` 展开逐点原始采样 `+t_ms (x, y)`；当前显示步
-  动作高亮 `.trace-item.is-current`。打开抽屉时对应窗口 `.past-trails` 叠加该步
-  之前的采样折线（位于当前指针/短尾下层），关闭立即隐藏清空。
+  动作高亮 `.trace-item.is-current`。打开抽屉时对应窗口 `.past-trails` 仅叠加
+  **当前页面**的过去步轨迹（按 owning observation 的 `app_state/url/title/viewport`
+  过滤；旧页面步不叠到当前证据图，当前步完整路径保留）与当前步路径（位于当前
+  指针/短尾下层，T-086 N-01）；仅在该用例事件、显示步、当前页面或布局变化时
+  重建（N-12）；关闭立即隐藏清空。
 - **减弱动效**：`prefers-reduced-motion` 或 `#btn-motion` 开启时，指针直接落在
   真实落点、无短尾/按压/渐移/数字签收起，命中环为静态 38/30/20px 环（84%），
   焦点框固定不衰减，过去轨迹层隐藏；保留暂停、拖动 seek 与轨迹/证据查看。
@@ -325,3 +341,43 @@ T-069：`test_live_t069_mismatched_frame_dimensions_rejected_keep_previous_pictu
   坐标映射（resize/zoom）与错位图隐藏、运行模式“执行位置未记录/云端位置”、
   断线“正在重连”保留最后可信画面。既有 `tests/web/test_live_page.py` 的
   R1/R2/R9/R10/R11/B1/B4/身份/运行模式/判定/回放语义全部保持。
+
+## T-086 增补（T-085 复审修复：B-01 + 实况 N-01/02/03/05/06/10/11/12/13）
+
+- **B-01 毫秒时间线**：`eventTimeMs()` 改为优先 `ev.ts_ms` → `data.ts_ms` →
+  `parseTs(ev.ts)`（与 `site.js` `eventTimeRaw` 一致）；真实样例 seek 到索引 51
+  （seq 52 `ts_ms=1797943142332`）时 `data-anchor=1797943142332`，N-03 step1-4、
+  N-01 step1、N-02 step1 分段/落点与真实毫秒误差 ≤0.5 个百分点（旧实现因整秒
+  `ts` 覆盖 `ts_ms` 提前 332ms 并最多偏移 10+ 个百分点）。轨迹抽屉活动帧偏移
+  以 `run_started`/帧真实 `ts_ms` 计算，`noteHit`/`inFlight.evTsMs` 同样走
+  `eventTimeMs`。`tests/web/live_stub_server.py` 的 `make_event()` 支持显式
+  `ts_ms=`、默认由可解析 `ts` 补齐 `ts_ms`，并保留 `include_ts_ms=False` / 不可
+  解析 `ts` 的旧事件兼容。
+- **N-03 实况锚点单调**：`S.lastDisplayedMs` 仅在事件被接受/实际显示后更新
+  （`applyAction`/`applyObservation`/`applyFrame` 返回接受与否），并用 `Math.max`
+  保持单调；迟到/被丢弃的旧帧、旧观察、重复动作不推进也不回拉 6 秒窗口。
+- **N-01 过去轨迹同页**：`drawPastTrails()` 通过 owning observation 的
+  `app_state/url/title/viewport` 匹配当前页面；过去步只在同页时叠加，当前步完整
+  路径保留；活动帧尚未等来新 observation 时当前页面视为未确认，不叠旧页轨迹。
+- **N-02 数字签键盘焦点**：`.cursor-sign` 模板默认 `tabindex=-1` +
+  `aria-hidden=true`；仅 idle 且可见（非 `.tag-in-head`、非 mini、非减弱动效）
+  时设为 `tabindex=0` 并移除 `aria-hidden`，退场时 `blur()`，消除隐形焦点。
+- **N-06 实况窗阴影**：普通 `.window` 不再加浮动阴影（`box-shadow: none`），仅
+  `.is-selected`/`.is-focused` 保留 2px 深蓝外环；卡片本身仍以 1px 边线与画布
+  分隔。**N-05 令牌**：`--lj-action-hover/pressed` 改用 `var(--action-hover/--action-pressed, …)`。
+- **N-11 `view.crop` 契约**：保留 `viewGeometry()` 的 crop 分支作为未来契约，
+  当前无事件/状态生产者写入 `crop`，暂未启用；README 与 `docs/web/live-b1-b4.md`
+  均明确标注，不宣称支持局部取景。
+- **N-12 性能缓存**：姓名牌尺寸按 `tier|文本` 缓存于窗口（避免逐帧
+  `offsetWidth/offsetHeight`），避让仅在动作键/位姿/焦点变化或不再适配时重算；
+  `.win-feedback` 按内容签名更新；`drawPastTrails()` 按用例事件版本 `eventsRev`、
+  显示步、当前页面与画幅签名跳过无变化重建。
+- **N-13 换位不重启动画**：`ensureWindows()` 不再 `insertBefore` 移动已有
+  `.window`；顺序由 CSS `order` + `data-slot`（5 窗网格）表达，用户换位期间正在
+  播放的涟漪/焦点 CSS 动画不重启（保持 R1）。
+- **测试**：`tests/web/test_live_v3.py` 新增真实样例 B-01 锚点/分段（含评审列出的
+  N-03 step1-4、N-01 step1、N-02 step1 真值）、实况毫秒与单调/丢弃迟到事件、
+  `ts_ms`→`data.ts_ms`→`ts` 优先级与旧事件兼容、跨页过去轨迹、数字签键盘焦点
+  （含 `tag-in-head` 与 390 mini）、换位不重启涟漪/焦点动画、`view.crop` 文档契约、
+  普通窗无阴影与按选中窗外环；`test_live_page.py` 的 stub 单元断言同步覆盖
+  `ts_ms` 补齐/显式值/旧事件省略。

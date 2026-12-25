@@ -10,6 +10,7 @@ mismatched-image guard.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -99,6 +100,10 @@ def _bbox(locator: Any) -> dict[str, float]:
     return box
 
 
+def _box_shadow(locator: Any) -> str:
+    return str(locator.evaluate("el => getComputedStyle(el).boxShadow"))
+
+
 def _mapped(fit: dict[str, float], vp: tuple[int, int], point: tuple[float, float]) -> tuple[float, float]:
     return (
         fit["x"] + fit["width"] * point[0] / vp[0],
@@ -169,6 +174,18 @@ def _users3() -> dict[str, Any]:
     }
 
 
+def _users1() -> dict[str, Any]:
+    return {
+        "target": {"name": "本地笔记", "entry": "http://127.0.0.1:8765/", "version": "auto", "platform": "web"},
+        "users": [{"user_id": "U1", "name": "小禾·新手", "color_index": 0}],
+        "cases": [
+            {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "title": "创建中文笔记", "priority": "P1", "scope": "must", "goal": "新建一条中文笔记"},
+        ],
+        "must_total": 1,
+        "explore_total": 0,
+    }
+
+
 def _click_data(step: int, *, hit: tuple[float, float], box: tuple[float, float, float, float] | None = None,
                 name: str = "保存", moves: list[list[float]] | None = None, radius: float | None = None) -> dict[str, Any]:
     box_dict = None
@@ -213,16 +230,20 @@ class Ev:
         self.seq = 0
 
     def add(self, etype: str, data: dict[str, Any] | None = None, case_id: str | None = None,
-            ts: str | None = None) -> dict[str, Any]:
+            ts: str | None = None, ts_ms: int | None = None,
+            include_ts_ms: bool = True) -> dict[str, Any]:
         self.seq += 1
-        ev = make_event(self.seq, etype, data, case_id=case_id, ts=ts, run_id=RUN_ID)
+        ev = make_event(self.seq, etype, data, case_id=case_id, ts=ts, ts_ms=ts_ms,
+                        include_ts_ms=include_ts_ms, run_id=RUN_ID)
         self.events.append(ev)
         return ev
 
     def push(self, srv: LiveStubServer, etype: str, data: dict[str, Any] | None = None,
-             case_id: str | None = None, ts: str | None = None) -> dict[str, Any]:
+             case_id: str | None = None, ts: str | None = None, ts_ms: int | None = None,
+             include_ts_ms: bool = True) -> dict[str, Any]:
         self.seq += 1
-        ev = make_event(self.seq, etype, data, case_id=case_id, ts=ts, run_id=RUN_ID)
+        ev = make_event(self.seq, etype, data, case_id=case_id, ts=ts, ts_ms=ts_ms,
+                        include_ts_ms=include_ts_ms, run_id=RUN_ID)
         srv.state.push(ev)
         return ev
 
@@ -251,6 +272,19 @@ def _wait_frame(page: Page, case_id: str, step: int | None = None, timeout: int 
         polling=25,
         timeout=timeout,
     )
+
+
+def _timeline_snapshot(page: Page) -> list[dict[str, Any]]:
+    return page.evaluate("""() => [...document.querySelectorAll('#user-switch .user-btn')].map(b => {
+        const tl = b.querySelector('.user-tl');
+        const items = [...tl.querySelectorAll('.tl-seg, .tl-dot, .tl-tick')].map(e => ({
+            cls: e.className, step: e.dataset.step || '', type: e.dataset.type || '',
+            left: e.dataset.left || '', start: e.dataset.start || '', end: e.dataset.end || '',
+            width: e.dataset.width || '', phase: e.dataset.phase || '',
+        }));
+        return {caseId: b.dataset.switchCase, mode: tl.dataset.mode, anchor: tl.dataset.anchor,
+                count: tl.dataset.count, items};
+    })""")
 
 
 # ------------------------------------------------------------------ static / palette
@@ -285,6 +319,12 @@ def test_v3_identity_palette_and_contrast_unit():
         assert old not in css, f"old identity color {old} remains in live.css"
     assert 'id="stage-label"' in html
     assert 'id="runtime-detail"' in html
+    # N-05: hover/pressed use the shared v3 token names (theme overrides work)
+    assert "var(--action-hover, #1837D1)" in css
+    assert "var(--action-pressed, #142B9F)" in css
+    assert "var(--hover," not in css and "var(--pressed," not in css
+    # N-06: ordinary windows carry no floating shadow
+    assert "box-shadow: none;" in css
     # Runtime wording rules are present in JS
     js = (LIVE_DIR / "live.js").read_text(encoding="utf-8")
     for token in ("执行位置未记录", "模型模式未记录", "DeepSeek + Jev", "隔离云浏览器", "本地隔离 Chrome"):
@@ -328,6 +368,18 @@ def test_v3_layout_geometry_1440_1280_and_user_swap(browser):
             _close(w2["x"] - (w1["x"] + w1["width"]), 16)
             _close(w3["y"] - (w2["y"] + w2["height"]), 12)
             _close(w3["width"], 514)
+            # N-06: only the selected/focused window carries the 2px deep-blue
+            # outer ring; ordinary live windows have no floating shadow.
+            win1_loc = page.locator('.window[data-case-id="A-01"]')
+            win2_loc = page.locator('.window[data-case-id="A-02"]')
+            win3_loc = page.locator('.window[data-case-id="A-03"]')
+            assert "is-selected" in (win1_loc.get_attribute("class") or "")
+            assert "is-focused" not in (win1_loc.get_attribute("class") or "")
+            ring1 = _box_shadow(win1_loc)
+            assert _rgb("#2045F5") in ring1 and "0px 0px 0px 2px" in ring1, ring1
+            assert "12px 32px" not in ring1, ring1
+            assert _box_shadow(win2_loc) == "none", _box_shadow(win2_loc)
+            assert _box_shadow(win3_loc) == "none", _box_shadow(win3_loc)
             head1 = _bbox(page.locator('.window[data-case-id="A-01"] .win-head'))
             _close(head1["height"], 36)
             stage1 = _bbox(page.locator('.window[data-case-id="A-01"] .stage'))
@@ -393,6 +445,10 @@ def test_v3_layout_geometry_1440_1280_and_user_swap(browser):
             _close(w2m["width"], 780)
             _close(w1s["x"], 812)
             _close(w1s["width"], 448)
+            # N-06: the ring follows the selected window after the swap.
+            ring_w2 = _box_shadow(page.locator('.window[data-case-id="A-02"]'))
+            assert _rgb("#2045F5") in ring_w2 and "0px 0px 0px 2px" in ring_w2, ring_w2
+            assert _box_shadow(page.locator('.window[data-case-id="A-01"]')) == "none"
             assert page.locator('.window[data-case-id="A-02"] .frame-img').get_attribute("src") == before_src
             fit2m = _bbox(page.locator('.window[data-case-id="A-02"] .frame-fit'))
             cur2m = _bbox(page.locator('.window[data-case-id="A-02"] .cursor'))
@@ -546,6 +602,20 @@ def test_v3_identity_colors_double_outline_arrows_and_three_tiers(browser):
             page.goto(f"{srv.base_url}/live/{RUN_ID}")
             expect(page.locator(".window")).to_have_count(5)
             _wait_frame(page, "A-01")
+            # The initial click actions fire a 70ms press state; wait until all
+            # five arrived and the press state ended so the loop below
+            # deterministically reads the resting 110ms transition.
+            page.wait_for_function(
+                """() => {
+                    const wins = [...document.querySelectorAll('.window')];
+                    return wins.length === 5 && wins.every(w => {
+                        const a = w.querySelector('.win-action');
+                        return a && a.textContent === '点击「保存」';
+                    }) && !document.querySelector('.window .cursor.is-press');
+                }""",
+                polling=15,
+                timeout=3000,
+            )
             for i, (color, text, line) in enumerate(identities, start=1):
                 win = page.locator(f'.window[data-case-id="A-0{i}"]')
                 vars_ = win.evaluate("el => { const s = getComputedStyle(el); return {c: s.getPropertyValue('--u-color').trim(), t: s.getPropertyValue('--u-text').trim(), l: s.getPropertyValue('--u-line').trim()}; }")
@@ -1275,6 +1345,264 @@ def test_v3_bottom_bar_six_second_timeline_shared_scale_and_replay(browser):
             assert errors == [], errors
 
 
+# ------------------------------------------------- T-086 B-01/N-03: millisecond timeline
+
+
+@requires_chrome
+def test_v3_timeline_real_sample_ms_anchor_and_action_segments(browser):
+    """T-085 B-01: the real fixed sample carries whole-second `ts` plus
+    millisecond `ts_ms`. Seeking to index 51 (seq 52 status, ts_ms
+    1797943142332) must anchor the shared 6s window at that exact millisecond
+    and place N-03 step1-4, N-01 step1 and N-02 step1 within 0.5pp of the real
+    millisecond truth (review values 19.25-22.22%, 36.12-39.45%, 52.63%,
+    72.47%, 20.45-23.88%, 74.97-77.80%; old code used 13.70-16.67% etc.)."""
+    sample_root = REPO_ROOT / "samples" / "replay-demo"
+    raw_events = [
+        json.loads(line)
+        for line in (sample_root / "live" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert raw_events[51]["type"] == "status" and raw_events[51]["seq"] == 52
+    anchor = int(raw_events[51]["ts_ms"])
+    assert anchor == 1797943142332
+    window_start = anchor - 6000
+
+    def expected_span(case_id: str, step: int) -> tuple[float, float]:
+        ev = next(
+            e for e in raw_events
+            if e.get("type") == "action" and e.get("case_id") == case_id and (e.get("data") or {}).get("step") == step
+        )
+        moves = (ev.get("data") or {}).get("moves") or []
+        span = (moves[-1][2] - moves[0][2]) if len(moves) >= 2 else 0
+        end_ms = int(ev["ts_ms"])
+        start_ms = end_ms - span if span > 0 else end_ms
+        return (
+            (start_ms - window_start) / 6000 * 100,
+            (end_ms - window_start) / 6000 * 100,
+        )
+
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.sample_root = sample_root
+        srv.state.meta.update({"status": "completed", "source": "replay", "report_available": True})
+        srv.state.set_events(raw_events, hold_open=False)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}?replay=1")
+            expect(page.locator("#replay-badge")).to_be_visible()
+            expect(page.locator(".window")).to_have_count(3)
+            expect(page.locator("#replay-slider")).to_be_enabled()
+            if page.locator("#btn-replay-toggle").inner_text() == "暂停":
+                page.click("#btn-replay-toggle")
+            page.eval_on_selector(
+                "#replay-slider",
+                "(el, v) => { el.value = String(v); el.dispatchEvent(new Event('input', {bubbles: true})); }",
+                51,
+            )
+            page.wait_for_function(
+                """(expected) => document.querySelector('#user-switch .user-btn .user-tl').dataset.anchor === String(expected)""",
+                arg=anchor,
+                polling=30,
+                timeout=3000,
+            )
+            snap = {s["caseId"]: s for s in _timeline_snapshot(page)}
+            assert set(snap) == {"N-01", "N-02", "N-03"}
+            for s in snap.values():
+                assert s["mode"] == "time", s
+                assert s["anchor"] == str(anchor), s
+
+            def item(case_id: str, cls: str, step: int) -> dict[str, Any]:
+                matches = [i for i in snap[case_id]["items"] if i["cls"] == cls and i["step"] == str(step)]
+                assert len(matches) == 1, (case_id, cls, step, snap[case_id]["items"])
+                return matches[0]
+
+            def check_seg(case_id: str, step: int, review_start: float, review_end: float) -> None:
+                true_start, true_end = expected_span(case_id, step)
+                assert abs(true_start - review_start) <= 0.5, (case_id, step, true_start, review_start)
+                assert abs(true_end - review_end) <= 0.5, (case_id, step, true_end, review_end)
+                seg = item(case_id, "tl-seg", step)
+                assert abs(float(seg["left"]) - true_start) <= 0.05, (case_id, step, seg, true_start)
+                assert abs(float(seg["end"]) - true_end) <= 0.05, (case_id, step, seg, true_end)
+                assert abs(float(seg["width"]) - (true_end - true_start)) <= 0.05, (case_id, step, seg)
+                marker_cls = "tl-tick" if seg["type"] == "fill" else "tl-dot"
+                marker = item(case_id, marker_cls, step)
+                assert abs(float(marker["left"]) - true_end) <= 0.05, (case_id, step, marker, true_end)
+
+            def check_marker(case_id: str, step: int, review_left: float, expected_type: str) -> None:
+                true_start, true_end = expected_span(case_id, step)
+                assert abs(true_start - review_left) <= 0.05, (case_id, step, true_start, review_left)
+                dot = item(case_id, "tl-dot", step)
+                assert dot["type"] == expected_type, (case_id, step, dot)
+                assert abs(float(dot["left"]) - true_end) <= 0.05, (case_id, step, dot, true_end)
+                assert abs(float(dot["left"]) - review_left) <= 0.5, (case_id, step, dot, review_left)
+
+            # Review-listed truth positions on the shared anchor 1797943142332.
+            check_seg("N-03", 1, 19.25, 22.22)   # fill
+            check_seg("N-03", 2, 36.12, 39.45)   # click
+            check_marker("N-03", 3, 52.63, "close_app")
+            check_marker("N-03", 4, 72.47, "open_app")
+            check_seg("N-01", 1, 20.45, 23.88)   # click
+            check_seg("N-02", 1, 74.97, 77.80)   # fill
+
+            # Same-second actions are no longer collapsed: N-03 open (72.47%)
+            # is distinct from N-01's fills (62.77% / 80.55%), and the latest
+            # action sits at the right edge (100%).
+            n03_open = float(item("N-03", "tl-dot", 4)["left"])
+            n01_step2_end = float(item("N-01", "tl-tick", 2)["left"])
+            n01_step3_end = float(item("N-01", "tl-tick", 3)["left"])
+            n01_step4_end = float(item("N-01", "tl-dot", 4)["left"])
+            assert abs(n03_open - n01_step2_end) > 5.0, (n03_open, n01_step2_end)
+            assert abs(n03_open - n01_step3_end) > 5.0, (n03_open, n01_step3_end)
+            assert abs(n01_step4_end - 100.0) <= 0.05, n01_step4_end
+            # Trace frame offsets use the millisecond run_started + frame capture
+            # ts_ms (1797943136279 - 1797943132841 = 3438ms → +3.44s), not the
+            # truncated whole-second run ts (+4.28s).
+            page.locator('.window[data-case-id="N-01"] .win-trace').click()
+            drawer = page.locator("#trace-drawer")
+            expect(drawer).to_be_visible()
+            trace_text = drawer.inner_text()
+            assert "活动帧 #1 · 采集 +3.44s · 间隔 0ms" in trace_text, trace_text[:600]
+            assert "活动帧 #2 · 采集 +4.74s · 间隔 1300ms" in trace_text, trace_text[:600]
+            page.click("#btn-trace-close")
+            assert errors == [], errors
+
+
+@requires_chrome
+def test_v3_timeline_live_anchor_monotonic_and_rejects_stale_events(browser):
+    """T-085 B-01/N-03: live events advance the anchor using ms `ts_ms`; a
+    rejected stale frame/observation/action never moves it (not even forward),
+    and an accepted older event never rolls it back."""
+    base = _epoch_ms(iso_at(0))
+    ev = Ev()
+    ev.add("run_started", _users1(), ts=iso_at(0), ts_ms=base)
+    ev.add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "g", "priority": "P1", "title": "t"}, "A-01", ts=iso_at(0), ts_ms=base)
+    ev.add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01", ts=iso_at(0), ts_ms=base)
+    ev.add("observation", _obs(0, "A-01"), "A-01", ts=iso_at(0), ts_ms=base)
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(ev.events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(1)
+            _wait_frame(page, "A-01")
+
+            def anchor() -> str:
+                return page.locator("#user-switch .user-btn .user-tl").get_attribute("data-anchor") or ""
+
+            def wait_anchor(expected: int) -> None:
+                page.wait_for_function(
+                    """(expected) => document.querySelector('#user-switch .user-btn .user-tl').dataset.anchor === String(expected)""",
+                    arg=expected,
+                    polling=25,
+                    timeout=3000,
+                )
+
+            # No actions yet → timeline has no comparable time (latest mode).
+            assert (page.locator("#user-switch .user-btn .user-tl").get_attribute("data-anchor") or "") == ""
+            # Live ms precision: ts is +5s, ts_ms is +5.250s → anchor uses ts_ms.
+            ev.push(srv, "action", _click_data(1, hit=(300, 200), box=(260, 180, 80, 40)), "A-01", ts=iso_at(5), ts_ms=base + 5250)
+            wait_anchor(base + 5250)
+            ev.push(srv, "observation", _obs(1, "A-01"), "A-01", ts=iso_at(6), ts_ms=base + 6400)
+            wait_anchor(base + 6400)
+
+            # Late stale observation (older step, later event ts) is rejected:
+            # the anchor must stay at +6.4s, not advance to +9.5s.
+            ev.push(srv, "observation", _obs(0, "A-01"), "A-01", ts=iso_at(9), ts_ms=base + 9500)
+            # Late duplicate/older action is rejected: no rollback to +4s.
+            ev.push(srv, "action", _click_data(1, hit=(300, 200), box=(260, 180, 80, 40)), "A-01", ts=iso_at(4), ts_ms=base + 4000)
+            page.wait_for_timeout(350)
+            assert anchor() == str(base + 6400), anchor()
+
+            # Accepted activity frame at +6.6s advances the anchor.
+            ev.push(srv, "frame", {"path": "live/frames/A-01/f-000001.jpg", "ts_ms": base + 6600, "step": 1}, "A-01", ts=iso_at(6), ts_ms=base + 6600)
+            wait_anchor(base + 6600)
+            # Stale frame for an older step with a later event ts is rejected.
+            ev.push(srv, "frame", {"path": "live/frames/A-01/f-000002.jpg", "ts_ms": base + 6800, "step": 0}, "A-01", ts=iso_at(10), ts_ms=base + 9900)
+            page.wait_for_timeout(350)
+            assert anchor() == str(base + 6600), anchor()
+
+            # Accepted status at +8.25s advances; an accepted older status
+            # (+7s) must not pull the anchor backwards.
+            ev.push(srv, "status", {"state": "acting", "label": "操作中"}, "A-01", ts=iso_at(8), ts_ms=base + 8250)
+            wait_anchor(base + 8250)
+            ev.push(srv, "status", {"state": "thinking", "label": "正在判断下一步"}, "A-01", ts=iso_at(7), ts_ms=base + 7000)
+            page.wait_for_timeout(350)
+            assert anchor() == str(base + 8250), anchor()
+            assert errors == [], errors
+
+
+@requires_chrome
+def test_v3_timeline_ms_priority_and_legacy_ts_only_replay(browser):
+    """T-085 B-01: timestamp priority is ev.ts_ms → data.ts_ms → parseTs(ts)
+    (legacy events without ts_ms still work, including fractional ISO)."""
+    base = _epoch_ms(iso_at(0))
+    ev = Ev()
+    ev.add("run_started", _users1(), ts=iso_at(0), include_ts_ms=False)
+    ev.add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "g", "priority": "P1", "title": "t"}, "A-01", ts=iso_at(0), include_ts_ms=False)
+    ev.add("observation", _obs(0, "A-01"), "A-01", ts=iso_at(1), include_ts_ms=False)
+    # Legacy action without ts_ms: fractional ISO ts gives 3250ms, moves span 200ms.
+    ev.add("action", _click_data(1, hit=(300, 200), box=(260, 180, 80, 40), moves=[[100, 100, 0], [300, 200, 200]]), "A-01",
+           ts="2026-12-22T10:00:03.250Z", include_ts_ms=False)
+    # ev.ts_ms (base+5650) beats ev.ts (base+4000).
+    ev.add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-01", ts=iso_at(4), ts_ms=base + 5650)
+    # No ev.ts_ms: data.ts_ms (base+7200) beats ev.ts (base+5000).
+    ev.add("status", {"state": "thinking", "label": "正在判断下一步", "ts_ms": base + 7200}, "A-01", ts=iso_at(5), include_ts_ms=False)
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.meta.update({"status": "completed", "source": "replay", "report_available": True})
+        srv.state.set_events(ev.events, hold_open=False)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}?replay=1")
+            expect(page.locator(".window")).to_have_count(1)
+            expect(page.locator("#replay-slider")).to_be_enabled()
+            if page.locator("#btn-replay-toggle").inner_text() == "暂停":
+                page.click("#btn-replay-toggle")
+
+            def seek(index: int) -> None:
+                page.eval_on_selector(
+                    "#replay-slider",
+                    "(el, v) => { el.value = String(v); el.dispatchEvent(new Event('input', {bubbles: true})); }",
+                    index,
+                )
+
+            def anchor_and_items() -> tuple[str, list[dict[str, Any]]]:
+                snap = _timeline_snapshot(page)[0]
+                return snap["anchor"], snap["items"]
+
+            # Legacy observation only (no ts_ms): no actions yet → latest mode.
+            seek(2)
+            anchor, items = anchor_and_items()
+            assert anchor == "" and items == [], (anchor, items)
+            # Legacy action only: parseTs keeps the .250s fraction → +3250ms (no ts_ms);
+            # the 200ms move span ends exactly at the right edge (100%).
+            seek(3)
+            anchor, items = anchor_and_items()
+            assert anchor == str(base + 3250), anchor
+            seg = next(i for i in items if i["cls"] == "tl-seg")
+            dot = next(i for i in items if i["cls"] == "tl-dot")
+            assert abs(float(seg["left"]) - ((3050 - (3250 - 6000)) / 6000 * 100)) <= 0.05, seg
+            assert abs(float(seg["end"]) - 100.0) <= 0.05, seg
+            assert abs(float(dot["left"]) - 100.0) <= 0.05, dot
+            # ev.ts_ms wins over ts: anchor +5650ms, step1 seg 56.67% → 60%.
+            seek(4)
+            anchor, items = anchor_and_items()
+            assert anchor == str(base + 5650), anchor
+            seg = next(i for i in items if i["cls"] == "tl-seg")
+            dot = next(i for i in items if i["cls"] == "tl-dot")
+            assert abs(float(seg["left"]) - 56.67) <= 0.05, seg
+            assert abs(float(seg["end"]) - 60.0) <= 0.05, seg
+            assert abs(float(dot["left"]) - 60.0) <= 0.05, dot
+            # data.ts_ms wins over ts: anchor +7200ms, seg 30.83% → 34.17%.
+            seek(5)
+            anchor, items = anchor_and_items()
+            assert anchor == str(base + 7200), anchor
+            seg = next(i for i in items if i["cls"] == "tl-seg")
+            dot = next(i for i in items if i["cls"] == "tl-dot")
+            assert abs(float(seg["left"]) - 30.83) <= 0.05, seg
+            assert abs(float(seg["end"]) - 34.17) <= 0.05, seg
+            assert abs(float(dot["left"]) - 34.17) <= 0.05, dot
+            assert errors == [], errors
+
+
 # ------------------------------------------------------------------ header source/state/verdict
 
 
@@ -1737,3 +2065,265 @@ def test_v3_disconnect_keeps_last_trusted_picture_and_marks_reconnecting(browser
             expect(win.locator(".win-state")).to_have_text("等待下一步")
             assert win.locator(".ripple").count() == 0
             assert errors == [], errors
+
+
+# ------------------------------------------------- T-086 N-01: past trails per page
+
+
+def _page_obs(step: int, case_id: str, *, url: str = "http://127.0.0.1:8765/",
+              title: str = "本地笔记") -> dict[str, Any]:
+    return {
+        "step": step,
+        "app_state": "open",
+        "url": url,
+        "title": title,
+        "screenshot": f"evidence/{case_id}/step-{step:04d}.png",
+        "viewport": {"width": 1280, "height": 800},
+        "text": title,
+    }
+
+
+@requires_chrome
+def test_v3_past_trails_follow_current_page_only(browser):
+    """T-085 N-01: the trace drawer past-trails layer only overlays paths from
+    the current page (owning observation url/title/viewport); old-page paths
+    from earlier steps are skipped while the current step's full path stays."""
+    ev = Ev()
+    run = _users1()
+    run["users"].append({"user_id": "U2", "name": "阿迅·高频用户", "color_index": 1})
+    run["cases"].append({"case_id": "A-02", "user_id": "U2", "user_name": "阿迅·高频用户", "title": "编辑笔记", "priority": "P1", "scope": "must", "goal": "g"})
+    run["must_total"] = 2
+    ev.add("run_started", run, ts=iso_at(0))
+    ev.add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "g", "priority": "P1", "title": "t"}, "A-01", ts=iso_at(0))
+    ev.add("status", {"state": "acting", "label": "操作中"}, "A-01", ts=iso_at(0))
+    ev.add("observation", _page_obs(0, "A-01"), "A-01", ts=iso_at(0))
+    ev.add("case_started", {"case_id": "A-02", "user_id": "U2", "user_name": "阿迅·高频用户", "goal": "g", "priority": "P1", "title": "t"}, "A-02", ts=iso_at(0))
+    ev.add("status", {"state": "thinking", "label": "正在判断下一步"}, "A-02", ts=iso_at(0))
+    ev.add("observation", _page_obs(0, "A-02"), "A-02", ts=iso_at(0))
+    # step1 on page A
+    ev.add("action", _click_data(1, hit=(320, 220), box=(280, 200, 80, 40), moves=[[100, 100, 0], [200, 160, 120], [320, 220, 260]]), "A-01", ts=iso_at(1))
+    ev.add("observation", _page_obs(1, "A-01"), "A-01", ts=iso_at(1.1))
+    # step2 navigates to page B
+    ev.add("action", _click_data(2, hit=(600, 300), box=(560, 280, 80, 40), name="打开另一页", moves=[[320, 220, 0], [460, 260, 100], [600, 300, 200]]), "A-01", ts=iso_at(2))
+    ev.add("observation", _page_obs(2, "A-01", url="http://127.0.0.1:8765/pages/b", title="另一页"), "A-01", ts=iso_at(2.1))
+    # step3 on page B
+    ev.add("action", _fill_data(3, focus=(640, 360), box=(400, 300, 300, 100), moves=[[600, 300, 0], [620, 330, 80], [640, 360, 160]]), "A-01", ts=iso_at(3))
+    ev.add("observation", _page_obs(3, "A-01", url="http://127.0.0.1:8765/pages/b", title="另一页"), "A-01", ts=iso_at(3.1))
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(ev.events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(2)
+            _wait_frame(page, "A-01", 3)
+            _wait_frame(page, "A-02")
+            page.click("#btn-trace")
+            drawer = page.locator("#trace-drawer")
+            expect(drawer).to_be_visible()
+            win = page.locator('.window[data-case-id="A-01"]')
+            expect(win.locator(".past-trails")).to_be_visible()
+            expect(win.locator(".past-trails .past-trail")).to_have_count(2)
+            steps = win.locator(".past-trails .past-trail").evaluate_all("els => els.map(e => e.dataset.step || '')")
+            assert steps == ["2", "3"], steps
+            assert "past-trails" in (win.locator(".overlay svg").evaluate_all("els => els.map(e => e.getAttribute('class'))") or [])
+            # N-12: rendering another case does not rebuild A-01's overlay nodes
+            page.evaluate("""() => {
+                const win = document.querySelector('.window[data-case-id="A-01"]');
+                window.__ptNodes = [...win.querySelectorAll('.past-trails .past-trail')];
+                window.__winA01 = win;
+            }""")
+            ev.push(srv, "status", {"state": "acting", "label": "操作中"}, "A-02", ts=iso_at(5))
+            expect(page.locator('.window[data-case-id="A-02"] .win-state')).to_have_text("操作中")
+            cached = page.evaluate("""() => {
+                const win = document.querySelector('.window[data-case-id="A-01"]');
+                const now = [...win.querySelectorAll('.past-trails .past-trail')];
+                return {
+                    sameWindow: win === window.__winA01,
+                    sameNodes: now.length === window.__ptNodes.length && now.every((n, i) => n === window.__ptNodes[i]),
+                    connected: window.__ptNodes.every(n => n.isConnected),
+                    count: win.querySelector('.past-trails').dataset.count,
+                };
+            }""")
+            assert cached == {"sameWindow": True, "sameNodes": True, "connected": True, "count": "2"}, cached
+            # A new same-page step updates the overlay: step1 (page A) stays out.
+            ev.push(srv, "action", _click_data(4, hit=(700, 400), box=(660, 380, 80, 40), moves=[[640, 360, 0], [700, 400, 140]]), "A-01", ts=iso_at(6))
+            ev.push(srv, "observation", _page_obs(4, "A-01", url="http://127.0.0.1:8765/pages/b", title="另一页"), "A-01", ts=iso_at(6.1))
+            _wait_frame(page, "A-01", 4)
+            page.wait_for_function("""() => document.querySelectorAll('.window[data-case-id="A-01"] .past-trails .past-trail').length === 3""", polling=30, timeout=3000)
+            steps4 = win.locator(".past-trails .past-trail").evaluate_all("els => els.map(e => e.dataset.step || '')")
+            assert steps4 == ["2", "3", "4"], steps4
+            assert errors == [], errors
+
+
+# ------------------------------------------------- T-086 N-02: cursor-sign keyboard
+
+
+@requires_chrome
+def test_v3_cursor_sign_keyboard_focus_only_when_idle_visible(browser):
+    """T-085 N-02: the numeric sign is tabbable only while idle and visible;
+    non-idle, tag-in-head and mini signs stay tabindex=-1/aria-hidden=true."""
+    ev = Ev()
+    ev.add("run_started", _users1(), ts=iso_at(0))
+    ev.add("case_started", {"case_id": "A-01", "user_id": "U1", "user_name": "小禾·新手", "goal": "g", "priority": "P1", "title": "t"}, "A-01", ts=iso_at(0))
+    ev.add("status", {"state": "acting", "label": "操作中"}, "A-01", ts=iso_at(0))
+    ev.add("observation", _obs(0, "A-01"), "A-01", ts=iso_at(0))
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(ev.events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(1)
+            _wait_frame(page, "A-01")
+            win = page.locator('.window[data-case-id="A-01"]')
+            sign = win.locator(".cursor-sign")
+            # hidden cursor: not tabbable
+            assert sign.evaluate("el => el.tabIndex") == -1
+            assert sign.get_attribute("aria-hidden") == "true"
+
+            def assert_not_tabbable() -> None:
+                assert sign.evaluate("el => el.tabIndex") == -1
+                assert sign.get_attribute("aria-hidden") == "true"
+
+            # active move/action: not tabbable even though the sign node exists
+            ev.push(srv, "action", _click_data(1, hit=(700, 300), box=(100, 100, 80, 40), name="保存"), "A-01", ts=iso_at(2))
+            expect(win.locator(".cursor")).to_be_visible()
+            assert "is-idle" not in (win.locator(".cursor").get_attribute("class") or "")
+            assert_not_tabbable()
+
+            # idle + visible: tabindex=0, aria-hidden removed, focus peeks the tag
+            page.wait_for_function("""() => document.querySelector('.window[data-case-id="A-01"] .cursor').classList.contains('is-idle')""", polling=40, timeout=2500)
+            assert sign.evaluate("el => el.tabIndex") == 0
+            assert sign.get_attribute("aria-hidden") is None
+            sign.focus()
+            expect(win.locator(".cursor")).to_have_class(re.compile(r"is-peek"))
+            page.wait_for_function("""() => parseFloat(getComputedStyle(document.querySelector('.window[data-case-id="A-01"] .cursor-tag')).opacity) >= 0.95""", polling=30, timeout=2000)
+            assert win.locator(".cursor-tag").inner_text() == "小禾"
+            assert page.evaluate("() => document.activeElement && document.activeElement.classList.contains('cursor-sign')") is True
+
+            # a new action resets idle and blurs the now-hidden sign
+            ev.push(srv, "action", _click_data(2, hit=(760, 320), box=(720, 300, 80, 40), name="新建"), "A-01", ts=iso_at(3))
+            page.wait_for_function("""() => document.querySelector('.window[data-case-id="A-01"] .win-action').textContent === '点击「新建」'""", polling=20, timeout=3000)
+            assert "is-idle" not in (win.locator(".cursor").get_attribute("class") or "")
+            assert_not_tabbable()
+            assert page.evaluate("() => !!(document.activeElement && document.activeElement.classList.contains('cursor-sign'))") is False
+
+            # tag-in-head (no room in frame): stays not tabbable even when idle
+            ev.push(srv, "action", _click_data(3, hit=(640, 400), box=(0, 0, 1280, 800), name="发布"), "A-01", ts=iso_at(4))
+            page.wait_for_function("""() => document.querySelector('.window[data-case-id="A-01"] .cursor').classList.contains('tag-in-head')""", polling=20, timeout=3000)
+            page.wait_for_function("""() => document.querySelector('.window[data-case-id="A-01"] .cursor').classList.contains('is-idle')""", polling=40, timeout=2500)
+            assert "tag-in-head" in (win.locator(".cursor").get_attribute("class") or "")
+            assert_not_tabbable()
+            page.evaluate("() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }")
+            for _ in range(30):
+                page.keyboard.press("Tab")
+                active = page.evaluate("""() => {
+                    const a = document.activeElement;
+                    return a && a.classList ? (a.className || '') : '';
+                }""")
+                assert "cursor-sign" not in str(active), active
+            assert errors == [], errors
+
+        # 390 mobile: mini secondary-window signs are never tabbable; the main
+        # (small tier) sign becomes tabbable once idle.
+        evm = Ev()
+        _base3(evm, status="acting")
+        evm.add("action", _click_data(1, hit=(600, 300), box=(560, 280, 80, 40)), "A-02", ts=iso_at(2))
+        evm.add("action", _click_data(1, hit=(500, 300), box=(460, 280, 80, 40)), "A-01", ts=iso_at(2))
+        srv.state.set_events(evm.events, hold_open=True)
+        with open_page(browser, (390, 844)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(3)
+            main_sign = page.locator('.window[data-case-id="A-01"] .cursor-sign')
+            mini_sign = page.locator('.window[data-case-id="A-02"] .cursor-sign')
+            expect(page.locator('.window[data-case-id="A-01"] .cursor')).to_be_visible()
+            expect(page.locator('.window[data-case-id="A-02"] .cursor')).to_be_visible()
+            assert page.locator('.window[data-case-id="A-02"]').get_attribute("data-arrow-size") == "mini"
+            page.wait_for_function("""() => document.querySelector('.window[data-case-id="A-02"] .cursor').classList.contains('is-idle')""", polling=40, timeout=2500)
+            page.wait_for_function("""() => document.querySelector('.window[data-case-id="A-01"] .cursor').classList.contains('is-idle')""", polling=40, timeout=2500)
+            assert mini_sign.evaluate("el => el.tabIndex") == -1
+            assert mini_sign.get_attribute("aria-hidden") == "true"
+            assert mini_sign.evaluate("el => getComputedStyle(el).display") == "none"
+            assert main_sign.evaluate("el => el.tabIndex") == 0
+            assert main_sign.get_attribute("aria-hidden") is None
+            assert errors == [], errors
+
+
+# ------------------------------------------------- T-086 N-13: swap keeps animations
+
+
+@requires_chrome
+def test_v3_swap_does_not_restart_running_ripple_or_focus_animation(browser):
+    """T-085 N-13/R1: a user-initiated main-window swap reorders via CSS order
+    + data-slot and never moves .window nodes, so running ripple/focus CSS
+    animations are not restarted."""
+    ev = Ev()
+    _base3(ev, status="acting")
+    with live_stub() as srv:
+        srv.state.run_id = RUN_ID
+        srv.state.set_events(ev.events, hold_open=True)
+        with open_page(browser, (1440, 900)) as (page, errors):
+            page.goto(f"{srv.base_url}/live/{RUN_ID}")
+            expect(page.locator(".window")).to_have_count(3)
+            _wait_frame(page, "A-01")
+            _wait_frame(page, "A-02")
+            _wait_frame(page, "A-03")
+            page.evaluate("""() => {
+                window.__animStarts = [];
+                window.__winA01 = document.querySelector('.window[data-case-id="A-01"]');
+                document.addEventListener('animationstart', (e) => {
+                    const t = e.target;
+                    if (!t || !t.classList) return;
+                    if (t.classList.contains('ripple')) {
+                        window.__animStarts.push({kind: 'ripple', step: t.dataset.step || '', name: e.animationName});
+                    } else if (t.classList.contains('focus-box')) {
+                        window.__animStarts.push({kind: 'focus-box', name: e.animationName});
+                    }
+                }, true);
+            }""")
+            win1 = page.locator('.window[data-case-id="A-01"]')
+            # start a 320ms hit ring, then swap A-02 into the main slot mid-animation
+            ev.push(srv, "action", _click_data(1, hit=(640, 400), box=(560, 376, 160, 48), name="保存"), "A-01", ts=iso_at(2))
+            ripple = win1.locator(".ripple")
+            expect(ripple).to_have_count(1, timeout=3000)
+            page.wait_for_function("""() => window.__animStarts.some(a => a.kind === 'ripple' && a.step === '1')""", polling=15, timeout=2000)
+            page.evaluate("""() => { document.querySelector('.window[data-case-id="A-02"] .stage').click(); }""")
+            expect(page.locator('.window[data-case-id="A-02"]')).to_have_attribute("data-main", "true")
+            expect(page.locator('.window[data-case-id="A-01"]')).to_have_attribute("data-main", "false")
+            page.wait_for_function("""() => !document.querySelector('.window[data-case-id="A-01"] .ripple')""", polling=30, timeout=3000)
+            starts = page.evaluate("() => window.__animStarts")
+            assert len([a for a in starts if a["kind"] == "ripple" and a["step"] == "1"]) == 1, starts
+            same_node = page.evaluate("""() => document.querySelector('.window[data-case-id="A-01"]') === window.__winA01""")
+            assert same_node is True
+
+            # start the focus-box enter animation, then swap A-03 to main
+            ev.push(srv, "action", _fill_data(2, focus=(320, 240), box=(200, 200, 240, 80)), "A-01", ts=iso_at(3))
+            fbox = win1.locator(".focus-box")
+            expect(fbox).to_be_visible()
+            page.wait_for_function("""() => window.__animStarts.some(a => a.kind === 'focus-box')""", polling=15, timeout=2000)
+            focus_before = len([a for a in page.evaluate("() => window.__animStarts") if a["kind"] == "focus-box"])
+            page.evaluate("""() => { document.querySelector('.window[data-case-id="A-03"] .stage').click(); }""")
+            expect(page.locator('.window[data-case-id="A-03"]')).to_have_attribute("data-main", "true")
+            page.wait_for_timeout(300)
+            starts2 = page.evaluate("() => window.__animStarts")
+            focus_after = len([a for a in starts2 if a["kind"] == "focus-box"])
+            assert focus_before == 1 and focus_after == 1, starts2
+            expect(fbox).to_be_visible()
+            assert page.evaluate("""() => document.querySelector('.window[data-case-id="A-01"]') === window.__winA01""") is True
+            assert errors == [], errors
+
+
+# ------------------------------------------------- T-086 N-11: view.crop contract
+
+
+def test_v3_view_crop_documented_as_future_contract_unit():
+    """T-085 N-11: view.crop stays a reserved geometry contract; no producer
+    writes it yet and the docs state it is inactive (not claimed supported)."""
+    js = (LIVE_DIR / "live.js").read_text(encoding="utf-8")
+    readme = (LIVE_DIR / "README.md").read_text(encoding="utf-8")
+    doc = (REPO_ROOT / "docs" / "web" / "live-b1-b4.md").read_text(encoding="utf-8")
+    assert "function viewGeometry" in js
+    assert "view && view.crop" in js
+    for text in (readme, doc):
+        assert "view.crop" in text
+        assert "未来契约" in text
+        assert "暂未启用" in text

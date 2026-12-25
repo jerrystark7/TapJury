@@ -42,8 +42,9 @@
 - 终态与判定：
   - 操作者进入 `done`/`blocked`/`stopped`/`error` 而 `verdict` 未到时，窗头
     `.win-state` 统一显示“操作已停，正在核验”，不显示“受阻”/最终结论；
-  - 收到 `verdict` 后 `.win-state` 显示“已结束”，`.win-verdict` 为唯一主结果
+  - 收到 `verdict` 后过程状态隐藏，`.win-verdict` 为唯一主结果
     徽标（`✓ 通过 PASS` / `✗ 失败 FAIL` / `⏸ 阻塞 BLOCKED` / `○ 未测 NOT_RUN`）；
+    （T-083 起取代旧版“`.win-state` 显示‘已结束’”；“已结束”现仅用于 `#stream-chip`）
   - 窗内不再显示“受阻”；操作停止原因只在轨迹抽屉事件中保留；顶部“阻塞”只按
     `verdict.result === "BLOCKED"` 计数，与最终徽标一致；真实 FAIL 保留为失败，
     操作停止不会改计为 BLOCKED。
@@ -65,8 +66,9 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
 
 ## T-049 增补（R1/R2/R6/R7/N-17）
 
-- R1 单次涟漪：`ensureWindows()` 仅在新增/乱序时 `insertBefore`，不重挂已有
-  `.window`；避免每次 `renderAll` 重启仍在场 `.ripple` 的 CSS 动画。
+- R1 单次涟漪：`ensureWindows()` 不再移动已有 `.window` DOM 节点；T-086 N-13
+  起窗口顺序由 CSS `order` + `data-slot` 表达，避免换位/每次 `renderAll` 重启
+  仍在场的 `.ripple`/`.focus-box` CSS 动画（旧版 `insertBefore` 已移除）。
 - R2 活动画面：`frame` 事件预加载后替换 `.frame-img`，按帧间 `seq`/`ts_ms`
   与 step 丢弃乱序旧帧；T-062 起活动帧为主画面（见下节）；T-066（B-01）改为
   “先活动帧、停留 ≥ MIN_ACTIVITY_DWELL_MS（500ms）后同动作权威 observation
@@ -263,21 +265,26 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
     `cubic-bezier(.16,1,.3,1)`、84%→0；`(case_id, step)` 去重不重播。
   - 焦点框：`element_box` 外扩 3px、深线色 2px + 白衬 1px、圆角目标+3 最大 10；
     100ms 进入、420ms 保持后 45%；仅 `focus` 坐标时画 `.focus-corners` 短定位角。
-  - 坐标共用 `viewGeometry()`（完整画幅/`view.crop` 统一变换，resize/zoom 重算）；
+  - 坐标共用 `viewGeometry()`（完整画幅与保留的 `view.crop` 局部裁剪分支变换，
+    resize/zoom 重算）；**`view.crop` 为未来契约、当前暂未启用**：没有事件/状态
+    生产者写入 `crop`，当前只按完整视口映射，不宣称支持局部取景（T-086 N-11）；
     observation/活动帧固有尺寸与声明视口误差 >2% 时保留最后可信图
     （`trustedView`）、隐去指针并显示“画面比例不一致 / 等待有效画面”，不二次拉伸。
 - **底栏 6 秒时间线**：每人 `.user-tl` 固定 96（手机 54）px、`data-window-ms=6000`，
   最右端 = 当前回放事件时刻或最近已展示实况时刻（三窗共享 anchor）；点击圆点、
   输入短竖线、可靠起止 `moves` 动作段 `.tl-seg`；无动作留白；缺可比时间只列
-  最近一步；位置只由时间戳决定，不随事件条数变化。
+  最近一步；位置只由真实毫秒时间戳决定（T-086 B-01：`ev.ts_ms` → `data.ts_ms` →
+  `parseTs(ev.ts)`；实况锚点仅在事件被接受后单调推进，N-03），不随事件条数变化。
 - **轨迹详情**：动作行标落点 `#n (x, y)`，带 `moves` 动作可展开“本步骤原始采样”
-  逐点 `+t_ms (x, y)`；打开抽屉时在对应窗口叠加过去轨迹层（指针下层），关闭隐藏。
+  逐点 `+t_ms (x, y)`；打开抽屉时在对应窗口叠加**当前页面**的过去轨迹层与当前步
+  完整路径（按 owning observation 的 `app_state/url/title/viewport` 过滤，旧页面
+  步不叠到当前证据图，T-086 N-01；仅变化时重建，N-12），关闭隐藏。
 - **运行模式与断线**：`#runtime-label` 保持“实际模式：执行位置 · 模型”与
   `data-runtime`；runtime 存在但 `executor` 缺失/空 → “执行位置未记录”；云端
   `runtime.location` 优先；“DeepSeek + Jev”/“模型模式未记录”规则不变；回放标题只
   写一次“回放”，`#stream-chip` 用“已就绪/载入中…/正在重连…”。断线显示“正在重连 ·
   最后更新于 …”并保留最后可信画面。
-- **测试**：新增 `tests/web/test_live_v3.py`（15 项真实 Chrome/单测：色值对比与
+- **测试**：新增 `tests/web/test_live_v3.py`（16 项真实 Chrome/单测，T-086 另增 7 项：色值对比与
   三档箭头、姓名牌避让/数字签/窗头回退、短尾窗口/上限/消隐/不跨动作、单次命中环
   与减弱动效、焦点外扩/保持/定位角、6 秒时间线（实况/回放/缺时间/不随条数）、
   窗头来源/状态/判定控件、轨迹采样与过去轨迹、1440/1280/390 布局与一次换位、
@@ -285,3 +292,17 @@ TAPJURY_HEADLESS=1 uv run pytest tests/web -q                     # 全绿验收
   断线保留画面）；`tests/web/test_live_page.py` 仅按新设计更新措辞/几何断言
   （焦点框外扩 3px、排队“等待空位”、判定替代过程状态、390 三窗同屏与换位、
   静态 CSS 回退值与 `lj-ripple 320ms`），R1/R2/R9/R10/R11/B1/B4 语义未弱化。
+
+## T-086 增补（T-085 复审修复）
+
+- **B-01/N-03 毫秒时间线**：`eventTimeMs()` 优先 `ev.ts_ms` → `data.ts_ms` →
+  `parseTs(ev.ts)`；真实样例 seek 索引 51 锚点 `1797943142332`，N-03 step1-4、
+  N-01 step1、N-02 step1 分段误差 ≤0.5pp；实况 `lastDisplayedMs` 仅在接受/显示
+  后以 `Math.max` 推进，迟到/丢弃旧帧观察不回退；活动帧偏移与 hit 时间同走
+  毫秒；stub `make_event()` 支持/补齐 `ts_ms` 并兼容旧无 `ts_ms` 事件。
+- **N-01/N-02/N-05/N-06/N-11/N-12/N-13**：过去轨迹按当前页面过滤；数字签仅
+  idle 且可见时 `tabindex=0`；按钮 hover/pressed 使用 `--action-hover/-pressed`；
+  普通窗无浮动阴影，仅选中/聚焦 2px 深蓝外环；`view.crop` 标为未来契约暂未启用；
+  标签尺寸/避让、反馈区与过去轨迹按签名缓存；窗口换位用 CSS `order`/`data-slot`
+  不移动 DOM，进行中的涟漪/焦点动画不重启（R1）。测试见 `tests/web/test_live_v3.py`
+  与 `tests/web/test_live_page.py` 的 T-086 用例。
