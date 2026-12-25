@@ -1,51 +1,136 @@
-/* TapJury design tokens (T-011 brand spec) — shared by site, live and report pages.
-   Everything here is local: no external fonts, images or stylesheets. */
+/* TapJury design tokens — T-080 visual v3 (site, live and report share this file).
+   Everything here is local: no external fonts, images or stylesheets.
+
+   Compatibility: the interactive report page keeps its T-011 palette, spacing and
+   type scale through the `body.report-page` scope below, so shared tokens never
+   change report semantics, screenshots or layout. Site, docs, live and the model
+   settings panel inherit the v3 cold-white / ink-blue palette. */
 :root {
-  /* Canvas, paper and ink */
-  --canvas: #F8F8F4;
+  /* ------------------------------------------------------------------ */
+  /* T-080 v3 palette (§2.1)                                             */
+  /* ------------------------------------------------------------------ */
+  --canvas: #F7FAFF;
+  --surface: #FFFFFF;
+  --recess: #EDF3FF;
+  --ink: #121C38;
+  --secondary: #4C5A72;
+  --muted: #5A6980;
+  --hairline: #DAE2F0;
+  --boundary: #697996;
+  --action: #2045F5;
+  --action-hover: #1837D1;
+  --action-pressed: #142B9F;
+  --focus: #2045F5;
+  --selection: #DBE6FF;
+  --align: #DA466C;
+  --pass: #087452;
+  --fail: #B42344;
+  --blocked: #865000;
+  --not-run: #52627B;
+  --pass-bg: #E1F8EF;
+  --fail-bg: #FFEBF0;
+  --blocked-bg: #FFF2D6;
+  --not-run-bg: #EDF1F7;
+  --night: #101A32;
+  --night-text: #F7FAFF;
+  --night-dim: #B9C8E2;
+
+  /* Legacy aliases kept for report / docs / existing call sites. */
   --color-canvas: var(--canvas);
   --paper: #FFFFFF;
   --color-paper: var(--paper);
-  --text: #191B1E;
-  --ink: var(--text);
+  --text: var(--ink);
   --color-text: var(--text);
-  --text-secondary: #565C63;
+  --text-secondary: var(--secondary);
   --color-text-secondary: var(--text-secondary);
-  --divider: #D8DAD5;
+  --divider: var(--hairline);
   --color-divider: var(--divider);
-  --input-border: #747A78;
+  --input-border: var(--boundary);
   --color-input-border: var(--input-border);
 
-  /* Identity colors: --user-c1..c5 always pair with white text */
-  --user-c1: #2455C3;
-  --user-c2: #A33E08;
-  --user-c3: #7340AC;
-  --user-c4: #006B62;
-  --user-c5: #A42157;
-  --user-text: #FFFFFF;
+  /* Identity colors (shared contract with /live and /report).
+     --user-c1..c5 always pair with --user-c1-text..c5-text. */
+  --user-c1: #2651FA;
   --user-c1-text: #FFFFFF;
-  --user-c2-text: #FFFFFF;
-  --user-c3-text: #FFFFFF;
+  --user-c2: #FF6B3D;
+  --user-c2-text: #24120A;
+  --user-c3: #08C49B;
+  --user-c3-text: #06271F;
+  --user-c4: #7A48E5;
   --user-c4-text: #FFFFFF;
-  --user-c5-text: #FFFFFF;
+  --user-c5: #F25298;
+  --user-c5-text: #22091C;
+  --user-c1-line: #2045F5;
+  --user-c2-line: #BD3810;
+  --user-c3-line: #00725A;
+  --user-c4-line: #6537BF;
+  --user-c5-line: #9A2662;
+  --user-text: #FFFFFF;
 
   /* Result status accents (text and shape labels always accompany color) */
-  --status-pass: #166444;
-  --status-fail: #AC2929;
-  --status-blocked: #855300;
-  --status-not-run: #626871;
-  --pass: var(--status-pass);
-  --fail: var(--status-fail);
-  --blocked: var(--status-blocked);
-  --not-run: var(--status-not-run);
+  --status-pass: var(--pass);
+  --status-fail: var(--fail);
+  --status-blocked: var(--blocked);
+  --status-not-run: var(--not-run);
 
-  /* Typography — system Chinese sans with matching Latin, mono for machine ids */
+  /* ------------------------------------------------------------------ */
+  /* Typography (§2.2)                                                   */
+  /* ------------------------------------------------------------------ */
   --font-sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-ui: "SF Pro Display", "Segoe UI", "PingFang SC", "Noto Sans CJK SC",
+    "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
-  --font-size-hero: 52px;
-  --line-height-hero: 64px;
-  --font-weight-hero: 600;
+
+  /* Responsive display scale used by the v3 hero (1440 / 1280 / 390). */
+  --font-size-hero: 76px;
+  --line-height-hero: 84px;
+  --font-weight-hero: 750;
+  --type-display-size: 76px;
+  --type-display-line: 84px;
+  --type-display-weight: 750;
+  --type-display-tight-size: 68px;
+  --type-display-tight-line: 76px;
+  --type-display-compact-size: 54px;
+  --type-display-compact-line: 62px;
+  --type-display-mobile-size: 42px;
+  --type-display-mobile-line: 48px;
+  --type-display-small-size: 36px;
+  --type-display-small-line: 42px;
+  --type-title-size: 44px;
+  --type-title-line: 54px;
+  --type-title-weight: 700;
+  --type-title-tight-size: 40px;
+  --type-title-tight-line: 50px;
+  --type-title-mobile-size: 30px;
+  --type-title-mobile-line: 38px;
+  --type-lede-size: 19px;
+  --type-lede-line: 30px;
+  --type-lede-weight: 450;
+  --type-lede-tight-size: 18px;
+  --type-lede-tight-line: 28px;
+  --type-lede-mobile-size: 16px;
+  --type-lede-mobile-line: 24px;
+  --type-body-size: 16px;
+  --type-body-line: 26px;
+  --type-body-weight: 400;
+  --type-control-size: 15px;
+  --type-control-line: 22px;
+  --type-control-weight: 600;
+  --type-field-size: 16px;
+  --type-field-line: 24px;
+  --type-field-weight: 500;
+  --type-window-title-size: 14px;
+  --type-window-title-line: 20px;
+  --type-window-title-weight: 600;
+  --type-name-size: 13px;
+  --type-name-line: 18px;
+  --type-name-weight: 650;
+  --type-caption-size: 12px;
+  --type-caption-line: 18px;
+  --type-caption-weight: 500;
+
+  /* Legacy type tokens consumed by report.css / model-settings.css. */
   --font-size-page-title: 30px;
   --line-height-page-title: 40px;
   --font-size-section: 20px;
@@ -59,7 +144,10 @@
   --font-weight-regular: 400;
   --font-weight-semibold: 600;
 
-  /* 4px spacing scale */
+  /* ------------------------------------------------------------------ */
+  /* Spacing 4..128 (§2.2)                                               */
+  /* ------------------------------------------------------------------ */
+  --space-0: 0px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -69,8 +157,24 @@
   --space-8: 32px;
   --space-12: 48px;
   --space-16: 64px;
+  --space-24: 96px;
+  --space-32: 128px;
 
-  /* Shape and controls */
+  /* ------------------------------------------------------------------ */
+  /* Radii 16 / 11 / 9 / 7 / 2 and legacy control tokens                 */
+  /* ------------------------------------------------------------------ */
+  --radius-2: 2px;
+  --radius-7: 7px;
+  --radius-9: 9px;
+  --radius-11: 11px;
+  --radius-16: 16px;
+  --radius-form: var(--radius-16);
+  --radius-window: var(--radius-16);
+  --radius-window-mobile: 12px;
+  --radius-button: var(--radius-11);
+  --radius-button-secondary: var(--radius-9);
+  --radius-name: var(--radius-7);
+  --radius-name-corner: var(--radius-2);
   --radius: 8px;
   --radius-md: 8px;
   --border-width: 1px;
@@ -78,22 +182,103 @@
   --touch-target: 44px;
   --content-max: 1200px;
 
-  /* Focus: dark double ring with a paper halo */
-  --focus-ring: var(--text);
-  --focus-halo: var(--paper);
+  /* ------------------------------------------------------------------ */
+  /* Composition materials (§2.2)                                        */
+  /* ------------------------------------------------------------------ */
+  --window-edge: #D7E1F2;
+  --window-highlight: #FFFFFF;
+  --shadow-window: 0 2px 4px #132B5508, 0 12px 32px -12px #16345C26;
+  --shadow-window-drag: 0 22px 46px -14px #16345C38;
+  --shadow-form: 0 6px 20px -8px #2045F529;
+  --shadow-pointer: 0 2px 4px #121C3840;
+  --hero-glow-a: #D7E6FF;
+  --hero-glow-b: #E6F6F3;
+  --dot-color: rgba(71, 107, 155, 0.12);
+
+  /* Focus: white gap 2px + outer ring 3px (site); report keeps the dark ring. */
+  --focus-ring: var(--focus);
+  --focus-halo: var(--surface);
   --focus-width: 2px;
 
-  /* Motion (all decorative motion is removable with prefers-reduced-motion) */
-  --duration-pointer: 450ms;
-  --duration-ripple: 220ms;
-  --duration-fast: 120ms;
+  /* Motion easings (§3.2) and decorative durations. */
+  --ease-travel: cubic-bezier(.36, 0, .16, 1);
+  --ease-draw: cubic-bezier(.28, .06, .26, 1);
+  --ease-snap: cubic-bezier(.16, 1, .3, 1);
+  --ease-exit: cubic-bezier(.4, 0, 1, 1);
   --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --duration-pointer: 450ms;
+  --duration-ripple: 320ms;
+  --duration-fast: 120ms;
+  --duration-drag-settle: 180ms;
+  --duration-snap: 110ms;
+  --duration-align: 180ms;
+  --duration-align-fade: 100ms;
+  --duration-ring: 280ms;
+  --duration-tail: 140ms;
+  --duration-tail-fade: 120ms;
+}
+
+/* Report page keeps the T-011 palette, metrics and focus ring untouched so
+   the shared stylesheet never changes report semantics, screenshots or layout.
+   Identity colors (--user-c1..c5) stay shared across report, site and live. */
+body.report-page {
+  --canvas: #F8F8F4;
+  --surface: #FFFFFF;
+  --recess: #F8F8F4;
+  --ink: #191B1E;
+  --text: #191B1E;
+  --secondary: #565C63;
+  --text-secondary: #565C63;
+  --muted: #565C63;
+  --hairline: #D8DAD5;
+  --divider: #D8DAD5;
+  --boundary: #747A78;
+  --input-border: #747A78;
+  --action: #191B1E;
+  --action-hover: #2B2F36;
+  --action-pressed: #000000;
+  --focus: #191B1E;
+  --selection: #E8E8E4;
+  --align: #AC2929;
+  --pass: #166444;
+  --fail: #AC2929;
+  --blocked: #855300;
+  --not-run: #626871;
+  --pass-bg: #E1F8EF;
+  --fail-bg: #FFEBF0;
+  --blocked-bg: #FFF2D6;
+  --not-run-bg: #EDF1F7;
+  --status-pass: #166444;
+  --status-fail: #AC2929;
+  --status-blocked: #855300;
+  --status-not-run: #626871;
+  --focus-ring: #191B1E;
+  --focus-halo: #FFFFFF;
+  --font-size-hero: 52px;
+  --line-height-hero: 64px;
+  --font-weight-hero: 600;
+  --radius: 8px;
+  --radius-md: 8px;
+  --color-canvas: var(--canvas);
+  --color-paper: var(--paper);
+  --color-text: var(--text);
+  --color-text-secondary: var(--text-secondary);
+  --color-divider: var(--divider);
+  --color-input-border: var(--input-border);
+}
+
+@media (max-width: 1439px) {
+  :root {
+    --font-size-hero: 68px;
+    --line-height-hero: 76px;
+  }
 }
 
 @media (max-width: 767px) {
   :root {
-    --font-size-hero: 32px;
-    --line-height-hero: 42px;
+    --font-size-hero: 42px;
+    --line-height-hero: 48px;
+    --font-weight-hero: 700;
     --font-size-page-title: 24px;
     --line-height-page-title: 34px;
     --font-size-section: 18px;

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>TapJury · 看看 AI 用户在哪一步卡住。</title>
+  <title>TapJury · AI 用户会卡在哪一步？</title>
   <meta name="description" content="TapJury：粘贴你有权测试的网址，让 1–5 名 AI 用户各自打开独立浏览器试用，再从截图和回放里找出问题发生的那一步。">
   <link rel="icon" href="/assets/brand/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/tokens.css">
@@ -14,19 +14,18 @@
   <script src="/site/model-settings.js" defer></script>
   <script src="/site/site.js" defer></script>
 </head>
-<body class="site-page v2-page">
+<body class="site-page v2-page v3-page">
   <a class="skip-link" href="#url-input">跳到测试网址</a>
-  <header class="site-header v2-header">
-    <div class="v2-container header-inner">
+  <header class="site-header v3-header">
+    <div class="v3-container header-inner">
       <a class="brand-link" href="/" aria-label="TapJury 首页">
         <img src="/assets/brand/logo.svg" alt="TapJury" width="128" height="32">
       </a>
-      <nav id="site-nav" class="site-nav v2-nav" aria-label="主导航">
+      <nav id="site-nav" class="site-nav v3-nav" aria-label="主导航">
         <a href="#test">网页测试</a>
         <a href="/site/docs.html#app">App</a>
-        <a href="#skill">接入 Skill</a>
+        <a href="#skill">Skill</a>
         <a href="/site/docs.html">文档</a>
-        <a class="external-link" href="https://github.com/jerrystark7/TapJury" target="_blank" rel="noopener noreferrer" aria-label="TapJury GitHub 项目（外部站点）">GitHub <span aria-hidden="true">↗</span></a>
       </nav>
       <div class="header-tools">
         <button id="tj-model-settings-open" class="model-settings-button" type="button" aria-haspopup="dialog">模型设置 <span id="tj-model-settings-status" class="model-status" data-state="unconfigured">待配置</span></button>
@@ -37,176 +36,248 @@
   <div id="tj-model-settings-root"></div>
 
   <main id="main">
-    <section id="test" class="v2-stage hero-stage" aria-labelledby="hero-title">
-      <div class="v2-container">
+    <section id="test" class="hero-stage" aria-labelledby="hero-title">
+      <div class="v3-container hero-grid">
         <div class="hero-copy">
-          <h1 id="hero-title">看看 AI 用户在哪一步卡住。</h1>
-          <p class="hero-lede">
-            <span class="lede-desktop">让 AI 用户各自打开浏览器试用，再从截图里找出问题发生的那一步。</span>
-            <span class="lede-mobile">让 AI 用户各自试用，从截图里找出问题发生的那一步。</span>
-          </p>
+          <h1 id="hero-title">AI 用户会<br><span class="title-line">卡在<span class="title-accent">哪一步</span>？</span></h1>
+          <p class="hero-lede">输入网址，看他们一起试用。<br>点开问题，就能看到出错前后。</p>
+
+          <div class="hero-form-wrap">
+            <form id="url-form" class="url-form" novalidate>
+              <label class="url-label" for="url-input">测试网址</label>
+              <div class="url-bar">
+                <div class="url-field">
+                  <input id="url-input" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="粘贴你有权测试的网址" aria-describedby="url-help plan-count-line">
+                </div>
+                <div class="count-control">
+                  <label class="sr-only" for="user-count">人数</label>
+                  <select id="user-count" name="user_count">
+                    <option value="1">1 人</option>
+                    <option value="2">2 人</option>
+                    <option value="3" selected>3 人</option>
+                    <option value="4">4 人</option>
+                    <option value="5">5 人</option>
+                  </select>
+                </div>
+                <button id="start-button" class="primary-button" type="submit">开始测试</button>
+              </div>
+
+              <div class="aux-row">
+                <p id="plan-count-line" class="plan-count-line">计划让 3 名 AI 用户试用</p>
+                <span class="aux-sep" aria-hidden="true">·</span>
+                <span id="url-help" class="field-help aux-help">先看测试计划和预计用量</span>
+                <details id="options-panel" class="scope-panel">
+                  <summary>测试范围</summary>
+                  <div class="scope-grid">
+                    <div class="control-group">
+                      <label for="include-input">补充目标</label>
+                      <textarea id="include-input" name="include" rows="2" placeholder="例如：记录今天的安排，回来再查一遍"></textarea>
+                    </div>
+                    <div class="control-group">
+                      <label for="feature-input">补充功能</label>
+                      <textarea id="feature-input" name="feature" rows="2" placeholder="例如：新建笔记、切换笔记、重新打开"></textarea>
+                    </div>
+                    <div class="control-group">
+                      <label for="exclude-input">排除区域</label>
+                      <textarea id="exclude-input" name="exclude" rows="2" placeholder="例如：账号设置、分享和结算"></textarea>
+                    </div>
+                    <div class="license-note">
+                      <strong>许可说明</strong>
+                      <p>仅测试你有权访问的页面与测试账号，默认使用合成测试资料；禁止真实支付、外部发信、未授权删除或发布。排除项优先于目标；冲突时会列出无法执行的部分，不静默扩大范围。</p>
+                    </div>
+                  </div>
+                </details>
+                <button id="replay-button" class="replay-entry" type="button">看真实回放</button>
+                <span id="replay-status" class="field-help replay-status" role="status" aria-live="polite"></span>
+              </div>
+            </form>
+
+            <p id="model-settings-note" class="model-settings-note" role="status" aria-live="polite" hidden></p>
+
+            <div id="connection-panel" class="connection-panel" hidden>
+              <strong>本机执行器未连接</strong>
+              <p>远端页面不能直接访问访客本机。请在本机启动 TapJury 后重试；已填写的网址与范围会保留。</p>
+              <pre class="command-block"><code>uv run tapjury serve</code></pre>
+              <button id="retry-health-button" class="secondary-button" type="button">重新检查连接</button>
+            </div>
+            <p id="analyze-status" class="status-line" role="status" aria-live="polite"></p>
+            <div id="analyze-error" class="error-box" role="alert" hidden></div>
+          </div>
         </div>
 
-        <div class="hero-form-wrap">
-          <form id="url-form" class="url-form" novalidate>
-            <div class="url-bar">
-              <div class="url-field">
-                <label class="url-label" for="url-input">测试网址</label>
-                <input id="url-input" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="粘贴你有权测试的网址" aria-describedby="url-help plan-count-line">
+        <div class="hero-demo-col">
+          <div id="hero-demo" class="hero-demo" data-sample-source="samples/replay-demo" data-demo-state="running">
+            <div class="stage-bar" id="sample-bar">
+              <div class="stage-bar-main">
+                <button id="demo-stage-status" class="stage-status" type="button" aria-label="设计演示，点击跳过搭建">
+                  <span id="demo-mode-badge" class="mode-badge" data-mode="demo">设计演示</span><span class="stage-hint"> · 跳过搭建</span>
+                </button>
+                <span id="sample-title" class="sample-title" hidden>样例回放 · 3 人 · 本地笔记</span>
+                <span id="sample-quality-badge" class="quality-badge" hidden>步骤快照</span>
+                <span id="sample-loading" class="field-help sample-loading" role="status">正在载入样例</span>
+                <span id="sample-error" class="sample-error" role="status" hidden><button id="sample-retry" class="text-button inline-retry" type="button">样例暂不可用 · 重试</button></span>
               </div>
-              <div class="count-control">
-                <label class="sr-only" for="user-count">人数</label>
-                <select id="user-count" name="user_count">
-                  <option value="1">1 人</option>
-                  <option value="2">2 人</option>
-                  <option value="3" selected>3 人</option>
-                  <option value="4">4 人</option>
-                  <option value="5">5 人</option>
-                </select>
+              <div class="stage-bar-right">
+                <span class="sample-count-pill">3 人样例</span>
+                <a id="sample-full-replay-link" class="stage-link" href="/live/r-20261222T123852Z-b13f?replay=1">完整回放</a>
               </div>
-              <button id="start-button" class="primary-button" type="submit">开始测试</button>
             </div>
 
-            <div class="aux-row">
-              <p id="plan-count-line" class="plan-count-line">计划让 3 名 AI 用户试用</p>
-              <span class="aux-sep" aria-hidden="true">·</span>
-              <span id="url-help" class="field-help aux-help">先看测试计划和预计用量</span>
-              <details id="options-panel" class="scope-panel">
-                <summary>测试范围</summary>
-                <div class="scope-grid">
-                  <div class="control-group">
-                    <label for="include-input">补充目标</label>
-                    <textarea id="include-input" name="include" rows="2" placeholder="例如：记录今天的安排，回来再查一遍"></textarea>
+            <div class="sample-windows" id="sample-windows" aria-label="样例回放三窗">
+              <article class="sample-window head-ready" data-case-id="N-01" data-slot="1" data-user="c1" data-built="false" data-mobile-active="false" data-task="新建笔记" aria-label="01 小禾 新手：新建笔记">
+                <header class="window-head">
+                  <span class="window-who">
+                    <span class="window-id">01</span>
+                    <span class="window-arrow" aria-hidden="true">↖</span>
+                    <span class="window-name">小禾</span>
+                    <span class="window-task" data-task-text="N-01">新建笔记</span>
+                  </span>
+                  <span class="window-step" data-step-text="N-01"></span>
+                </header>
+                <div class="sample-frame">
+                  <div class="sketch sketch-notes sketch-n01" aria-hidden="true">
+                    <div class="sketch-bar"><span class="sketch-brand">本地笔记</span><span class="sketch-dot"></span></div>
+                    <div class="sketch-cols">
+                      <div class="sketch-side">
+                        <span class="sketch-search"></span>
+                        <span class="sketch-newbtn">新建笔记</span>
+                        <span class="sketch-item is-active"><b>出门清单</b><i>带钥匙、雨伞和水杯</i></span>
+                      </div>
+                      <div class="sketch-main">
+                        <span class="sketch-label">标题</span>
+                        <span class="sketch-title">出门清单</span>
+                        <span class="sketch-label">正文</span>
+                        <span class="sketch-body-text">带钥匙、雨伞和水杯</span>
+                        <span class="sketch-line w72"></span>
+                        <span class="sketch-line w84"></span>
+                        <span class="sketch-lines-rest"></span>
+                      </div>
+                    </div>
                   </div>
-                  <div class="control-group">
-                    <label for="feature-input">补充功能</label>
-                    <textarea id="feature-input" name="feature" rows="2" placeholder="例如：新建笔记、切换笔记、重新打开"></textarea>
+                  <div class="frame-canvas">
+                    <img data-sample-img="N-01" alt="样例回放：01 小禾 新手新建笔记《出门清单》" width="1280" height="800">
+                    <div class="sample-pointer" data-landing="N-01" hidden></div>
                   </div>
-                  <div class="control-group">
-                    <label for="exclude-input">排除区域</label>
-                    <textarea id="exclude-input" name="exclude" rows="2" placeholder="例如：账号设置、分享和结算"></textarea>
+                  <a class="frame-full-link" data-full-link="N-01" href="/live/r-20261222T123852Z-b13f?replay=1" target="_blank" rel="noopener noreferrer">局部 · 查看全图</a>
+                  <button class="window-expand" type="button" data-expand="N-01" aria-label="放大 01 小禾 的窗口">展开</button>
+                </div>
+              </article>
+
+              <article class="sample-window head-ready" data-case-id="N-02" data-slot="2" data-user="c2" data-built="false" data-mobile-active="false" data-task="连续编辑" aria-label="02 阿迅 高频用户：连续编辑">
+                <header class="window-head">
+                  <span class="window-who">
+                    <span class="window-id">02</span>
+                    <span class="window-arrow" aria-hidden="true">↖</span>
+                    <span class="window-name">阿迅</span>
+                    <span class="window-task" data-task-text="N-02">连续编辑</span>
+                  </span>
+                  <span class="window-step" data-step-text="N-02"></span>
+                </header>
+                <div class="sample-frame">
+                  <div class="sketch sketch-notes sketch-n02" aria-hidden="true">
+                    <div class="sketch-bar"><span class="sketch-brand">本地笔记</span><span class="sketch-dot"></span></div>
+                    <div class="sketch-cols">
+                      <div class="sketch-side">
+                        <span class="sketch-search"></span>
+                        <span class="sketch-newbtn">新建笔记</span>
+                        <span class="sketch-item"><b>行程</b><i>周六去灵隐</i></span>
+                        <span class="sketch-item"><b>读书会</b><i>周六在东门集合</i></span>
+                      </div>
+                      <div class="sketch-main">
+                        <span class="sketch-label">标题</span>
+                        <span class="sketch-title">行程</span>
+                        <span class="sketch-label">正文</span>
+                        <span class="sketch-body-text">周六去西湖，周日回</span>
+                        <span class="sketch-line w80"></span>
+                        <span class="sketch-line w66 is-edited"></span>
+                        <span class="sketch-lines-rest"></span>
+                      </div>
+                    </div>
                   </div>
-                  <div class="license-note">
-                    <strong>许可说明</strong>
-                    <p>仅测试你有权访问的页面与测试账号，默认使用合成测试资料；禁止真实支付、外部发信、未授权删除或发布。排除项优先于目标；冲突时会列出无法执行的部分，不静默扩大范围。</p>
+                  <div class="frame-canvas">
+                    <img data-sample-img="N-02" alt="样例回放：02 阿迅 高频用户连续编辑《行程》" width="1280" height="800">
+                    <div class="sample-pointer" data-landing="N-02" hidden></div>
                   </div>
+                  <a class="frame-full-link" data-full-link="N-02" href="/live/r-20261222T123852Z-b13f?replay=1" target="_blank" rel="noopener noreferrer">局部 · 查看全图</a>
+                  <button class="window-expand" type="button" data-expand="N-02" aria-label="放大 02 阿迅 的窗口">展开</button>
+                </div>
+              </article>
+
+              <article class="sample-window head-ready" data-case-id="N-03" data-slot="3" data-user="c3" data-built="false" data-mobile-active="true" data-task="保存后重开" aria-label="03 小岚 回访者：保存后重开">
+                <header class="window-head">
+                  <span class="window-who">
+                    <span class="window-id">03</span>
+                    <span class="window-arrow" aria-hidden="true">↖</span>
+                    <span class="window-name">小岚</span>
+                    <span class="window-task" data-task-text="N-03">保存后重开</span>
+                  </span>
+                  <span class="window-step" data-step-text="N-03"></span>
+                </header>
+                <div class="sample-frame">
+                  <div class="sketch sketch-notes sketch-n03" aria-hidden="true">
+                    <div class="sketch-bar"><span class="sketch-brand">本地笔记</span><span class="sketch-dot"></span></div>
+                    <div class="sketch-cols">
+                      <div class="sketch-side">
+                        <span class="sketch-search"></span>
+                        <span class="sketch-newbtn">新建笔记</span>
+                        <span class="sketch-item is-active"><b>读书会</b><i>周六在北门集合</i></span>
+                      </div>
+                      <div class="sketch-main">
+                        <span class="sketch-label">标题</span>
+                        <span class="sketch-title">读书会</span>
+                        <span class="sketch-label">正文</span>
+                        <span class="sketch-body-text">周六在北门集合</span>
+                        <span class="sketch-lines-rest tall"></span>
+                        <span class="sketch-actions"><span class="sketch-save">保存</span><span class="sketch-saved">已保存</span></span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="frame-canvas">
+                    <img data-sample-img="N-03" alt="样例回放：03 小岚 回访者保存后关闭并重开《读书会》" width="1280" height="800">
+                    <div class="sample-pointer" data-landing="N-03" hidden></div>
+                  </div>
+                  <a class="frame-full-link" data-full-link="N-03" href="/live/r-20261222T123852Z-b13f?replay=1" target="_blank" rel="noopener noreferrer">局部 · 查看全图</a>
+                  <button class="window-expand" type="button" data-expand="N-03" aria-label="放大 03 小岚 的窗口">展开</button>
+                </div>
+              </article>
+            </div>
+
+            <div class="mobile-thumbs" id="mobile-thumbs" hidden aria-hidden="true">
+              <button class="mobile-thumb" type="button" role="tab" data-thumb-slot="1" data-case-id="N-01" aria-selected="false">
+                <img data-thumb-img="N-01" alt="" width="56" height="35">
+                <span class="thumb-text"><strong>01 小禾</strong><span class="thumb-viewing">正在查看</span></span>
+              </button>
+              <button class="mobile-thumb" type="button" role="tab" data-thumb-slot="2" data-case-id="N-02" aria-selected="false">
+                <img data-thumb-img="N-02" alt="" width="56" height="35">
+                <span class="thumb-text"><strong>02 阿迅</strong><span class="thumb-viewing">正在查看</span></span>
+              </button>
+              <button class="mobile-thumb" type="button" role="tab" data-thumb-slot="3" data-case-id="N-03" aria-selected="true">
+                <img data-thumb-img="N-03" alt="" width="56" height="35">
+                <span class="thumb-text"><strong>03 小岚</strong><span class="thumb-viewing">正在查看</span></span>
+              </button>
+            </div>
+
+            <div class="play-bar" id="play-bar" role="group" aria-label="演示与样例播放控制">
+              <button id="demo-skip" class="primary-button play-primary" type="button">跳过搭建</button>
+              <button id="sample-toggle" class="primary-button play-primary" type="button" hidden>暂停</button>
+              <div class="scrub-wrap">
+                <label class="sr-only" for="sample-scrub">样例时间线</label>
+                <input id="sample-scrub" class="sample-scrub" type="range" min="0" max="1000" value="0" step="1" hidden>
+              </div>
+              <button id="sample-speed" class="text-button speed-button" type="button" hidden>1×</button>
+              <details id="demo-more" class="more-menu">
+                <summary class="text-button more-summary">更多</summary>
+                <div class="more-list">
+                  <button id="sample-replay" class="text-button" type="button">重看样例</button>
+                  <button id="demo-replay" class="text-button" type="button">重播搭建</button>
+                  <button id="sample-speed-mobile" class="text-button more-speed" type="button" hidden>倍速 1×</button>
+                  <a id="sample-full-image-link" class="text-button more-link" href="/live/r-20261222T123852Z-b13f?replay=1" target="_blank" rel="noopener noreferrer" hidden>看全图</a>
                 </div>
               </details>
-              <button id="replay-button" class="replay-entry" type="button">▷ 看真实回放</button>
-              <span id="replay-status" class="field-help replay-status" role="status" aria-live="polite"></span>
             </div>
-          </form>
 
-          <p id="model-settings-note" class="model-settings-note" role="status" aria-live="polite" hidden></p>
-
-          <div id="connection-panel" class="connection-panel" hidden>
-            <strong>本机执行器未连接</strong>
-            <p>远端页面不能直接访问访客本机。请在本机启动 TapJury 后重试；已填写的网址与范围会保留。</p>
-            <pre class="command-block"><code>uv run tapjury serve</code></pre>
-            <button id="retry-health-button" class="secondary-button" type="button">重新检查连接</button>
+            <p class="sample-caption"><span class="caption-text">保存后，为什么北门变成了东门？</span> <a href="#evidence-north">看证据</a></p>
           </div>
-          <p id="analyze-status" class="status-line" role="status" aria-live="polite"></p>
-          <div id="analyze-error" class="error-box" role="alert" hidden></div>
-        </div>
-      </div>
-
-      <div class="v2-container">
-        <div id="hero-demo" class="hero-demo" data-sample-source="samples/replay-demo" data-demo-state="running">
-          <div class="sample-bar" id="sample-bar">
-            <div class="sample-bar-main">
-              <span id="demo-mode-badge" class="mode-badge" data-mode="demo">设计演示</span>
-              <span id="sample-title" class="sample-title" hidden>样例回放 · 本地笔记 · 3 个独立浏览器</span>
-              <span id="sample-quality-badge" class="quality-badge" hidden>步骤快照</span>
-              <span id="sample-loading" class="field-help sample-loading" role="status">正在读取样例</span>
-              <span id="sample-error" class="sample-error" role="status" hidden><button id="sample-retry" class="text-button inline-retry" type="button">样例暂不可用 · 重试</button></span>
-            </div>
-            <div class="demo-controls" role="group" aria-label="设计演示 · 跳过 / 重播搭建 / 重看样例">
-              <button id="demo-skip" class="text-button" type="button">跳过</button>
-              <button id="demo-replay" class="text-button" type="button">重播搭建</button>
-              <button id="sample-replay" class="text-button" type="button">重看样例</button>
-              <button id="sample-toggle" class="text-button" type="button" hidden>暂停</button>
-              <label class="sr-only" for="sample-scrub">样例时间线</label>
-              <input id="sample-scrub" class="sample-scrub" type="range" min="0" max="1000" value="0" step="1" hidden>
-              <button id="sample-speed" class="text-button" type="button" hidden>1×</button>
-              <a id="sample-full-replay-link" class="text-button sample-full-link" href="/live/r-20261222T123852Z-b13f?replay=1">查看完整回放</a>
-            </div>
-          </div>
-
-          <div class="sample-windows" id="sample-windows" aria-label="样例回放三窗">
-            <article class="sample-window" data-case-id="N-01" data-slot="1" data-user="c1" data-built="false" data-mobile-active="false" aria-label="01 Mia 新手：创建中文笔记">
-              <header class="window-head">
-                <span class="window-id">01</span>
-                <span class="window-name">Mia · 新手</span>
-              </header>
-              <div class="sample-frame">
-                <div class="frame-placeholder">已预留窗口</div>
-                <div class="frame-canvas">
-                  <img data-sample-img="N-01" alt="样例回放：01 Mia 新手创建中文笔记《出门清单》" width="1280" height="800">
-                  <div class="sample-pointer" data-landing="N-01" hidden></div>
-                </div>
-                <a class="frame-full-link" data-full-link="N-01" href="/live/r-20261222T123852Z-b13f?replay=1" target="_blank" rel="noopener noreferrer">局部 · 查看全图</a>
-              </div>
-              <footer class="window-action">
-                <span class="window-action-text" data-action-text="N-01">创建中文笔记</span>
-                <span class="window-step" data-step-text="N-01">步骤快照</span>
-              </footer>
-            </article>
-
-            <article class="sample-window" data-case-id="N-02" data-slot="2" data-user="c2" data-built="false" data-mobile-active="false" aria-label="02 Kai 高频用户：连改两处，切走再回来">
-              <header class="window-head">
-                <span class="window-id">02</span>
-                <span class="window-name">Kai · 高频用户</span>
-              </header>
-              <div class="sample-frame">
-                <div class="frame-placeholder">已预留窗口</div>
-                <div class="frame-canvas">
-                  <img data-sample-img="N-02" alt="样例回放：02 Kai 高频用户连改两处，切走再回来" width="1280" height="800">
-                  <div class="sample-pointer" data-landing="N-02" hidden></div>
-                </div>
-                <a class="frame-full-link" data-full-link="N-02" href="/live/r-20261222T123852Z-b13f?replay=1" target="_blank" rel="noopener noreferrer">局部 · 查看全图</a>
-              </div>
-              <footer class="window-action">
-                <span class="window-action-text" data-action-text="N-02">连改两处，切走再回来</span>
-                <span class="window-step" data-step-text="N-02">步骤快照</span>
-              </footer>
-            </article>
-
-            <article class="sample-window" data-case-id="N-03" data-slot="3" data-user="c3" data-built="false" data-mobile-active="true" aria-label="03 Lin 回访者：保存后关闭并重开">
-              <header class="window-head">
-                <span class="window-id">03</span>
-                <span class="window-name">Lin · 回访者</span>
-              </header>
-              <div class="sample-frame">
-                <div class="frame-placeholder">已预留窗口</div>
-                <div class="frame-canvas">
-                  <img data-sample-img="N-03" alt="样例回放：03 Lin 回访者保存后关闭并重开《读书会》" width="1280" height="800">
-                  <div class="sample-pointer" data-landing="N-03" hidden></div>
-                </div>
-                <a class="frame-full-link" data-full-link="N-03" href="/live/r-20261222T123852Z-b13f?replay=1" target="_blank" rel="noopener noreferrer">局部 · 查看全图</a>
-              </div>
-              <footer class="window-action">
-                <span class="window-action-text" data-action-text="N-03">保存后关闭并重开</span>
-                <span class="window-step" data-step-text="N-03">步骤快照</span>
-              </footer>
-            </article>
-          </div>
-
-          <div class="mobile-thumbs" id="mobile-thumbs" role="tablist" aria-label="切换样例窗口">
-            <button class="mobile-thumb" type="button" role="tab" data-thumb-slot="1" data-case-id="N-01" aria-selected="false">
-              <img data-thumb-img="N-01" alt="" width="56" height="35">
-              <span class="thumb-text"><strong>01 Mia</strong><span class="thumb-viewing">正在查看</span></span>
-            </button>
-            <button class="mobile-thumb" type="button" role="tab" data-thumb-slot="2" data-case-id="N-02" aria-selected="false">
-              <img data-thumb-img="N-02" alt="" width="56" height="35">
-              <span class="thumb-text"><strong>02 Kai</strong><span class="thumb-viewing">正在查看</span></span>
-            </button>
-            <button class="mobile-thumb" type="button" role="tab" data-thumb-slot="3" data-case-id="N-03" aria-selected="true">
-              <img data-thumb-img="N-03" alt="" width="56" height="35">
-              <span class="thumb-text"><strong>03 Lin</strong><span class="thumb-viewing">正在查看</span></span>
-            </button>
-          </div>
-
-          <p class="sample-caption">明明显示“已保存”，重开后集合地点怎么变了？ <a href="#evidence-north">看两张截图 ↓</a></p>
         </div>
       </div>
 
@@ -288,21 +359,30 @@
     </section>
 
     <section id="evidence-north" class="scroll-section evidence-section" data-scroll-section="evidence" data-state="idle" data-play-count="0" aria-labelledby="evidence-title">
-      <div class="v2-container">
-        <h2 id="evidence-title">刚保存的是北门，怎么又变成东门？</h2>
-        <p class="section-lede">同一次会话、同一份《读书会》笔记：保存后显示“周六在北门集合”，重开后正文回到“周六在东门集合”。两张图都来自固定样例 <code>samples/replay-demo</code>。</p>
+      <div class="v3-container section-inner">
+        <div class="section-head">
+          <p class="eyebrow">证据讲解 · 保存前后</p>
+          <h2 id="evidence-title">保存时是北门，重开后成了东门。</h2>
+          <p class="section-lede">同一次会话、同一份《读书会》笔记。两张图都来自固定样例 <code>samples/replay-demo</code>；标注只叠在外层框注，不改动原图。</p>
+        </div>
+        <ol class="evidence-timeline" aria-label="样例笔记时间线">
+          <li class="tl-step tl-save"><span class="tl-time">+15s</span><strong>第 7 步</strong><span>保存</span><i>E09</i></li>
+          <li class="tl-step tl-close"><span class="tl-time">+16s</span><strong>第 8 步</strong><span>关闭</span><i>刻度</i></li>
+          <li class="tl-step tl-reopen"><span class="tl-time">+17s</span><strong>第 9 步</strong><span>重开</span><i>E10</i></li>
+        </ol>
         <div class="evidence-toolbar">
           <button id="evidence-annotations-toggle" class="text-button" type="button" aria-pressed="false">隐藏标注</button>
-          <span class="field-help">原图 1280 × 800；标注只在图外叠层，可隐藏，不改动原图。</span>
+          <span class="field-help">原图 1280 × 800；示意光标只接触外框、证据签与说明，不在原图内模拟测试。</span>
         </div>
         <div class="evidence-compare" id="evidence-compare">
-          <figure class="evidence-figure">
+          <figure class="evidence-figure" data-evidence-side="save">
+            <span class="evidence-sign" data-evidence-sign="E09"><b>E09</b> · 第 7 步 · +15 秒</span>
             <div class="evidence-crop">
               <div class="evidence-canvas">
                 <img data-evidence-img="samples/replay-demo/evidence/N-03/step-0007.png" data-evidence-case="N-03" alt="保存后的《读书会》笔记（E09 · 第 7 步 · +15 秒）：正文为周六在北门集合，同帧界面显示已保存" width="1280" height="800">
                 <div class="diff-annotation" aria-hidden="true">
-                  <span class="diff-ring" style="left:39.7%;top:26%"></span>
-                  <span class="diff-tag" style="left:33.2%;top:18.5%">北门</span>
+                  <span class="diff-ring" style="left:39.8%;top:27.2%"></span>
+                  <span class="diff-tag" style="left:45.4%;top:26.2%">北门</span>
                 </div>
               </div>
             </div>
@@ -320,13 +400,18 @@
               <a data-evidence-original="samples/replay-demo/evidence/N-03/step-0007.png" href="#" target="_blank" rel="noopener noreferrer">查看原图</a>
             </figcaption>
           </figure>
-          <figure class="evidence-figure">
+          <div class="evidence-close-mark" data-close-mark aria-hidden="true">
+            <span class="close-line"></span>
+            <span class="close-label">第 8 步 · +16 秒 · 关闭</span>
+          </div>
+          <figure class="evidence-figure" data-evidence-side="reopen">
+            <span class="evidence-sign" data-evidence-sign="E10"><b>E10</b> · 第 9 步 · +17 秒</span>
             <div class="evidence-crop">
               <div class="evidence-canvas">
                 <img data-evidence-img="samples/replay-demo/evidence/N-03/step-0009.png" data-evidence-case="N-03" alt="重新打开同一《读书会》笔记（E10 · 第 9 步 · +17 秒）：正文回到周六在东门集合" width="1280" height="800">
                 <div class="diff-annotation" aria-hidden="true">
-                  <span class="diff-ring" style="left:39.7%;top:26%"></span>
-                  <span class="diff-tag" style="left:33.2%;top:18.5%">东门</span>
+                  <span class="diff-ring" style="left:39.8%;top:27.2%"></span>
+                  <span class="diff-tag" style="left:45.4%;top:26.2%">东门</span>
                 </div>
               </div>
             </div>
@@ -342,111 +427,159 @@
     </section>
 
     <section id="fix-first" class="scroll-section fix-section" data-scroll-section="fix" data-state="idle" data-play-count="0" aria-labelledby="fix-title">
-      <div class="v2-container">
-        <h2 id="fix-title">先修会丢数据的这一步。</h2>
-        <p class="section-lede">证据签落入问题清单第一行。示例只展示事实与复测方法，不会替你勾选“已处理”。</p>
-        <div class="fix-flow">
-          <article class="issue-row" id="p0-row" data-issue-id="I-01" data-priority="P0">
-            <div class="evidence-tag" id="evidence-tag" aria-label="证据签：N-03 保存后与重开后两张缩图">
-              <span class="evidence-tag-thumbs">
-                <img data-evidence-thumb="samples/replay-demo/evidence/N-03/step-0007.png" data-evidence-case="N-03" alt="证据缩图：E09 第 7 步 保存后" width="48" height="30">
-                <img data-evidence-thumb="samples/replay-demo/evidence/N-03/step-0009.png" data-evidence-case="N-03" alt="证据缩图：E10 第 9 步 重开后" width="48" height="30">
-              </span>
-              <span class="evidence-tag-label">证据签 · N-03</span>
-            </div>
-            <div class="issue-row-head">
-              <span class="priority-badge">P0</span>
-              <span class="issue-title">保存成功后重开，修改丢失</span>
-              <span class="issue-impact">影响 1 人</span>
-              <button id="issue-toggle" class="text-button issue-toggle" type="button" aria-expanded="false" aria-controls="issue-detail">展开</button>
-            </div>
-            <div id="issue-detail" class="issue-detail" hidden>
-              <dl>
-                <div><dt>预期</dt><dd>保存“周六在北门集合”并显示“已保存”后，真实关闭并重新打开应用，《读书会》正文仍应显示“周六在北门集合”。</dd></div>
-                <div><dt>实际</dt><dd>保存后界面显示“周六在北门集合”和“已保存”，真实关闭并重新打开应用后《读书会》正文回退显示“周六在东门集合”，重试一次结果相同。</dd></div>
-                <div><dt>复现</dt><dd>打开《读书会》（第 0 步，+04 秒，正文为“周六在东门集合”，见 E08），把正文改为“周六在北门集合”并点击保存（第 7 步，+15 秒，界面显示“已保存”，见 E09）；第 8 步（+16 秒）关闭应用，第 9 步（+17 秒）重新打开（见 E10），正文仍回到“周六在东门集合”。</dd></div>
-                <div><dt>建议</dt><dd>修复笔记持久化逻辑，确保保存成功后的正文在关闭并重开应用后仍读回最新内容“周六在北门集合”。</dd></div>
-                <div>
-                  <dt>原证据</dt>
-                  <dd class="issue-evidence-links">
-                    <span class="evidence-pair"><span>E09 · 第 7 步 · +15 秒 · <code>evidence/N-03/step-0007.png</code>（保存后）</span><a data-evidence-original="samples/replay-demo/evidence/N-03/step-0007.png" href="#" target="_blank" rel="noopener noreferrer">查看原图</a></span>
-                    <span class="evidence-pair"><span>E10 · 第 9 步 · +17 秒 · <code>evidence/N-03/step-0009.png</code>（重开后）</span><a data-evidence-original="samples/replay-demo/evidence/N-03/step-0009.png" href="#" target="_blank" rel="noopener noreferrer">查看原图</a></span>
-                  </dd>
+      <div class="v3-container">
+        <div class="fix-panel">
+          <div class="section-head">
+            <p class="eyebrow">问题与复测</p>
+            <h2 id="fix-title">先修这一次内容回退。</h2>
+            <p class="section-lede">浅蓝底上只展开一条 P0 问题。左列是预期、实际与影响，右列是步骤、原证据与单项复测方法；示例不会替你勾选“已处理”，也不会发起复测。</p>
+          </div>
+          <div class="fix-flow">
+            <article class="issue-row" id="p0-row" data-issue-id="I-01" data-priority="P0">
+              <div class="evidence-tag" id="evidence-tag" aria-label="证据签：N-03 保存后与重开后两张缩图">
+                <span class="evidence-tag-thumbs">
+                  <img data-evidence-thumb="samples/replay-demo/evidence/N-03/step-0007.png" data-evidence-case="N-03" alt="证据缩图：E09 第 7 步 保存后" width="48" height="30">
+                  <img data-evidence-thumb="samples/replay-demo/evidence/N-03/step-0009.png" data-evidence-case="N-03" alt="证据缩图：E10 第 9 步 重开后" width="48" height="30">
+                </span>
+                <span class="evidence-tag-label">证据签 · N-03</span>
+                <span class="fix-tag" data-fix-tag="E09">E09</span>
+                <span class="fix-tag" data-fix-tag="E10">E10</span>
+              </div>
+              <div class="issue-row-head">
+                <span class="priority-badge">P0</span>
+                <span class="issue-title">保存成功后重开，修改丢失</span>
+                <span class="issue-impact">影响 1 人</span>
+                <button id="issue-toggle" class="text-button issue-toggle" type="button" aria-expanded="true" aria-controls="issue-detail">收起</button>
+              </div>
+              <div id="issue-detail" class="issue-detail">
+                <div class="issue-cols">
+                  <div class="issue-col">
+                    <dl>
+                      <div><dt>预期</dt><dd>保存“周六在北门集合”并显示“已保存”后，真实关闭并重新打开应用，《读书会》正文仍应显示“周六在北门集合”。</dd></div>
+                      <div><dt>实际</dt><dd>保存后界面显示“周六在北门集合”和“已保存”，真实关闭并重新打开应用后《读书会》正文回退显示“周六在东门集合”，重试一次结果相同。</dd></div>
+                      <div><dt>影响</dt><dd>影响 1 人：小岚（回访者）重开后读不到自己保存的正文。</dd></div>
+                    </dl>
+                    <label class="handle-demo">
+                      <input id="example-handle-checkbox" type="checkbox" disabled>
+                      已处理（示例只读，不代勾选）
+                    </label>
+                  </div>
+                  <div class="issue-col">
+                    <div class="repro-block">
+                      <span class="repro-title">复现步骤</span>
+                      <ol class="repro-steps">
+                        <li data-repro-step="1"><strong>第 0 步 · +04 秒</strong><span>打开《读书会》，正文为“周六在东门集合”（见 E08）。</span></li>
+                        <li data-repro-step="2"><strong>第 7 步 · +15 秒</strong><span>把正文改为“周六在北门集合”并点击保存，界面显示“已保存”（见 E09）。</span></li>
+                        <li data-repro-step="3"><strong>第 8 步 · +16 秒</strong><span>关闭应用。</span></li>
+                        <li data-repro-step="4"><strong>第 9 步 · +17 秒</strong><span>重新打开应用（见 E10），正文回到“周六在东门集合”。</span></li>
+                      </ol>
+                      <p class="repro-flow" aria-label="保存到关闭再到重开"><span>保存</span><i aria-hidden="true"> → </i><span>关闭</span><i aria-hidden="true"> → </i><span>重开</span></p>
+                    </div>
+                    <dl class="issue-extra">
+                      <div><dt>复现</dt><dd>打开《读书会》（第 0 步，+04 秒，正文为“周六在东门集合”，见 E08），把正文改为“周六在北门集合”并点击保存（第 7 步，+15 秒，界面显示“已保存”，见 E09）；第 8 步（+16 秒）关闭应用，第 9 步（+17 秒）重新打开（见 E10），正文仍回到“周六在东门集合”。</dd></div>
+                      <div><dt>建议</dt><dd>修复笔记持久化逻辑，确保保存成功后的正文在关闭并重开应用后仍读回最新内容“周六在北门集合”。</dd></div>
+                      <div>
+                        <dt>原证据</dt>
+                        <dd class="issue-evidence-links">
+                          <span class="evidence-pair"><span>E09 · 第 7 步 · +15 秒 · <code>evidence/N-03/step-0007.png</code>（保存后）</span><a data-evidence-original="samples/replay-demo/evidence/N-03/step-0007.png" href="#" target="_blank" rel="noopener noreferrer">查看原图</a></span>
+                          <span class="evidence-pair"><span>E10 · 第 9 步 · +17 秒 · <code>evidence/N-03/step-0009.png</code>（重开后）</span><a data-evidence-original="samples/replay-demo/evidence/N-03/step-0009.png" href="#" target="_blank" rel="noopener noreferrer">查看原图</a></span>
+                        </dd>
+                      </div>
+                    </dl>
+                    <div class="retest-cue" data-retest-cue>
+                      <strong>再试这一项</strong>
+                      <span>沿用相同 case_id、原用户角色与等价起始资料，只更换目标版本；不代勾选、不自动发起复测。</span>
+                    </div>
+                    <details id="retest-method" class="retest-method">
+                      <summary>查看复测方法</summary>
+                      <p>沿用相同 case_id、原用户角色与等价起始资料，只更换目标版本后复测；复测时重新给出原自然目标，不向操作者发送旧画面或缺陷答案。</p>
+                    </details>
+                  </div>
                 </div>
-              </dl>
-              <label class="handle-demo">
-                <input id="example-handle-checkbox" type="checkbox" disabled>
-                已处理（示例只读，不代勾选）
-              </label>
-              <details id="retest-method" class="retest-method">
-                <summary>查看复测方法</summary>
-                <p>沿用相同 case_id、原用户角色与等价起始资料，只更换目标版本后复测；复测时重新给出原自然目标，不向操作者发送旧画面或缺陷答案。</p>
-              </details>
-            </div>
-          </article>
+              </div>
+            </article>
+          </div>
+          <div class="section-pointer-layer" data-scroll-layer aria-hidden="true"></div>
         </div>
-        <div class="section-pointer-layer" data-scroll-layer aria-hidden="true"></div>
       </div>
     </section>
 
     <section id="skill" class="scroll-section agent-section" data-scroll-section="agent" data-state="idle" data-play-count="0" aria-labelledby="agent-title">
-      <div class="v2-container">
-        <h2 id="agent-title">让 Coding Agent 把实况发给你。</h2>
-        <p class="section-lede">在 Codex、Claude Code 或 DeepSeek Harness 里发起后，Coding Agent 会在启动当下发出“观看实况”和运行编号，结束时给出报告与复测入口。</p>
-        <div class="agent-flow">
-          <div class="agent-step message-step">
-            <span class="step-label">调用示意</span>
-            <div class="chat-bubble" id="schematic-message" aria-label="调用示意消息：测试这个网页">
-              <span class="chat-send">你</span>
-              <p class="chat-text" id="schematic-message-text" data-full-text="测试这个网页">测试这个网页</p>
+      <div class="v3-container section-inner">
+        <div class="agent-grid">
+          <div class="agent-copy">
+            <p class="eyebrow eyebrow-night">Coding Agent Skill · 调用示意</p>
+            <h2 id="agent-title">让 Agent 把实况发给你。</h2>
+            <p class="section-lede">在 Codex、Claude Code 或 DeepSeek Harness 里发起后，Coding Agent 会在启动当下发出“观看实况”和运行编号，结束时给出报告与复测入口。</p>
+            <div class="agent-return">
+              <a class="text-button agent-cta" href="#url-input">试试我的网址</a>
             </div>
-            <p class="field-help">调用示意：页面不会执行真实命令、不会调用模型，也不会创建运行。</p>
           </div>
-          <div class="agent-arrow" aria-hidden="true">→</div>
-          <div class="agent-step live-step" id="agent-live-step">
-            <h3>观看实况</h3>
-            <p class="status-chip">正在运行 · 3 名 AI 用户</p>
-            <p class="field-help">启动当下即可点击同一次运行的实况链接与运行编号。</p>
-            <a id="sample-live-link" class="secondary-button agent-link" href="/live/r-20261222T123852Z-b13f?replay=1">打开样例实况（回放）</a>
-          </div>
-          <div class="agent-arrow" aria-hidden="true">→</div>
-          <div class="agent-step report-step" id="agent-report-step">
-            <h3>报告与复测</h3>
-            <p class="status-chip">已结束 · 2 项通过，1 项失败</p>
-            <div class="agent-links">
-              <a id="sample-report-link" class="secondary-button agent-link" href="/report/r-20261222T123852Z-b13f">打开样例报告</a>
-              <a id="sample-retest-link" class="text-button" href="/report/r-20261222T123852Z-b13f#issues-section">复测这一项</a>
+          <div class="agent-flow-v3" aria-label="调用示意">
+            <div class="agent-call-head">
+              <span class="step-label">调用示意</span>
+              <span class="field-help night-help">示意无真实宿主成功标志；页面不会执行真实命令、不会调用模型，也不会创建运行。</span>
             </div>
-            <details id="agent-retest-method" class="retest-method">
-              <summary>查看复测方法</summary>
-              <p>复测保留同一 case_id、角色与等价数据，使用新 run_id 并链接原运行；新报告带回原问题的前后对照，原运行可独立重读。</p>
+            <div class="agent-step message-step">
+              <span class="step-index">01 · 输入</span>
+              <div class="chat-bubble" id="schematic-message" aria-label="调用示意消息：试用笔记的保存与重开">
+                <span class="chat-send">你</span>
+                <p class="chat-text" id="schematic-message-text" data-full-text="试用笔记的保存与重开">试用笔记的保存与重开</p>
+              </div>
+            </div>
+            <div class="agent-row" id="agent-live-step">
+              <span class="step-index">02 · 观看</span>
+              <div class="agent-row-body">
+                <h3>观看</h3>
+                <p class="status-chip">示意 · 启动当下给出实况链接与运行编号</p>
+                <p class="field-help night-help">可点内容只链接到固定公开样例或使用说明。</p>
+                <a id="sample-live-link" class="secondary-button agent-link" href="/live/r-20261222T123852Z-b13f?replay=1">打开样例实况（回放）</a>
+              </div>
+            </div>
+            <div class="agent-rows-2">
+              <div class="agent-row" id="agent-report-step">
+                <span class="step-index">03 · 问题</span>
+                <div class="agent-row-body">
+                  <h3>问题</h3>
+                  <p class="status-chip" id="sample-issue-number">示意 · 发现问题编号 I-01</p>
+                  <a id="sample-report-link" class="secondary-button agent-link" href="/report/r-20261222T123852Z-b13f">打开样例报告</a>
+                </div>
+              </div>
+              <div class="agent-row" id="agent-retest-step">
+                <span class="step-index">04 · 复测</span>
+                <div class="agent-row-body">
+                  <h3>复测</h3>
+                  <p class="status-chip">示意 · 单项复测入口</p>
+                  <a id="sample-retest-link" class="text-button agent-retest-link" href="/report/r-20261222T123852Z-b13f#issues-section">复测这一项</a>
+                </div>
+              </div>
+            </div>
+            <details id="host-notes" class="host-notes">
+              <summary>三宿主接入说明</summary>
+              <ul>
+                <li><strong>Codex</strong>：项目内安装 <code>.agents/skills/tapjury/SKILL.md</code>；示例话术“用 TapJury 试用刚完成的页面，启动后先给我实况链接。” 验证状态：接入说明已准备，自动发现与真实会话调用尚未实测/未验收。</li>
+                <li><strong>Claude Code</strong>：项目内安装 <code>.claude/skills/tapjury/SKILL.md</code>；示例话术“用 TapJury 检查本地产品，让我能看每位用户的操作。” 验证状态：接入说明已准备，自动触发与真实会话调用尚未实测/未验收。</li>
+                <li><strong>DeepSeek Harness</strong>：项目内安装 <code>.agents/skills/tapjury/SKILL.md</code>；示例话术“用 TapJury 检查刚改的功能，给我实况、报告和未测范围。” 验证状态：接入说明已准备，真实宿主调用尚未实测/未验收。</li>
+              </ul>
+              <p class="truth-note">三宿主共用同一份 <code>skills/tapjury/SKILL.md</code>；接入说明已准备，未逐一实测的宿主如实标注“尚未逐一实测/未验收”，安装成功不等于实测通过。</p>
             </details>
           </div>
-        </div>
-        <div class="agent-return">
-          <a class="text-button" href="#url-input">返回网址输入</a>
-        </div>
-
-        <div class="host-notes" id="host-notes">
-          <h3>三宿主接入说明</h3>
-          <ul>
-            <li><strong>Codex</strong>：项目内安装 <code>.agents/skills/tapjury/SKILL.md</code>；示例话术“用 TapJury 试用刚完成的页面，启动后先给我实况链接。” 验证状态：接入说明已准备，自动发现与真实会话调用尚未实测/未验收。</li>
-            <li><strong>Claude Code</strong>：项目内安装 <code>.claude/skills/tapjury/SKILL.md</code>；示例话术“用 TapJury 检查本地产品，让我能看每位用户的操作。” 验证状态：接入说明已准备，自动触发与真实会话调用尚未实测/未验收。</li>
-            <li><strong>DeepSeek Harness</strong>：项目内安装 <code>.agents/skills/tapjury/SKILL.md</code>；示例话术“用 TapJury 检查刚改的功能，给我实况、报告和未测范围。” 验证状态：接入说明已准备，真实宿主调用尚未实测/未验收。</li>
-          </ul>
-          <p class="truth-note">三宿主共用同一份 <code>skills/tapjury/SKILL.md</code>；接入说明已准备，未逐一实测的宿主如实标注“尚未逐一实测/未验收”，安装成功不等于实测通过。</p>
         </div>
         <div class="section-pointer-layer" data-scroll-layer aria-hidden="true"></div>
       </div>
     </section>
   </main>
 
-  <footer class="site-footer v2-footer">
-    <div class="v2-container footer-inner">
-      <a class="brand-link" href="/" aria-label="TapJury 首页">
-        <img src="/assets/brand/logo.svg" alt="TapJury" width="128" height="32">
-      </a>
-      <p class="field-help">本地运行 · 仅合成测试资料 · 证据已脱敏 · <a href="/site/docs.html">文档</a> · <a href="/site/docs.html#privacy">隐私</a> · <a href="https://github.com/jerrystark7/TapJury" target="_blank" rel="noopener noreferrer">GitHub ↗</a></p>
+  <footer class="site-footer v3-footer">
+    <div class="v3-container footer-inner">
+      <div class="footer-brand">
+        <a class="brand-link" href="/" aria-label="TapJury 首页">
+          <img src="/assets/brand/logo.svg" alt="TapJury" width="128" height="32">
+        </a>
+        <p class="footer-claim">公开样例为固定只读记录 · 仅合成测试资料 · 证据已脱敏</p>
+      </div>
+      <a class="primary-button footer-cta" href="#url-input">试试我的网址</a>
+      <p class="field-help footer-links">实际执行位置与模型以运行记录为准；App 需本机或已授权执行器可用。 <a href="/site/docs.html">文档</a> · <a href="/site/docs.html#privacy">隐私</a> · <a href="https://github.com/jerrystark7/TapJury" target="_blank" rel="noopener noreferrer">GitHub ↗</a></p>
     </div>
   </footer>
 </body>

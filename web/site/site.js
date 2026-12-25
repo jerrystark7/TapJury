@@ -19,35 +19,36 @@
   const SAMPLE_SOURCE = "samples/replay-demo";
   const SAMPLE_RUN_FALLBACK = "r-20261222T123852Z-b13f";
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const DEMO_MS = 3100;
-  const DEMO_SWITCH_MS = 2820;
-  const SCROLL_DURATIONS = { evidence: 1340, fix: 680, agent: 900 };
+  /* T-080 §3.2: 3320 ms collaborative build, then hand off to the fixed sample. */
+  const DEMO_MS = 3320;
+  const DEMO_SWITCH_MS = 3320;
+  const SCROLL_DURATIONS = { evidence: 1400, fix: 1100, agent: 1160 };
   const SAMPLE_RIPPLE_LIFETIME_MS = 700;
 
   const SHOWCASE = [
     {
       caseId: "N-01",
       slot: 1,
-      name: "Mia",
+      name: "小禾",
       role: "新手",
-      action: "创建中文笔记",
-      alt: "样例回放：01 Mia 新手创建中文笔记《出门清单》",
+      action: "新建笔记",
+      alt: "样例回放：01 小禾 新手新建笔记《出门清单》",
     },
     {
       caseId: "N-02",
       slot: 2,
-      name: "Kai",
+      name: "阿迅",
       role: "高频用户",
-      action: "连改两处，切走再回来",
-      alt: "样例回放：02 Kai 高频用户连改两处，切走再回来",
+      action: "连续编辑",
+      alt: "样例回放：02 阿迅 高频用户连续编辑《行程》",
     },
     {
       caseId: "N-03",
       slot: 3,
-      name: "Lin",
+      name: "小岚",
       role: "回访者",
-      action: "保存后关闭并重开",
-      alt: "样例回放：03 Lin 回访者保存后关闭并重开《读书会》",
+      action: "保存后重开",
+      alt: "样例回放：03 小岚 回访者保存后关闭并重开《读书会》",
     },
   ];
 
@@ -159,6 +160,54 @@
     return 1 - Math.pow(1 - p, 3);
   }
 
+  /* T-080 §3.2 easing curves: travel, draw, snap and exit. */
+  function cubicBezier(x1, y1, x2, y2) {
+    const cx = 3 * x1;
+    const bx = 3 * (x2 - x1) - cx;
+    const ax = 1 - cx - bx;
+    const cy = 3 * y1;
+    const by = 3 * (y2 - y1) - cy;
+    const ay = 1 - cy - by;
+    const sampleX = (t) => ((ax * t + bx) * t + cx) * t;
+    const sampleY = (t) => ((ay * t + by) * t + cy) * t;
+    const sampleDX = (t) => (3 * ax * t + 2 * bx) * t + cx;
+    return function (progress) {
+      const p = clamp01(progress);
+      if (p === 0 || p === 1) return p;
+      let t = p;
+      for (let i = 0; i < 6; i += 1) {
+        const x = sampleX(t) - p;
+        if (Math.abs(x) < 1e-5) break;
+        const dx = sampleDX(t);
+        if (Math.abs(dx) < 1e-6) break;
+        t -= x / dx;
+      }
+      if (t < 0 || t > 1) {
+        let lo = 0;
+        let hi = 1;
+        t = p;
+        for (let i = 0; i < 18; i += 1) {
+          const x = sampleX(t);
+          if (Math.abs(x - p) < 1e-5) break;
+          if (x < p) lo = t;
+          else hi = t;
+          t = (lo + hi) / 2;
+        }
+      }
+      return sampleY(clamp(t, 0, 1));
+    };
+  }
+
+  const easeTravel = cubicBezier(0.36, 0, 0.16, 1);
+  const easeDraw = cubicBezier(0.28, 0.06, 0.26, 1);
+  const easeSnap = cubicBezier(0.16, 1, 0.3, 1);
+  const easeExit = cubicBezier(0.4, 0, 1, 1);
+
+  function segment(t, start, end) {
+    if (end <= start) return t >= end ? 1 : 0;
+    return clamp01((t - start) / (end - start));
+  }
+
   function prefersReducedMotion() {
     if (state.rmQuery) return state.rmQuery.matches;
     if (window.matchMedia) return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -239,32 +288,56 @@
   /* Brand pointers                                                      */
   /* ------------------------------------------------------------------ */
 
+  const POINTER_PATH = "M0 0 L0 21 L6.8 16 L10.6 24 L14.8 22.2 L11 13.9 L18.6 13.9 Z";
+
   function pointerSvg() {
     const svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("width", "20");
-    svg.setAttribute("height", "24");
-    svg.setAttribute("viewBox", "-2 -2 20 24");
+    svg.setAttribute("width", "26");
+    svg.setAttribute("height", "30");
+    svg.setAttribute("viewBox", "0 0 26 30");
     svg.setAttribute("aria-hidden", "true");
-    const path = document.createElementNS(SVG_NS, "path");
-    path.setAttribute("d", "M0 0 L0 16 L4.8 12.2 L7.4 18.5 L10.4 17.2 L7.8 11 L13.4 11 Z");
-    path.setAttribute("stroke", "#FFFFFF");
-    path.setAttribute("stroke-width", "2");
-    path.setAttribute("stroke-linejoin", "round");
-    path.style.fill = "var(--p-color)";
-    svg.append(path);
+    /* Deep ink outer 1 px + white inner 2 px + identity fill. */
+    const outer = document.createElementNS(SVG_NS, "path");
+    outer.setAttribute("d", POINTER_PATH);
+    outer.setAttribute("fill", "#121C38");
+    outer.setAttribute("stroke", "#121C38");
+    outer.setAttribute("stroke-width", "4");
+    outer.setAttribute("stroke-linejoin", "round");
+    const inner = document.createElementNS(SVG_NS, "path");
+    inner.setAttribute("d", POINTER_PATH);
+    inner.setAttribute("stroke", "#FFFFFF");
+    inner.setAttribute("stroke-width", "2");
+    inner.setAttribute("stroke-linejoin", "round");
+    inner.style.fill = "var(--p-color)";
+    svg.append(outer, inner);
     return svg;
+  }
+
+  function pointerTextColor(userIndex) {
+    const n = Number(userIndex) || 1;
+    return "var(--user-c" + n + "-text, #FFFFFF)";
+  }
+
+  function pointerLineColor(userIndex) {
+    const n = Number(userIndex) || 1;
+    return "var(--user-c" + n + "-line, var(--user-c" + n + "))";
   }
 
   function fillPointer(el, userIndex, name) {
     if (!el) return;
-    if (!el.childElementCount) {
-      el.append(pointerSvg());
+    if (!el.querySelector(".ptr-arrow")) {
+      const arrow = document.createElement("span");
+      arrow.className = "ptr-arrow";
+      arrow.append(pointerSvg());
+      el.append(arrow);
       const tag = document.createElement("span");
       tag.className = "ptr-tag";
       tag.textContent = name || "";
       el.append(tag);
     }
     el.style.setProperty("--p-color", "var(--user-c" + userIndex + ")");
+    el.style.setProperty("--p-text", pointerTextColor(userIndex));
+    el.style.setProperty("--p-line", pointerLineColor(userIndex));
   }
 
   function makePointer(userIndex, name) {
@@ -278,23 +351,75 @@
   function positionDemoPointer(el, point, stageWidth, opacity) {
     if (!el) return;
     el.style.transform = "translate(" + point.x.toFixed(2) + "px, " + point.y.toFixed(2) + "px)";
-    el.classList.toggle("flip", point.x > stageWidth - 96);
+    el.classList.toggle("flip-x", point.x > stageWidth - 96);
     el.style.opacity = opacity === undefined ? "1" : String(opacity);
   }
 
-  function createIBeamSvg() {
-    const svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("width", "11");
-    svg.setAttribute("height", "20");
-    svg.setAttribute("viewBox", "0 0 11 20");
-    svg.setAttribute("aria-hidden", "true");
-    const d = document.createElementNS(SVG_NS, "path");
-    d.setAttribute("d", "M3 1 H8 M3 19 H8 M5.5 1 V19");
-    d.setAttribute("fill", "none");
-    d.setAttribute("stroke-width", "1.6");
-    d.setAttribute("stroke-linecap", "square");
-    d.style.stroke = "var(--user-c1)";
-    svg.append(d);
+  function svgEl(tag, attrs) {
+    const node = document.createElementNS(SVG_NS, tag);
+    Object.keys(attrs || {}).forEach((key) => {
+      if (key === "style") Object.assign(node.style, attrs[key]);
+      else node.setAttribute(key, String(attrs[key]));
+    });
+    return node;
+  }
+
+  function createIBeamSvg(userIndex) {
+    const line = pointerLineColor(userIndex || 1);
+    const svg = svgEl("svg", { width: "14", height: "24", viewBox: "-7 -12 14 24", "aria-hidden": "true" });
+    svg.classList.add("tool-svg");
+    svg.append(
+      svgEl("path", {
+        d: "M-4 -9 H4 M-4 9 H4 M0 -9 V9",
+        fill: "none",
+        stroke: "#FFFFFF",
+        "stroke-width": "4",
+        "stroke-linecap": "square",
+      }),
+      svgEl("path", {
+        d: "M-4 -9 H4 M-4 9 H4 M0 -9 V9",
+        fill: "none",
+        stroke: line,
+        "stroke-width": "1.8",
+        "stroke-linecap": "square",
+      })
+    );
+    return svg;
+  }
+
+  function createCrossSvg(userIndex) {
+    const line = pointerLineColor(userIndex || 2);
+    const svg = svgEl("svg", { width: "24", height: "24", viewBox: "-12 -12 24 24", "aria-hidden": "true" });
+    svg.classList.add("tool-svg");
+    svg.append(
+      svgEl("path", { d: "M-8 0 H8 M0 -8 V8", fill: "none", stroke: "#FFFFFF", "stroke-width": "4.4", "stroke-linecap": "round" }),
+      svgEl("path", { d: "M-8 0 H8 M0 -8 V8", fill: "none", stroke: line, "stroke-width": "2", "stroke-linecap": "round" }),
+      svgEl("circle", { cx: 0, cy: 0, r: "2.2", fill: line, stroke: "#FFFFFF", "stroke-width": "1" })
+    );
+    return svg;
+  }
+
+  function createPenSvg(userIndex) {
+    const color = "var(--user-c" + (Number(userIndex) || 1) + ")";
+    const line = pointerLineColor(userIndex || 1);
+    const svg = svgEl("svg", { width: "26", height: "26", viewBox: "0 0 26 26", "aria-hidden": "true" });
+    svg.classList.add("tool-svg");
+    svg.append(
+      svgEl("path", {
+        d: "M0 0 L7.6 3.2 L19.6 15.2 L16.4 18.4 L4.4 6.4 Z",
+        fill: color,
+        stroke: "#FFFFFF",
+        "stroke-width": "2",
+        "stroke-linejoin": "round",
+      }),
+      svgEl("path", {
+        d: "M0 0 L7.6 3.2 L19.6 15.2 L16.4 18.4 L4.4 6.4 Z",
+        fill: "none",
+        stroke: line,
+        "stroke-width": "1",
+        "stroke-linejoin": "round",
+      })
+    );
     return svg;
   }
 
@@ -1880,14 +2005,13 @@
     if (frameRect.width <= 0 || frameRect.height <= 0) return;
     const ptrRect = ptr.getBoundingClientRect();
     if (ptrRect.width <= 0 || ptrRect.height <= 0) return;
-    const tagW = tag ? tag.offsetWidth : 36;
-    const tagH = tag ? tag.offsetHeight : 20;
+    const tagW = tag ? tag.offsetWidth : 52;
+    const tagH = tag ? tag.offsetHeight : 24;
     const pad = 4;
-    const tipX = ptrRect.left + 2;
-    if (ptrRect.left + 16 + tagW > frameRect.right - pad && tipX + 2 - tagW >= frameRect.left + pad) {
+    if (ptrRect.left + 14 + tagW > frameRect.right - pad && ptrRect.left + 4 - tagW >= frameRect.left + pad) {
       ptr.classList.add("flip-x");
     }
-    if (ptrRect.top + 14 + tagH > frameRect.bottom - pad && ptrRect.top - 4 - tagH >= frameRect.top + pad) {
+    if (ptrRect.top + 16 + tagH > frameRect.bottom - pad && ptrRect.top - 4 - tagH >= frameRect.top + pad) {
       ptr.classList.add("flip-y");
     }
   }
@@ -1947,12 +2071,12 @@
     padding: 40,
     minVisibleWidth: 480,
     maxIterations: 8,
-    tagFallbackWidth: 44,
-    tagFallbackHeight: 22,
-    pointerWidth: 20,
-    pointerHeight: 24,
-    tagOffsetX: 16,
-    tagOffsetY: 14,
+    tagFallbackWidth: 52,
+    tagFallbackHeight: 24,
+    pointerWidth: 26,
+    pointerHeight: 30,
+    tagOffsetX: 14,
+    tagOffsetY: 16,
     flipPad: 4,
   };
 
@@ -2265,6 +2389,7 @@
     if (fullLink && url) fullLink.href = url;
     const stepEl = win.querySelector('[data-step-text="' + entry.caseId + '"]');
     if (stepEl) stepEl.textContent = sampleTextForObservation(obs);
+    if (entry.caseId === "N-03") updateFullImageLink();
     const thumb = document.querySelector('[data-thumb-img="' + entry.caseId + '"]');
     if (thumb && url && thumb.getAttribute("src") !== url) {
       thumb.dataset.samplePath = SAMPLE_SOURCE + "/" + obs.screenshot;
@@ -2433,7 +2558,9 @@
     if (!scrub || !state.sample) return;
     if (!state.sampleDrag) {
       const ratio = state.sample.durationMs > 0 ? timeMs / state.sample.durationMs : 0;
-      scrub.value = String(Math.round(clamp(ratio, 0, 1) * 1000));
+      const value = Math.round(clamp(ratio, 0, 1) * 1000);
+      scrub.value = String(value);
+      scrub.style.setProperty("--scrub-pct", (value / 10).toFixed(2) + "%");
     }
   }
 
@@ -2456,34 +2583,53 @@
     const error = $("#sample-error");
     const quality = $("#sample-quality-badge");
     const title = $("#sample-title");
-    if (loading) loading.hidden = !(state.sampleLoading && !state.sample);
+    const badge = $("#demo-mode-badge");
+    const stageStatus = $("#demo-stage-status");
+    const demoSkip = $("#demo-skip");
+    const inSample = state.mode === "sample";
+    const hasSample = Boolean(state.sample);
+    if (loading) loading.hidden = !(state.sampleLoading && !hasSample);
     if (error) error.hidden = !state.sampleError;
+    if (badge) badge.hidden = inSample;
+    if (stageStatus) stageStatus.hidden = inSample;
+    if (demoSkip) demoSkip.hidden = inSample;
     if (title) {
-      if (state.sample) {
-        title.textContent = "样例回放 · " + state.sample.productName + " · 3 个独立浏览器";
+      if (hasSample) {
+        title.textContent = "样例回放 · 3 人 · " + state.sample.productName;
       }
-      title.hidden = state.mode !== "sample";
+      title.hidden = !(inSample && hasSample);
     }
     if (quality) {
-      const show = state.mode === "sample" && Boolean(state.sample);
+      const show = inSample && hasSample;
       quality.hidden = !show;
       quality.textContent = state.sample && state.sample.hasAnyMoves ? "活动画面" : "步骤快照";
     }
-    $$(".frame-placeholder").forEach((ph) => {
-      if (state.sampleError) ph.textContent = "样例暂不可用";
-      else if (state.sampleLoading && !state.sample) ph.textContent = "正在读取样例";
-      else if (state.mode === "demo") ph.textContent = "已预留窗口";
-      else ph.textContent = "已预留窗口";
-    });
     const scrub = $("#sample-scrub");
     const speed = $("#sample-speed");
-    const controlsVisible = state.mode === "sample" && Boolean(state.sample);
+    const speedMobile = $("#sample-speed-mobile");
+    const fullImage = $("#sample-full-image-link");
+    const controlsVisible = inSample && hasSample;
     if (scrub) scrub.hidden = !controlsVisible;
     if (speed) {
       speed.hidden = !controlsVisible;
       speed.textContent = state.sampleSpeed + "×";
     }
+    if (speedMobile) {
+      speedMobile.hidden = !controlsVisible;
+      speedMobile.textContent = "倍速 " + state.sampleSpeed + "×";
+    }
+    if (fullImage) fullImage.hidden = !controlsVisible;
     updateSampleToggle();
+  }
+
+  function updateFullImageLink() {
+    const link = $("#sample-full-image-link");
+    if (!link || !state.sample) return;
+    const entry = state.sample.cases.find((item) => item.caseId === "N-03") || state.sample.cases[0];
+    const runtime = entry ? entry.runtime : null;
+    const obs = runtime && runtime.committed;
+    const url = obs ? sampleAssetUrl(obs.screenshot) : null;
+    if (url) link.href = url;
   }
 
   function onSampleImageError() {
@@ -2501,6 +2647,8 @@
     const reportHref = "/report/" + encodeURIComponent(state.sampleRunId);
     const fullReplay = $("#sample-full-replay-link");
     if (fullReplay) fullReplay.href = liveHref;
+    const fullImage = $("#sample-full-image-link");
+    if (fullImage) fullImage.href = liveHref;
     const liveLink = $("#sample-live-link");
     if (liveLink) liveLink.href = liveHref;
     const reportLink = $("#sample-report-link");
@@ -2666,6 +2814,8 @@
     }
     const speed = $("#sample-speed");
     if (speed) speed.textContent = state.sampleSpeed + "×";
+    const speedMobile = $("#sample-speed-mobile");
+    if (speedMobile) speedMobile.textContent = "倍速 " + state.sampleSpeed + "×";
   }
 
   function navigateFullReplay() {
@@ -2681,83 +2831,122 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Hero design demo (0–3100 ms storyboard)                             */
+  /* Hero design demo (T-080 §3.2: 3320 ms collaborative build)          */
   /* ------------------------------------------------------------------ */
+
+  function addPointerTools(el, userIndex) {
+    if (!el || el.querySelector(".ptr-tool")) return;
+    const cross = document.createElement("span");
+    cross.className = "ptr-tool tool-cross";
+    cross.append(createCrossSvg(userIndex));
+    const ibeam = document.createElement("span");
+    ibeam.className = "ptr-tool tool-ibeam";
+    ibeam.append(createIBeamSvg(userIndex));
+    const pen = document.createElement("span");
+    pen.className = "ptr-tool tool-pen";
+    pen.append(createPenSvg(userIndex));
+    el.append(cross, ibeam, pen);
+  }
+
+  function expandRect(rect, padding) {
+    return {
+      left: rect.left - padding,
+      top: rect.top - padding,
+      right: rect.right + padding,
+      bottom: rect.bottom + padding,
+      width: rect.width + padding * 2,
+      height: rect.height + padding * 2,
+      cx: rect.cx,
+      cy: rect.cy,
+    };
+  }
+
+  function rectsIntersect(a, b) {
+    return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+  }
 
   function setupDemoLayer() {
     const layer = $("#tj-demo-layer");
     if (!layer) return;
     layer.setAttribute("aria-hidden", "true");
     clear(layer);
-    const els = {};
+    const els = { layer: layer, tails: {}, pointers: {}, tailPaths: {} };
     els.layer = layer;
-    els.Mia = makePointer(1, "Mia");
-    els.Kai = makePointer(2, "Kai");
-    els.Lin = makePointer(3, "Lin");
-    layer.append(els.Mia, els.Kai, els.Lin);
+    layer.append(
+      (() => {
+        const ring = document.createElement("div");
+        ring.className = "demo-origin-ring";
+        ring.hidden = true;
+        els.originRing = ring;
+        return ring;
+      })()
+    );
 
-    els.selection = document.createElement("div");
-    els.selection.className = "demo-selection";
-    ["nw", "ne", "sw", "se"].forEach((pos) => {
-      const handle = document.createElement("span");
-      handle.className = "sel-handle " + pos;
-      els.selection.append(handle);
+    const users = [
+      { key: "c1", index: 1, name: "小禾" },
+      { key: "c2", index: 2, name: "阿迅" },
+      { key: "c3", index: 3, name: "小岚" },
+    ];
+    users.forEach((user) => {
+      const tail = svgEl("svg", { class: "demo-tail", "aria-hidden": "true" });
+      layer.append(tail);
+      const paths = [];
+      for (let i = 0; i < 6; i += 1) {
+        const p = svgEl("path", { d: "", fill: "none" });
+        p.style.stroke = "var(--user-" + user.key + ")";
+        p.style.display = "none";
+        tail.append(p);
+        paths.push(p);
+      }
+      els.tails[user.key] = tail;
+      els.tailPaths[user.key] = paths;
+
+      const ptr = makePointer(user.index, user.name);
+      ptr.dataset.key = user.key;
+      addPointerTools(ptr, user.index);
+      layer.append(ptr);
+      els.pointers[user.key] = ptr;
     });
-    els.selection.hidden = true;
-    layer.append(els.selection);
 
-    els.typed = document.createElement("div");
-    els.typed.className = "demo-typed";
-    els.typedText = document.createElement("span");
-    els.caret = document.createElement("span");
-    els.caret.className = "demo-caret";
-    els.typed.append(els.typedText, els.caret);
-    els.typed.hidden = true;
-    layer.append(els.typed);
+    function makeBox(className, handles) {
+      const box = document.createElement("div");
+      box.className = className;
+      box.hidden = true;
+      if (handles) {
+        ["nw", "ne", "sw", "se"].forEach((pos) => {
+          const handle = document.createElement("span");
+          handle.className = "sel-handle " + pos;
+          box.append(handle);
+        });
+      }
+      layer.append(box);
+      return box;
+    }
+    els.selection = makeBox("demo-selection", true);
+    els.dimBox = makeBox("demo-selection is-dim", true);
 
-    els.ibeam = document.createElement("div");
-    els.ibeam.className = "demo-ibeam";
-    els.ibeam.append(createIBeamSvg());
-    els.ibeam.hidden = true;
-    layer.append(els.ibeam);
-
-    els.ruler = document.createElement("div");
-    els.ruler.className = "demo-ruler";
-    els.ruler.hidden = true;
-    layer.append(els.ruler);
-
-    els.alignLine = document.createElement("div");
-    els.alignLine.className = "demo-align-line";
-    els.alignLine.hidden = true;
-    layer.append(els.alignLine);
-
-    els.hintAlign = document.createElement("div");
-    els.hintAlign.className = "demo-hint";
-    els.hintAlign.textContent = "对齐上沿";
-    els.hintAlign.hidden = true;
-    layer.append(els.hintAlign);
-
-    els.hintSpacing = document.createElement("div");
-    els.hintSpacing.className = "demo-hint";
-    els.hintSpacing.textContent = "间距 12";
-    els.hintSpacing.hidden = true;
-    layer.append(els.hintSpacing);
-
-    els.spacing = document.createElement("div");
-    els.spacing.className = "demo-spacing-line";
-    els.spacing.hidden = true;
-    layer.append(els.spacing);
-
-    els.ring = document.createElement("div");
-    els.ring.className = "demo-click-ring";
-    els.ring.hidden = true;
-    layer.append(els.ring);
-
-    els.penDot = document.createElement("div");
-    els.penDot.className = "demo-pen-dot";
-    els.penDot.hidden = true;
-    layer.append(els.penDot);
-
+    function makeDiv(className, text) {
+      const node = document.createElement("div");
+      node.className = className;
+      if (text !== undefined) node.textContent = text;
+      node.hidden = true;
+      layer.append(node);
+      return node;
+    }
+    els.guideOrange = makeDiv("demo-guide-line");
+    els.alignV = makeDiv("demo-align-line is-vertical");
+    els.alignH = makeDiv("demo-align-line is-horizontal");
+    els.rulerV = makeDiv("demo-ruler is-vertical");
+    els.rulerH = makeDiv("demo-ruler");
+    els.spacingX = makeDiv("demo-spacing-line is-horizontal");
+    els.spacingY = makeDiv("demo-spacing-line");
+    els.hintSpacingX = makeDiv("demo-hint");
+    els.hintSpacingY = makeDiv("demo-hint");
+    els.hintSize = makeDiv("demo-hint");
+    els.baseline = makeDiv("demo-baseline");
+    els.dividerHandle = makeDiv("demo-divider-handle");
+    els.mobileStroke = null;
+    els.rings = [];
     layer.hidden = true;
     state.demoEls = els;
   }
@@ -2814,9 +3003,10 @@
   }
 
   function measureDemoGeometry() {
-    const stage = $("#test");
-    const base = stage.getBoundingClientRect();
+    const stageEl = $("#test");
+    const base = stageEl.getBoundingClientRect();
     const rel = (el) => {
+      if (!el) return null;
       const r = el.getBoundingClientRect();
       return {
         left: r.left - base.left,
@@ -2832,45 +3022,1193 @@
     const titleEl = $("#hero-title");
     const full = textRangeRect(titleEl, null);
     const sub = textRangeRect(titleEl, "哪一步") || full;
-    const wins = $$(".sample-window").map(rel);
-    const headers = $$(".sample-window .window-head").map(rel);
-    const logoEl = $(".v2-header .brand-link img");
-    let logo = logoEl ? rel(logoEl) : null;
-    if (!logo && wins.length) {
-      logo = { left: wins[0].left, top: -20, right: wins[0].left + 24, bottom: 0, cx: wins[0].left + 12, cy: -10 };
-    }
-    if (!logo) logo = { left: 24, top: 0, right: 48, bottom: 24 };
-    return { full: full, sub: sub, wins: wins, headers: headers, logo: logo, stageWidth: base.width };
+    const titleStyle = titleEl ? window.getComputedStyle(titleEl) : null;
+    const lineH = titleStyle ? parseFloat(titleStyle.lineHeight) || 84 : 84;
+    const winEls = $$(".sample-window");
+    const wins = winEls.map(rel);
+    const headers = winEls.map((el) => rel(el.querySelector(".window-head")));
+    const winBox = rel($("#sample-windows"));
+    const mobile = Boolean(window.matchMedia && window.matchMedia("(max-width: 767px)").matches);
+    const w1 = wins[0];
+    const w2 = wins[1];
+    const w3 = wins[2];
+    if (!w1 || !w2 || !w3) return null;
+    const A = { x: w1.left, y: w1.top };
+    const B = { x: w2.right, y: w2.top };
+    const C = { x: w3.left, y: w3.bottom };
+    const D = { x: w3.right, y: w3.bottom };
+    const O = { x: (w1.right + w2.left) / 2, y: (w1.bottom + w3.top) / 2 };
+    const gapX = w2.left - w1.right;
+    const gapY = w3.top - w1.bottom;
+    const formEl = $(".hero-form-wrap");
+    const form = formEl ? rel(formEl) : null;
+    const avoids = [];
+    if (form) avoids.push(expandRect(form, 24));
+    /* Sticky navigation sits above the stage (stage y=0 is the header bottom). */
+    avoids.push({ left: -4000, top: -8000, right: base.width + 4000, bottom: 24 });
+    if (sub) avoids.push(expandRect(sub, 10));
+    return {
+      stage: { left: 0, top: 0, right: base.width, bottom: base.height, width: base.width, height: base.height },
+      base: { left: base.left, top: base.top },
+      mobile: mobile,
+      wins: wins,
+      headers: headers,
+      winBox: winBox,
+      w1: w1,
+      w2: w2,
+      w3: w3,
+      A: A,
+      B: B,
+      C: C,
+      D: D,
+      O: O,
+      gapX: gapX,
+      gapY: gapY,
+      sub: sub,
+      lineH: lineH,
+      avoids: avoids,
+      gridHeight: winBox ? winBox.height : w3.bottom - w1.top,
+      canvas: { left: w1.left, top: w1.top, right: w2.right, bottom: w3.bottom },
+      headH: mobile ? 28 : 36,
+      R: mobile ? 9 : 16,
+      scale: mobile ? 0.55 : 1,
+      bow: mobile ? 0.06 : 0.12,
+      divInit: O.x + (mobile ? 12 : 24),
+      lowerInitTop: w3.top + gapY,
+      topGrabX: w3.left + w3.width * 0.28,
+    };
   }
 
-  function sampleKeys(keys, time) {
-    if (!keys.length) return { x: 0, y: 0 };
-    if (time <= keys[0].t) return { x: keys[0].x, y: keys[0].y };
-    for (let i = 1; i < keys.length; i += 1) {
-      if (time <= keys[i].t) {
-        const a = keys[i - 1];
-        const b = keys[i];
-        const p = b.t === a.t ? 1 : (time - a.t) / (b.t - a.t);
-        const e = easeInOut(p);
-        return { x: lerp(a.x, b.x, e), y: lerp(a.y, b.y, e) };
+  function demoFlight(from, to, p, bow) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const arc = Math.sin(Math.PI * p) * bow;
+    return { x: from.x + dx * p + nx * arc, y: from.y + dy * p + ny * arc };
+  }
+
+  function demoFlightAngle(from, to, p, bow) {
+    const a = demoFlight(from, to, Math.max(0, p - 0.01), bow);
+    const b = demoFlight(from, to, Math.min(1, p + 0.01), bow);
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return 0;
+    let angle = (Math.atan2(dy, dx) * 180) / Math.PI + 135;
+    while (angle > 180) angle -= 360;
+    while (angle < -180) angle += 360;
+    return angle;
+  }
+
+  function demoFlightRotation(from, to, p, bow, t, startT, endT) {
+    const angle = demoFlightAngle(from, to, p, bow);
+    const settle = easeInOut(clamp01((endT - t) / 90));
+    const lift = easeInOut(clamp01((t - startT) / 70));
+    return angle * settle * lift;
+  }
+
+  function demoTypedText(t, chunks) {
+    let text = "";
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i];
+      const start = chunk[0];
+      const word = chunk[1];
+      const step = chunk[2] || 65;
+      if (t < start) break;
+      const count = Math.min(word.length, Math.floor((t - start) / step) + 1);
+      text += word.slice(0, count);
+      if (count < word.length) break;
+    }
+    return text;
+  }
+
+  function demoDividerAt(t, g) {
+    if (t < 1420) return g.divInit;
+    if (t < 1700) return lerp(g.divInit, g.O.x, easeTravel(segment(t, 1420, 1700)));
+    return g.O.x;
+  }
+
+  function demoHalfGapAt(t, g) {
+    if (t < 1700) return 0;
+    if (t < 1810) return (g.gapX / 2) * easeSnap(segment(t, 1700, 1810));
+    return g.gapX / 2;
+  }
+
+  function demoWindowsAt(t, g) {
+    const headH = g.headH;
+    const divX = demoDividerAt(t, g);
+    const half = demoHalfGapAt(t, g);
+    const edge = t >= 2120 ? "final" : "draft";
+
+    /* N-01 小禾：从标题右沿经 A 拉出左上窗，右下角收至偏右 24 px 分界线。 */
+    let n1;
+    if (t < 1040) {
+      n1 = { left: g.A.x, top: g.A.y, right: g.A.x, bottom: g.A.y, started: false, headReady: false, dragging: false };
+    } else if (t < 1400) {
+      const p = easeTravel(segment(t, 1040, 1400));
+      const cur = demoFlight(g.A, { x: g.divInit, y: g.w1.bottom }, p, 0);
+      n1 = {
+        left: g.A.x,
+        top: g.A.y,
+        right: cur.x,
+        bottom: cur.y,
+        started: true,
+        headReady: false,
+        dragging: true,
+      };
+    } else {
+      const right = t < 1420 ? g.divInit : divX - half;
+      n1 = {
+        left: g.w1.left,
+        top: g.w1.top,
+        right: right,
+        bottom: g.w1.bottom,
+        started: true,
+        headReady: t >= 1400,
+        dragging: t >= 1420 && t < 1810,
+      };
+    }
+    n1.edge = edge;
+
+    /* N-02 阿迅：向 B 拖出右上窗；1430 起夹住分界线向左回拖 24 px 至 O。 */
+    let n2;
+    if (t < 410) {
+      n2 = { left: g.divInit, top: g.w1.bottom, right: g.divInit, bottom: g.w1.bottom, started: false, headReady: false, dragging: false };
+    } else if (t < 780) {
+      const p = easeTravel(segment(t, 410, 780));
+      const cur = demoFlight({ x: g.divInit, y: g.w1.bottom }, g.B, p, 0);
+      n2 = {
+        left: g.divInit,
+        top: cur.y,
+        right: cur.x,
+        bottom: g.w1.bottom,
+        started: true,
+        headReady: false,
+        dragging: true,
+      };
+    } else {
+      const left = t < 1420 ? g.divInit : divX + half;
+      n2 = {
+        left: left,
+        top: g.w2.top,
+        right: g.B.x,
+        bottom: g.w1.bottom,
+        started: true,
+        headReady: t >= 780,
+        dragging: t >= 1420 && t < 1810,
+      };
+    }
+    n2.edge = edge;
+
+    /* N-03 小岚：向 C 拖出下窗左半边，接过橙线拖右缘至 D（6 px 吸附），再上沿抬高 16 px。 */
+    let n3;
+    if (t < 460) {
+      n3 = { left: g.w3.left, top: g.lowerInitTop, right: g.w3.left, bottom: g.w3.bottom, started: false, headReady: false, dragging: false };
+    } else if (t < 820) {
+      const p = easeTravel(segment(t, 460, 820));
+      const cur = demoFlight({ x: g.O.x, y: g.lowerInitTop }, g.C, p, 0);
+      n3 = {
+        left: cur.x,
+        top: g.lowerInitTop,
+        right: g.O.x,
+        bottom: cur.y,
+        started: true,
+        headReady: false,
+        dragging: true,
+      };
+    } else if (t < 960) {
+      n3 = { left: g.w3.left, top: g.lowerInitTop, right: g.O.x, bottom: g.w3.bottom, started: true, headReady: false, dragging: false };
+    } else if (t < 1410) {
+      const p = easeTravel(segment(t, 960, 1410));
+      const right = lerp(g.O.x, g.w3.right - 6, p);
+      n3 = { left: g.w3.left, top: g.lowerInitTop, right: right, bottom: g.w3.bottom, started: true, headReady: false, dragging: true };
+    } else if (t < 1520) {
+      const p = easeSnap(segment(t, 1410, 1520));
+      const right = lerp(g.w3.right - 6, g.w3.right, p);
+      n3 = { left: g.w3.left, top: g.lowerInitTop, right: right, bottom: g.w3.bottom, started: true, headReady: false, dragging: true };
+    } else if (t < 1650) {
+      n3 = { left: g.w3.left, top: g.lowerInitTop, right: g.w3.right, bottom: g.w3.bottom, started: true, headReady: true, dragging: false };
+    } else if (t < 1760) {
+      const p = easeSnap(segment(t, 1650, 1760));
+      const top = lerp(g.lowerInitTop, g.w3.top, p);
+      n3 = { left: g.w3.left, top: top, right: g.w3.right, bottom: g.w3.bottom, started: true, headReady: true, dragging: true };
+    } else {
+      n3 = { left: g.w3.left, top: g.w3.top, right: g.w3.right, bottom: g.w3.bottom, started: true, headReady: true, dragging: false };
+    }
+    n3.edge = edge;
+
+    /* Window header typing (§3.2): user names stay ink; only the task is typed. */
+    const task1 = demoTypedText(t, [[1500, "新建", 65], [1690, "笔记", 65]]);
+    const task2 = demoTypedText(t, [[840, "连续", 65], [1050, "编辑", 65]]);
+    const task3 = demoTypedText(t, [[2150, "保存后", 65], [2360, "重开", 65]]);
+    const shiftP = easeTravel(segment(t, 2080, 2330));
+    const taskShift = t < 2080 ? 6 : 6 * (1 - shiftP);
+    n1.task = task1;
+    n1.caret = n1.headReady && ((t >= 1500 && t < 2080) || (t >= 1400 && t < 1500));
+    n1.taskShift = taskShift;
+    n2.task = task2;
+    n2.caret = n2.headReady && t >= 840 && t < 1380;
+    n3.task = task3;
+    n3.caret = n3.headReady && t >= 2150 && t < 2650;
+    return { n1: n1, n2: n2, n3: n3 };
+  }
+
+  function demoGatherSlots(g) {
+    const R = g.R;
+    return {
+      c1: { x: g.O.x - R * 0.707, y: g.O.y - R * 0.707 },
+      c2: { x: g.O.x + R * 0.707, y: g.O.y - R * 0.707 },
+      c3: { x: g.O.x, y: g.O.y + R },
+    };
+  }
+
+  function demoGatherStarts(g) {
+    const s = g.scale;
+    return {
+      c1: { x: g.O.x - 84 * s, y: g.O.y - 52 * s },
+      c2: { x: g.O.x + 94 * s, y: g.O.y - 48 * s },
+      c3: { x: g.O.x, y: g.O.y + 86 * s },
+    };
+  }
+
+  function setTitleInk(progress) {
+    const accent = $(".title-accent");
+    if (accent) accent.style.setProperty("--ink", (clamp01(progress) * 100).toFixed(2) + "%");
+  }
+
+  function clearTitleInk() {
+    const accent = $(".title-accent");
+    if (accent) accent.style.removeProperty("--ink");
+  }
+
+  function demoTaskStart(rect, g) {
+    return rect.left + (g.mobile ? 76 : 92);
+  }
+
+  function demoCharWidth(g) {
+    return g.mobile ? 12 : 14;
+  }
+
+  function demoPointerAt(key, t, g, rects) {
+    const headH = g.headH;
+    const R = g.R;
+    const charW = demoCharWidth(g);
+    const slots = demoGatherSlots(g);
+    const starts = demoGatherStarts(g);
+    let x = g.O.x;
+    let y = g.O.y;
+    let rot = 0;
+    let tool = "arrow";
+    let phase = "hold";
+    let visible = true;
+    let fade = 1;
+
+    if (key === "c1") {
+      const sub = g.sub;
+      const titleStart = sub ? { x: sub.left + 2, y: sub.bottom + 2 } : { x: g.w1.left, y: g.w1.top };
+      const titleEnd = sub ? { x: sub.right + 2, y: sub.bottom - 2 } : titleStart;
+      const headStart = { x: g.w1.left + (g.mobile ? 10 : 12), y: g.w1.top + headH - 2 };
+      const headEnd = { x: g.w1.right - (g.mobile ? 10 : 12), y: g.w1.top + headH - 2 };
+      const gestureStart = g.mobile ? headStart : titleStart;
+      const gestureEnd = g.mobile ? headEnd : titleEnd;
+      const n1 = rects.n1;
+      const taskX = (text) => demoTaskStart(n1, g) + text.length * charW;
+      const inner = g.mobile ? { x: g.w1.left + 18, y: g.w1.top + 70 } : { x: g.w1.left + 28, y: g.w1.top + 110 };
+      const headMark = { x: g.w1.left + (g.mobile ? 30 : 42), y: g.w1.top + headH / 2 };
+
+      if (t < 300) {
+        const p = easeTravel(segment(t, 0, 280));
+        const pos = demoFlight(starts.c1, slots.c1, p, 0);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(starts.c1, slots.c1, p, 0, t, 0, 280);
+        phase = "gather";
+      } else if (t < 460) {
+        const p = easeTravel(segment(t, 300, 460));
+        const bow = Math.hypot(gestureStart.x - slots.c1.x, gestureStart.y - slots.c1.y) * g.bow;
+        const pos = demoFlight(slots.c1, gestureStart, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(slots.c1, gestureStart, p, bow, t, 300, 460);
+        phase = "fly";
+      } else if (t < 540) {
+        x = gestureStart.x;
+        y = gestureStart.y;
+      } else if (t < 920) {
+        const p = easeDraw(segment(t, 540, 920));
+        x = lerp(gestureStart.x, gestureEnd.x, p);
+        y = lerp(gestureStart.y, gestureEnd.y, p);
+        phase = "draw";
+      } else if (t < 940) {
+        x = gestureEnd.x;
+        y = gestureEnd.y;
+      } else if (t < 1040) {
+        const p = easeTravel(segment(t, 940, 1040));
+        const bow = Math.hypot(g.A.x - gestureEnd.x, g.A.y - gestureEnd.y) * g.bow;
+        const pos = demoFlight(gestureEnd, g.A, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(gestureEnd, g.A, p, bow, t, 940, 1040);
+        phase = "fly";
+      } else if (t < 1400) {
+        const p = easeTravel(segment(t, 1040, 1400));
+        const pos = demoFlight(g.A, { x: g.divInit, y: g.w1.bottom }, p, 0);
+        x = pos.x;
+        y = pos.y;
+        phase = "drag";
+      } else if (t < 1500) {
+        const from = { x: g.divInit, y: g.w1.bottom };
+        const to = { x: demoTaskStart(n1, g), y: n1.top + headH / 2 };
+        const p = easeTravel(segment(t, 1400, 1500));
+        const bow = Math.hypot(to.x - from.x, to.y - from.y) * g.bow;
+        const pos = demoFlight(from, to, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(from, to, p, bow, t, 1400, 1500);
+        phase = "fly";
+      } else if (t < 2080) {
+        const text = demoTypedText(t, [[1500, "新建", 65], [1690, "笔记", 65]]);
+        x = taskX(text) + 1;
+        y = n1.top + headH / 2;
+        tool = "ibeam";
+      } else if (t < 2330) {
+        const text = "新建笔记";
+        const p = easeTravel(segment(t, 2080, 2330));
+        const from = { x: taskX(text) + 1, y: n1.top + headH / 2 };
+        const to = { x: demoTaskStart(n1, g) + text.length * charW * 0.72, y: n1.top + headH / 2 };
+        const shift = 6 * (1 - easeTravel(p));
+        x = lerp(from.x, to.x, p);
+        y = lerp(from.y, to.y, p) + shift;
+        phase = "drag";
+      } else if (t < 2380) {
+        x = demoTaskStart(n1, g) + 4 * charW * 0.72;
+        y = n1.top + headH / 2;
+      } else if (t < 2650) {
+        const from = { x: demoTaskStart(n1, g) + 4 * charW * 0.72, y: n1.top + headH / 2 };
+        const p = easeTravel(segment(t, 2380, 2640));
+        const bow = Math.hypot(inner.x - from.x, inner.y - from.y) * g.bow;
+        const pos = demoFlight(from, inner, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = t < 2640 ? demoFlightRotation(from, inner, p, bow, t, 2380, 2640) : 0;
+        phase = t < 2640 ? "fly" : "hold";
+      } else if (t < 2980) {
+        const to = { x: g.O.x - R, y: g.O.y };
+        const p = easeTravel(segment(t, 2650, 2850));
+        const bow = Math.hypot(to.x - inner.x, to.y - inner.y) * g.bow;
+        const pos = demoFlight(inner, to, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = t < 2850 ? demoFlightRotation(inner, to, p, bow, t, 2650, 2850) : 0;
+        phase = t < 2850 ? "fly" : "hold";
+      } else if (t < 3140) {
+        const from = { x: g.O.x - R, y: g.O.y };
+        const p = easeExit(segment(t, 2980, 3140));
+        const bow = Math.hypot(headMark.x - from.x, headMark.y - from.y) * g.bow;
+        const pos = demoFlight(from, headMark, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(from, headMark, p, bow, t, 2980, 3140);
+        phase = "exit";
+      } else {
+        x = headMark.x;
+        y = headMark.y;
+        visible = false;
+      }
+      if (t >= 430 && t < 940) tool = "pen";
+      else if (t >= 1460 && t < 2080) tool = "ibeam";
+      fade = t < 3080 ? 1 : 1 - segment(t, 3080, 3140);
+      if (t >= 3140) visible = false;
+    } else if (key === "c2") {
+      const n2 = rects.n2;
+      const midY = g.w1.top + (g.w1.bottom - g.w1.top) / 2;
+      const task0 = demoTaskStart(n2, g);
+      const headY = n2.top + headH / 2;
+      const clickPt = { x: g.w2.left + g.w2.width * 0.55, y: g.w2.top + headH / 2 };
+      const inner = g.mobile ? { x: g.w2.right - 18, y: g.w2.top + 70 } : { x: g.w2.right - 28, y: g.w2.top + 110 };
+      const headMark = { x: g.w2.left + (g.mobile ? 30 : 42), y: g.w2.top + headH / 2 };
+      const divPoint = { x: g.divInit, y: midY };
+
+      if (t < 365) {
+        const p = easeTravel(segment(t, 65, 340));
+        const pos = demoFlight(starts.c2, slots.c2, p, 0);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(starts.c2, slots.c2, p, 0, t, 65, 340);
+        phase = "gather";
+      } else if (t < 410) {
+        const to = { x: g.divInit, y: g.w1.bottom };
+        const p = easeTravel(segment(t, 365, 410));
+        const pos = demoFlight(slots.c2, to, p, 0);
+        x = pos.x;
+        y = pos.y;
+        phase = "fly";
+      } else if (t < 780) {
+        const p = easeTravel(segment(t, 410, 780));
+        const pos = demoFlight({ x: g.divInit, y: g.w1.bottom }, g.B, p, 0);
+        x = pos.x;
+        y = pos.y;
+        phase = "drag";
+      } else if (t < 840) {
+        const from = g.B;
+        const to = { x: task0, y: g.w2.top + headH / 2 };
+        const p = easeTravel(segment(t, 780, 840));
+        const bow = 8;
+        const pos = demoFlight(from, to, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(from, to, p, bow, t, 780, 840);
+        phase = "fly";
+      } else if (t < 1230) {
+        const text = demoTypedText(t, [[840, "连续", 65], [1050, "编辑", 65]]);
+        x = task0 + text.length * charW + 1;
+        y = headY;
+        tool = "ibeam";
+      } else if (t < 1400) {
+        const from = { x: task0 + 4 * charW + 1, y: headY };
+        const p = easeTravel(segment(t, 1230, 1400));
+        const bow = Math.hypot(divPoint.x - from.x, divPoint.y - from.y) * g.bow;
+        const pos = demoFlight(from, divPoint, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(from, divPoint, p, bow, t, 1230, 1400);
+        tool = "ibeam";
+        phase = "fly";
+      } else if (t < 1810) {
+        x = demoDividerAt(t, g);
+        y = midY;
+        tool = "cross";
+        phase = "drag";
+      } else if (t < 1840) {
+        x = g.O.x;
+        y = midY;
+        tool = "cross";
+      } else if (t < 2060) {
+        const from = { x: g.O.x, y: midY };
+        const p = easeTravel(segment(t, 1840, 2000));
+        const bow = Math.hypot(clickPt.x - from.x, clickPt.y - from.y) * g.bow;
+        const pos = demoFlight(from, clickPt, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = t < 2000 ? demoFlightRotation(from, clickPt, p, bow, t, 1840, 2000) : 0;
+        phase = t < 2000 ? "fly" : "hold";
+      } else if (t < 2220) {
+        x = clickPt.x;
+        y = clickPt.y;
+      } else if (t < 2650) {
+        const from = clickPt;
+        const p = easeTravel(segment(t, 2220, 2600));
+        const bow = Math.hypot(inner.x - from.x, inner.y - from.y) * g.bow;
+        const pos = demoFlight(from, inner, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = t < 2600 ? demoFlightRotation(from, inner, p, bow, t, 2220, 2600) : 0;
+        phase = t < 2600 ? "fly" : "hold";
+      } else if (t < 2980) {
+        const from = inner;
+        const to = { x: g.O.x + R, y: g.O.y };
+        const p = easeTravel(segment(t, 2700, 2900));
+        const bow = Math.hypot(to.x - from.x, to.y - from.y) * g.bow;
+        const pos = demoFlight(from, to, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = t < 2900 ? demoFlightRotation(from, to, p, bow, t, 2700, 2900) : 0;
+        phase = t < 2900 ? "fly" : "hold";
+      } else if (t < 3170) {
+        const from = { x: g.O.x + R, y: g.O.y };
+        const p = easeExit(segment(t, 3040, 3170));
+        const bow = Math.hypot(headMark.x - from.x, headMark.y - from.y) * g.bow;
+        const pos = demoFlight(from, headMark, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(from, headMark, p, bow, t, 3040, 3170);
+        phase = "exit";
+      } else {
+        x = headMark.x;
+        y = headMark.y;
+        visible = false;
+      }
+      if (t >= 370 && t < 800) tool = "cross";
+      else if (t >= 800 && t < 1340) tool = "ibeam";
+      else if (t >= 1340 && t < 1830) tool = "cross";
+      else tool = "arrow";
+      fade = t < 3110 ? 1 : 1 - segment(t, 3110, 3170);
+      if (t >= 3170) visible = false;
+    } else {
+      /* c3 小岚 */
+      const n3 = rects.n3;
+      const headY = n3.top + headH / 2;
+      const bottomInner = { x: g.O.x, y: g.w3.bottom - 14 };
+      const headMark = { x: g.w3.left + (g.mobile ? 30 : 42), y: g.w3.top + headH / 2 };
+      const topGrab = { x: g.topGrabX, y: g.lowerInitTop };
+
+      if (t < 425) {
+        const p = easeTravel(segment(t, 125, 380));
+        const pos = demoFlight(starts.c3, slots.c3, p, 0);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(starts.c3, slots.c3, p, 0, t, 125, 380);
+        phase = "gather";
+      } else if (t < 460) {
+        const to = { x: g.O.x, y: g.lowerInitTop };
+        const p = easeTravel(segment(t, 425, 460));
+        const pos = demoFlight(slots.c3, to, p, 0);
+        x = pos.x;
+        y = pos.y;
+        phase = "fly";
+      } else if (t < 820) {
+        const p = easeTravel(segment(t, 460, 820));
+        const pos = demoFlight({ x: g.O.x, y: g.lowerInitTop }, g.C, p, 0);
+        x = pos.x;
+        y = pos.y;
+        phase = "drag";
+      } else if (t < 960) {
+        const p = easeTravel(segment(t, 820, 960));
+        const pos = demoFlight(g.C, { x: g.O.x, y: g.w3.bottom }, p, 0);
+        x = pos.x;
+        y = pos.y;
+        phase = "drag";
+      } else if (t < 1410) {
+        const p = easeTravel(segment(t, 960, 1410));
+        x = lerp(g.O.x, g.w3.right - 6, p);
+        y = g.w3.bottom;
+        phase = "drag";
+      } else if (t < 1520) {
+        const p = easeSnap(segment(t, 1410, 1520));
+        x = lerp(g.w3.right - 6, g.w3.right, p);
+        y = g.w3.bottom;
+        phase = "drag";
+      } else if (t < 1650) {
+        const p = easeTravel(segment(t, 1520, 1650));
+        const bow = Math.hypot(topGrab.x - g.D.x, topGrab.y - g.D.y) * g.bow;
+        const pos = demoFlight(g.D, topGrab, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(g.D, topGrab, p, bow, t, 1520, 1650);
+        phase = "fly";
+      } else if (t < 1760) {
+        const p = easeSnap(segment(t, 1650, 1760));
+        x = g.topGrabX;
+        y = lerp(g.lowerInitTop, g.w3.top, p);
+        phase = "drag";
+      } else if (t < 1800) {
+        x = g.topGrabX;
+        y = g.w3.top;
+      } else if (t < 2150) {
+        const from = { x: g.topGrabX, y: g.w3.top };
+        const to = { x: demoTaskStart(n3, g), y: headY };
+        const p = easeTravel(segment(t, 1800, 1940));
+        const bow = Math.hypot(to.x - from.x, to.y - from.y) * g.bow;
+        const pos = demoFlight(from, to, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = t < 1940 ? demoFlightRotation(from, to, p, bow, t, 1800, 1940) : 0;
+        phase = t < 1940 ? "fly" : "hold";
+      } else if (t < 2650) {
+        const text = demoTypedText(t, [[2150, "保存后", 65], [2360, "重开", 65]]);
+        x = demoTaskStart(n3, g) + text.length * charW + 1;
+        y = headY;
+        tool = "ibeam";
+      } else if (t < 2700) {
+        const from = { x: demoTaskStart(n3, g) + 5 * charW + 1, y: headY };
+        const p = easeTravel(segment(t, 2650, 2700));
+        const pos = demoFlight(from, bottomInner, p, 0);
+        x = pos.x;
+        y = pos.y;
+        phase = "fly";
+      } else if (t < 2980) {
+        const to = { x: g.O.x, y: g.O.y + R };
+        const p = easeTravel(segment(t, 2750, 2950));
+        const bow = Math.hypot(to.x - bottomInner.x, to.y - bottomInner.y) * g.bow;
+        const pos = demoFlight(bottomInner, to, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = t < 2950 ? demoFlightRotation(bottomInner, to, p, bow, t, 2750, 2950) : 0;
+        phase = t < 2950 ? "fly" : "hold";
+      } else if (t < 3200) {
+        const from = { x: g.O.x, y: g.O.y + R };
+        const p = easeExit(segment(t, 3100, 3200));
+        const bow = Math.hypot(headMark.x - from.x, headMark.y - from.y) * g.bow;
+        const pos = demoFlight(from, headMark, p, bow);
+        x = pos.x;
+        y = pos.y;
+        rot = demoFlightRotation(from, headMark, p, bow, t, 3100, 3200);
+        phase = "exit";
+      } else {
+        x = headMark.x;
+        y = headMark.y;
+        visible = false;
+      }
+      if (t >= 1840 && t < 2660) tool = "ibeam";
+      fade = t < 3140 ? 1 : 1 - segment(t, 3140, 3200);
+      if (t >= 3200) visible = false;
+    }
+
+    const fan = t < 430 || (t >= 2650 && t < 2980);
+    return {
+      x: x,
+      y: y,
+      rotation: rot,
+      tool: tool,
+      phase: phase,
+      visible: visible,
+      opacity: visible ? fade : 0,
+      fan: fan,
+    };
+  }
+
+  function demoPointerPositionOnly(key, t, g) {
+    const rects = demoWindowsAt(t, g);
+    return demoPointerAt(key, t, g, rects);
+  }
+
+  function demoTailsFor(key, t, g) {
+    const bounds = g.mobile ? g.canvas : g.stage;
+    const maxLen = g.mobile ? 32 : 64;
+    const span = 140;
+    const points = [];
+    for (let i = 0; i <= 6; i += 1) {
+      const ti = Math.max(0, t - span + (span * i) / 6);
+      const st = demoPointerPositionOnly(key, ti, g);
+      points.push({ t: ti, x: st.x, y: st.y, visible: st.visible });
+    }
+    const tailFade = (() => {
+      const now = demoPointerPositionOnly(key, t, g);
+      const recent = points[points.length - 1];
+      const prev = points[points.length - 2];
+      if (!now.visible) return 0;
+      if (Math.hypot(recent.x - prev.x, recent.y - prev.y) > 0.35) return 1;
+      /* Stopped: fade out over 120 ms from the last real movement. */
+      for (let i = points.length - 2; i >= 0; i -= 1) {
+        if (Math.hypot(points[i].x - now.x, points[i].y - now.y) > 2) {
+          const stopAge = Math.max(0, t - points[i].t);
+          return clamp01(1 - stopAge / 120);
+        }
+      }
+      return 0;
+    })();
+    if (tailFade <= 0.01 || !points[points.length - 1].visible) return { segments: [], tailFade: 0 };
+    /* Clamp to maxLen measured backwards from the arrow end. */
+    let acc = 0;
+    const kept = [points[points.length - 1]];
+    for (let i = points.length - 2; i >= 0; i -= 1) {
+      const a = kept[0];
+      const b = points[i];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (d < 0.01) {
+        kept.unshift(b);
+        continue;
+      }
+      if (acc + d > maxLen) {
+        const remain = maxLen - acc;
+        const frac = remain / d;
+        kept.unshift({ t: b.t, x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac });
+        acc = maxLen;
+        break;
+      }
+      acc += d;
+      kept.unshift(b);
+    }
+    const segments = [];
+    let total = 0;
+    for (let i = 1; i < kept.length; i += 1) {
+      total += Math.hypot(kept[i].x - kept[i - 1].x, kept[i].y - kept[i - 1].y);
+    }
+    if (total < 1.5) return { segments: [], tailFade: 0 };
+    let walked = 0;
+    for (let i = 1; i < kept.length; i += 1) {
+      const a = kept[i - 1];
+      const b = kept[i];
+      const d = Math.hypot(b.x - a.x, b.y - a.y);
+      if (d < 0.2) continue;
+      walked += d;
+      const ratio = walked / total;
+      segments.push({
+        x1: a.x,
+        y1: a.y,
+        x2: b.x,
+        y2: b.y,
+        width: 0.6 + 2.4 * ratio,
+        opacity: 0.36 * ratio * tailFade,
+      });
+    }
+    return { segments: segments, tailFade: tailFade };
+  }
+
+  function computeDemoTagFlip(el, key, state, point, allStates, g) {
+    const tag = el.querySelector(".ptr-tag");
+    if (!tag) return;
+    if (state.fan) {
+      if (key === "c1") el.classList.add("flip-x", "flip-y");
+      else if (key === "c2") {
+        el.classList.remove("flip-x");
+        el.classList.add("flip-y");
+      } else {
+        el.classList.remove("flip-x", "flip-y");
+      }
+      return;
+    }
+    const tagW = tag.offsetWidth || 52;
+    const tagH = tag.offsetHeight || 24;
+    const bounds = g.mobile ? g.canvas : g.stage;
+    const avoids = g.avoids.slice();
+    /* Avoid other demo pointers by 24 px. */
+    Object.keys(allStates).forEach((other) => {
+      if (other === key) return;
+      const s = allStates[other];
+      if (!s || !s.visible) return;
+      avoids.push({ left: s.x - 24, top: s.y - 24, right: s.x + 24, bottom: s.y + 24 });
+    });
+    /* Keep 24 px clear of the visitor's real pointer while decorating. */
+    if (state.visitorPointer && g.base) {
+      const vx = state.visitorPointer.x - g.base.left;
+      const vy = state.visitorPointer.y - g.base.top;
+      avoids.push({ left: vx - 24, top: vy - 24, right: vx + 24, bottom: vy + 24 });
+    }
+    const candidates = [
+      { fx: false, fy: false, left: point.x + 14, top: point.y + 16 },
+      { fx: true, fy: false, left: point.x + 4 - tagW, top: point.y + 16 },
+      { fx: false, fy: true, left: point.x + 14, top: point.y - 4 - tagH },
+      { fx: true, fy: true, left: point.x + 4 - tagW, top: point.y - 4 - tagH },
+    ];
+    let chosen = null;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const c = candidates[i];
+      const box = { left: c.left, top: c.top, right: c.left + tagW, bottom: c.top + tagH };
+      const inside = box.left >= bounds.left && box.top >= bounds.top && box.right <= bounds.right && box.bottom <= bounds.bottom;
+      if (!inside) continue;
+      if (avoids.some((a) => rectsIntersect(box, a))) continue;
+      chosen = c;
+      break;
+    }
+    if (!chosen) {
+      /* Fall back to the candidate with the least out-of-bounds/overlap. */
+      let bestScore = Infinity;
+      candidates.forEach((c) => {
+        const box = { left: c.left, top: c.top, right: c.left + tagW, bottom: c.top + tagH };
+        let score = 0;
+        if (box.left < bounds.left) score += bounds.left - box.left;
+        if (box.right > bounds.right) score += box.right - bounds.right;
+        if (box.top < bounds.top) score += bounds.top - box.top;
+        if (box.bottom > bounds.bottom) score += box.bottom - bounds.bottom;
+        avoids.forEach((a) => {
+          if (rectsIntersect(box, a)) score += 8;
+        });
+        if (score < bestScore) {
+          bestScore = score;
+          chosen = c;
+        }
+      });
+    }
+    el.classList.toggle("flip-x", Boolean(chosen && chosen.fx));
+    el.classList.toggle("flip-y", Boolean(chosen && chosen.fy));
+  }
+
+  function placeDemoNode(node, rect, opacity, extra) {
+    if (!node) return;
+    if (!rect || (extra && extra.hidden)) {
+      node.hidden = true;
+      return;
+    }
+    node.hidden = false;
+    node.style.left = rect.left.toFixed(2) + "px";
+    node.style.top = rect.top.toFixed(2) + "px";
+    node.style.width = Math.max(0, rect.width).toFixed(2) + "px";
+    node.style.height = Math.max(0, rect.height).toFixed(2) + "px";
+    node.style.opacity = opacity === undefined ? "1" : String(opacity);
+  }
+
+  function demoBoxAround(rect, pad) {
+    return {
+      left: rect.left - pad,
+      top: rect.top - pad,
+      width: rect.width + pad * 2,
+      height: rect.height + pad * 2,
+    };
+  }
+
+  function spawnDemoRing(layer, point, userKey) {
+    if (!layer) return;
+    const ring = document.createElement("div");
+    ring.className = "demo-click-ring";
+    ring.dataset.user = userKey;
+    ring.style.left = point.x.toFixed(2) + "px";
+    ring.style.top = point.y.toFixed(2) + "px";
+    layer.append(ring);
+    requestAnimationFrame(() => ring.classList.add("is-ringing"));
+    window.setTimeout(() => {
+      if (ring.parentNode) ring.parentNode.removeChild(ring);
+    }, 340);
+  }
+
+  function applyDemoFrame(t) {
+    const els = state.demoEls;
+    if (!els) return;
+    const g = state.demo.geo || (state.demo.geo = measureDemoGeometry());
+    if (!g) return;
+    const heroDemo = $("#hero-demo");
+    if (heroDemo) heroDemo.dataset.demoTime = String(Math.round(t));
+    const rects = demoWindowsAt(t, g);
+    const mobile = g.mobile;
+    const headH = g.headH;
+
+    /* Windows: absolute build geometry, header reveal, typed task, edge state. */
+    const windowEls = $$(".sample-window");
+    const keys = ["n1", "n2", "n3"];
+    windowEls.forEach((win, index) => {
+      const r = rects[keys[index]];
+      if (!r) return;
+      win.dataset.buildStarted = r.started ? "true" : "false";
+      win.dataset.buildEdge = r.edge;
+      win.classList.toggle("is-dragging", Boolean(r.dragging));
+      win.classList.toggle("head-ready", Boolean(r.headReady));
+      win.style.left = (r.left - g.winBox.left).toFixed(2) + "px";
+      win.style.top = (r.top - g.winBox.top).toFixed(2) + "px";
+      win.style.width = Math.max(0, r.right - r.left).toFixed(2) + "px";
+      win.style.height = Math.max(0, r.bottom - r.top).toFixed(2) + "px";
+      const taskEl = win.querySelector(".window-task");
+      if (taskEl) {
+        if (taskEl.textContent !== r.task) taskEl.textContent = r.task;
+        taskEl.dataset.empty = r.task ? "false" : "true";
+        taskEl.style.transform = r.taskShift ? "translateY(" + r.taskShift.toFixed(2) + "px)" : "";
+      }
+      let caret = win.querySelector(".task-caret");
+      if (!caret && r.caret && taskEl) {
+        caret = document.createElement("span");
+        caret.className = "task-caret";
+        caret.setAttribute("aria-hidden", "true");
+        taskEl.after(caret);
+      }
+      if (caret) caret.hidden = !r.caret;
+    });
+
+    /* Title ink (desktop) is drawn by 小禾's pen; mobile title is final at frame 0. */
+    if (mobile) {
+      setTitleInk(1);
+    } else {
+      setTitleInk(t >= 540 ? easeDraw(segment(t, 540, 920)) : 0);
+    }
+
+    /* Pointers + tails. */
+    const states = {};
+    ["c1", "c2", "c3"].forEach((key) => {
+      states[key] = demoPointerAt(key, t, g, rects);
+    });
+    ["c1", "c2", "c3"].forEach((key) => {
+      const el = els.pointers[key];
+      if (!el) return;
+      const st = states[key];
+      el.hidden = !st.visible;
+      el.style.transform = "translate(" + st.x.toFixed(2) + "px, " + st.y.toFixed(2) + "px)";
+      el.style.opacity = String(st.opacity);
+      el.dataset.tool = st.tool;
+      el.classList.toggle("is-collapsing", t >= (key === "c1" ? 3080 : key === "c2" ? 3110 : 3140));
+      const arrow = el.querySelector(".ptr-arrow");
+      if (arrow) arrow.style.transform = "rotate(" + st.rotation.toFixed(2) + "deg)";
+      if (st.visible) computeDemoTagFlip(el, key, st, st, states, g);
+      const tailInfo = st.visible ? demoTailsFor(key, t, g) : { segments: [] };
+      const paths = els.tailPaths[key] || [];
+      for (let i = 0; i < 6; i += 1) {
+        const node = paths[i];
+        if (!node) continue;
+        const seg = tailInfo.segments[i];
+        if (!seg || seg.opacity <= 0.005) {
+          node.style.display = "none";
+          continue;
+        }
+        node.style.display = "";
+        node.setAttribute(
+          "d",
+          "M" + seg.x1.toFixed(2) + " " + seg.y1.toFixed(2) + " L" + seg.x2.toFixed(2) + " " + seg.y2.toFixed(2)
+        );
+        node.setAttribute("stroke-width", seg.width.toFixed(2));
+        node.setAttribute("stroke-opacity", seg.opacity.toFixed(3));
+      }
+    });
+
+    /* Origin circle: gathered twice around O (diameter 32 desktop, scaled mobile). */
+    const ringR = g.R;
+    const ringAlpha =
+      t < 520
+        ? Math.min(segment(t, 0, 100), 1 - segment(t, 380, 520))
+        : t >= 2650 && t < 3000
+          ? Math.min(segment(t, 2650, 2720), 1 - segment(t, 2880, 3000))
+          : 0;
+    if (els.originRing) {
+      els.originRing.hidden = ringAlpha <= 0.01;
+      els.originRing.style.left = (g.O.x - ringR).toFixed(2) + "px";
+      els.originRing.style.top = (g.O.y - ringR).toFixed(2) + "px";
+      els.originRing.style.width = (ringR * 2).toFixed(2) + "px";
+      els.originRing.style.height = (ringR * 2).toFixed(2) + "px";
+      els.originRing.style.opacity = String(ringAlpha);
+    }
+
+    /* Selection: title "哪一步" (desktop) or left window head (mobile). */
+    if (els.selection) {
+      let sel = null;
+      if (mobile) {
+        if (t >= 440 && t < 1400) {
+          const p = easeDraw(segment(t, 440, 580));
+          const fade = 1 - segment(t, 1340, 1400);
+          const box = {
+            left: g.w1.left,
+            top: g.w1.top,
+            width: (g.w1.right - g.w1.left) * p,
+            height: headH,
+          };
+          sel = { box: box, opacity: fade };
+        }
+      } else if (g.sub && t >= 440 && t < 940) {
+        const p = easeDraw(segment(t, 440, 580));
+        const fade = 1 - segment(t, 900, 940);
+        const glyph = {
+          left: g.sub.left,
+          top: g.sub.cy - g.lineH / 2,
+          width: g.sub.width,
+          height: g.lineH,
+        };
+        const base = demoBoxAround(glyph, 5);
+        sel = { box: { left: base.left, top: base.top, width: base.width * p, height: base.height }, opacity: fade };
+      }
+      if (sel) {
+        placeDemoNode(els.selection, sel.box, sel.opacity);
+        $$(".sel-handle", els.selection).forEach((h) => {
+          h.style.opacity = sel.box.width >= (g.sub ? g.sub.width + 9 : 100) * 0.98 ? "1" : "0";
+        });
+      } else {
+        els.selection.hidden = true;
       }
     }
-    const last = keys[keys.length - 1];
-    return { x: last.x, y: last.y };
+
+    /* Mobile head underline (desktop uses the real title ink). */
+    if (mobile) {
+      if (!els.mobileStroke) {
+        const svg = svgEl("svg", { class: "demo-underlinestroke", "aria-hidden": "true" });
+        svg.style.left = "0";
+        svg.style.top = "0";
+        svg.style.width = "1px";
+        svg.style.height = "1px";
+        svg.setAttribute("overflow", "visible");
+        const path = svgEl("path", { d: "", pathLength: "1" });
+        path.style.stroke = "var(--user-c1)";
+        path.style.strokeWidth = "3";
+        path.style.strokeDasharray = "1";
+        svg.append(path);
+        els.layer.append(svg);
+        els.mobileStroke = { svg: svg, path: path };
+      }
+      const show = t >= 540 && t < 1400;
+      els.mobileStroke.svg.hidden = !show;
+      if (show) {
+        const p = easeDraw(segment(t, 540, 920));
+        const y = g.w1.top + headH - 2;
+        const x1 = g.w1.left + 10;
+        const x2 = g.w1.right - 10;
+        els.mobileStroke.path.setAttribute(
+          "d",
+          "M" + x1.toFixed(2) + " " + y.toFixed(2) + " L" + (x1 + (x2 - x1) * p).toFixed(2) + " " + (y - 4 * p).toFixed(2)
+        );
+        els.mobileStroke.path.style.opacity = String(1 - segment(t, 1340, 1400));
+      }
+    } else if (els.mobileStroke) {
+      els.mobileStroke.svg.hidden = true;
+    }
+
+    /* Orange right edge guide from N-02 down to D. */
+    const guideAlpha = Math.min(segment(t, 780, 820), 1 - segment(t, 980, 1060));
+    placeDemoNode(
+      els.guideOrange,
+      { left: g.B.x, top: g.w1.bottom, width: 0, height: Math.max(0, g.D.y - g.w1.bottom) },
+      guideAlpha * 0.85,
+      { hidden: guideAlpha <= 0.01 }
+    );
+
+    /* Alignment / ruler / spacing guides (only around landings). */
+    const alignVAlpha = Math.min(segment(t, 1510, 1560), 1 - segment(t, 1700, 1800));
+    placeDemoNode(
+      els.alignV,
+      { left: g.D.x, top: g.w1.top - 12, width: 0, height: g.D.y - g.w1.top + 24 },
+      alignVAlpha,
+      { hidden: alignVAlpha <= 0.01 }
+    );
+    const crossAlpha = Math.min(segment(t, 1400, 1460), 1 - segment(t, 2040, 2140));
+    placeDemoNode(
+      els.rulerH,
+      { left: g.O.x - 64, top: g.O.y - 9, width: 128, height: 9 },
+      crossAlpha,
+      { hidden: crossAlpha <= 0.01 }
+    );
+    placeDemoNode(
+      els.rulerV,
+      { left: g.O.x - 9, top: g.O.y - 64, width: 9, height: 128 },
+      crossAlpha,
+      { hidden: crossAlpha <= 0.01 }
+    );
+    const spacingAlpha = Math.min(segment(t, 1810, 1850), 1 - segment(t, 2020, 2120));
+    placeDemoNode(
+      els.spacingX,
+      { left: g.w1.right, top: g.w1.top + 54, width: g.gapX, height: 0 },
+      spacingAlpha,
+      { hidden: spacingAlpha <= 0.01 }
+    );
+    placeDemoNode(
+      els.spacingY,
+      { left: g.w3.left + 40, top: g.w1.bottom, width: 0, height: g.gapY },
+      spacingAlpha,
+      { hidden: spacingAlpha <= 0.01 }
+    );
+    const spacingLabel = "间距 " + Math.round(g.gapX);
+    if (els.hintSpacingX) {
+      const show = !mobile && spacingAlpha > 0.05;
+      els.hintSpacingX.hidden = !show;
+      if (show) {
+        els.hintSpacingX.textContent = spacingLabel;
+        els.hintSpacingX.style.left = (g.O.x - 28).toFixed(2) + "px";
+        els.hintSpacingX.style.top = (g.w1.top + 28).toFixed(2) + "px";
+        els.hintSpacingX.style.opacity = String(spacingAlpha);
+      }
+    }
+    if (els.hintSpacingY) {
+      const show = !mobile && spacingAlpha > 0.05;
+      els.hintSpacingY.hidden = !show;
+      if (show) {
+        els.hintSpacingY.textContent = "间距 " + Math.round(g.gapY);
+        els.hintSpacingY.style.left = (g.w3.left + 56).toFixed(2) + "px";
+        els.hintSpacingY.style.top = (g.O.y - 13).toFixed(2) + "px";
+        els.hintSpacingY.style.opacity = String(spacingAlpha);
+      }
+    }
+
+    /* Divider handle while 阿迅 holds and drags the upper divider. */
+    const divAlpha = Math.min(segment(t, 1400, 1430), 1 - segment(t, 1810, 1870));
+    if (divAlpha > 0.01) {
+      const midY = g.w1.top + (g.w1.bottom - g.w1.top) / 2;
+      placeDemoNode(els.dividerHandle, { left: demoDividerAt(t, g), top: midY, width: 0, height: 0 }, divAlpha);
+    } else {
+      els.dividerHandle.hidden = true;
+    }
+
+    /* Size box around the right upper window (1810–2120, removed by 阿迅). */
+    const dimAlpha = Math.min(segment(t, 1810, 1850), 1 - segment(t, 2120, 2220));
+    if (dimAlpha > 0.01) {
+      placeDemoNode(els.dimBox, { left: g.w2.left, top: g.w2.top, width: g.w2.width, height: g.w2.height }, dimAlpha);
+      if (els.hintSize) {
+        const show = !mobile && dimAlpha > 0.1;
+        els.hintSize.hidden = !show;
+        if (show) {
+          els.hintSize.textContent = Math.round(g.w2.width) + " × " + Math.round(g.w2.height);
+          els.hintSize.style.left = g.w2.left.toFixed(2) + "px";
+          els.hintSize.style.top = Math.max(4, g.w2.top - 30).toFixed(2) + "px";
+          els.hintSize.style.opacity = String(dimAlpha);
+        }
+      }
+    } else {
+      els.dimBox.hidden = true;
+      if (els.hintSize) els.hintSize.hidden = true;
+    }
+
+    /* Shared baseline guide while 小禾 settles the left task name. */
+    const baseAlpha = Math.min(segment(t, 2240, 2280), 1 - segment(t, 2420, 2520));
+    placeDemoNode(
+      els.baseline,
+      { left: g.w1.left - 12, top: g.w1.top + headH / 2 + 7, width: g.w2.right - g.w1.left + 24, height: 0 },
+      baseAlpha,
+      { hidden: baseAlpha <= 0.01 }
+    );
+
+    /* One-shot rings on release / click. */
+    const ringEvents = [
+      { key: "c1-n1", at: 1400, user: "c1", point: { x: g.divInit, y: g.w1.bottom } },
+      { key: "c1-base", at: 2330, user: "c1", point: { x: demoTaskStart(g.w1, g) + 40, y: g.w1.top + headH / 2 } },
+      { key: "c2-n2", at: 780, user: "c2", point: g.B },
+      { key: "c2-divider", at: 1810, user: "c2", point: { x: g.O.x, y: g.w1.top + (g.w1.bottom - g.w1.top) / 2 } },
+      { key: "c2-head", at: 2060, user: "c2", point: { x: g.w2.left + g.w2.width * 0.55, y: g.w2.top + headH / 2 } },
+      { key: "c3-right", at: 1520, user: "c3", point: g.D },
+      { key: "c3-lift", at: 1760, user: "c3", point: { x: g.topGrabX, y: g.w3.top } },
+    ];
+    state.demo.fired = state.demo.fired || {};
+    ringEvents.forEach((ev) => {
+      if (state.demo.fired[ev.key] || t < ev.at) return;
+      state.demo.fired[ev.key] = true;
+      spawnDemoRing(els.layer, ev.point, ev.user);
+    });
+  }
+
+  function resetDemoElements() {
+    const els = state.demoEls;
+    if (!els) return;
+    if (els.layer) {
+      $$(".demo-click-ring", els.layer).forEach((node) => node.remove());
+    }
+    ["c1", "c2", "c3"].forEach((key) => {
+      const el = els.pointers[key];
+      if (el) {
+        el.hidden = true;
+        el.classList.remove("flip-x", "flip-y", "is-collapsing");
+        el.style.opacity = "";
+        el.style.transform = "";
+      }
+      (els.tailPaths[key] || []).forEach((node) => {
+        node.style.display = "none";
+      });
+    });
+    [
+      els.originRing,
+      els.selection,
+      els.dimBox,
+      els.guideOrange,
+      els.alignV,
+      els.alignH,
+      els.rulerV,
+      els.rulerH,
+      els.spacingX,
+      els.spacingY,
+      els.hintSpacingX,
+      els.hintSpacingY,
+      els.hintSize,
+      els.baseline,
+      els.dividerHandle,
+    ].forEach((node) => {
+      if (node) node.hidden = true;
+    });
+    if (els.mobileStroke) els.mobileStroke.svg.hidden = true;
+    clearTitleInk();
   }
 
   function setWindowsBuiltFinal() {
+    const heroDemo = $("#hero-demo");
+    if (heroDemo) heroDemo.classList.remove("demo-building");
+    const winsEl = $("#sample-windows");
+    if (winsEl) winsEl.style.height = "";
     $$(".sample-window").forEach((win) => {
       win.dataset.built = "true";
+      win.dataset.buildStarted = "true";
+      win.dataset.buildEdge = "final";
+      win.classList.remove("is-dragging");
+      win.classList.add("head-ready");
+      win.style.left = "";
+      win.style.top = "";
+      win.style.width = "";
+      win.style.height = "";
       win.style.transform = "";
+      const taskEl = win.querySelector(".window-task");
+      if (taskEl) {
+        taskEl.textContent = win.dataset.task || taskEl.textContent || "";
+        taskEl.dataset.empty = taskEl.textContent ? "false" : "true";
+        taskEl.style.transform = "";
+      }
+      $$(".task-caret", win).forEach((node) => node.remove());
       const canvas = win.querySelector(".frame-canvas");
       if (canvas) canvas.style.clipPath = "";
     });
+    clearTitleInk();
   }
 
   function hideDemoLayer() {
     const layer = $("#tj-demo-layer");
     if (layer) layer.hidden = true;
+    resetDemoElements();
   }
 
   function setModeDemo() {
@@ -2890,27 +4228,30 @@
 
   function setModeSample() {
     state.mode = "sample";
-    const badge = $("#demo-mode-badge");
-    if (badge) badge.hidden = true;
-    const title = $("#sample-title");
-    if (title) {
-      if (state.sample) title.textContent = "样例回放 · " + state.sample.productName + " · 3 个独立浏览器";
-      title.hidden = false;
-    }
     const demoRoot = $("#hero-demo");
     if (demoRoot) demoRoot.dataset.demoState = "sample";
     updateSampleStatusUi();
   }
 
   function prepareDemoWindows() {
-    // Replaying the build starts from empty placeholder windows: no sample
-    // frames, landing points, step text or completed feedback may remain.
+    // Replaying the build starts from empty geometry: no sample frames, landing
+    // points, step text or completed feedback may remain.
     state.sampleTime = 0;
     state.sampleShowingStill = false;
     state.sampleFrameSizes = {};
     state.sampleTagSizes = {};
+    const heroDemo = $("#hero-demo");
+    if (heroDemo) heroDemo.dataset.demoTime = "0";
+    state.demo.fired = {};
     $$(".sample-window").forEach((win) => {
       win.dataset.built = "false";
+      win.dataset.buildStarted = "false";
+      delete win.dataset.buildEdge;
+      win.classList.remove("is-dragging", "head-ready");
+      win.style.left = "";
+      win.style.top = "";
+      win.style.width = "";
+      win.style.height = "";
       win.style.transform = "";
       delete win.dataset.step;
       delete win.dataset.snapshot;
@@ -2919,9 +4260,16 @@
       delete win.dataset.cropViewport;
       delete win.dataset.cropFrame;
       delete win.dataset.viewport;
+      const taskEl = win.querySelector(".window-task");
+      if (taskEl) {
+        taskEl.textContent = "";
+        taskEl.dataset.empty = "true";
+        taskEl.style.transform = "";
+      }
+      $$(".task-caret", win).forEach((node) => node.remove());
       const canvas = win.querySelector(".frame-canvas");
       if (canvas) {
-        canvas.style.clipPath = "inset(0 100% 0 0)";
+        canvas.style.clipPath = "";
         canvas.style.width = "";
         canvas.style.transform = "";
         $$(".sample-ripple", canvas).forEach((node) => {
@@ -2950,6 +4298,7 @@
     $$("[data-thumb-img]").forEach((img) => img.removeAttribute("src"));
     resetSampleRuntime();
     updateScrub(0);
+    setTitleInk(0);
   }
 
   function cancelDemo() {
@@ -2959,239 +4308,6 @@
     }
     state.demo.running = false;
     state.demo.hiddenPaused = false;
-  }
-
-  function applyDemoFrame(t) {
-    const els = state.demoEls;
-    if (!els) return;
-    if (t >= DEMO_SWITCH_MS) {
-      // 2820–3100 ms: design pointers have settled and exited; windows stay
-      // as final placeholder outlines until the 3100 ms handoff.
-      els.layer.hidden = true;
-      setWindowsBuiltFinal();
-      return;
-    }
-    const geo = state.demo.geo || (state.demo.geo = measureDemoGeometry());
-    const full = geo.full;
-    const sub = geo.sub;
-    const wins = geo.wins;
-    const headers = geo.headers;
-    if (!full || wins.length < 3 || headers.length < 3) return;
-    const w1 = wins[0];
-    const w2 = wins[1];
-    const w3 = wins[2];
-    const h1r = headers[0];
-    const h2r = headers[1];
-    const h3r = headers[2];
-    const logo = geo.logo;
-    const origin = (i) => ({ x: logo.left + i * 18, y: 6 + i * 6 });
-    const titlePress = { x: full.left - 18, y: full.top + 12 };
-    const titleEnd = { x: full.right + 4, y: full.bottom - 4 };
-    const rightBlank = { x: w3.right + 8, y: w3.top - 18 };
-    const leftCanvas = { x: w1.left - 26, y: w1.top - 26 };
-    const fadeOut = t > 2660 ? 1 - clamp01((t - 2660) / 160) : 1;
-
-    // Mia: gather near mark -> title drag -> I-beam typing -> settle into left header.
-    let miaPoint;
-    let miaOpacity = 1;
-    if (t < 240) {
-      miaPoint = {
-        x: lerp(origin(0).x, titlePress.x, easeInOut(clamp01(t / 240))),
-        y: lerp(origin(0).y, titlePress.y, easeInOut(clamp01(t / 240))),
-      };
-    } else if (t < 680) {
-      const p = easeInOut(clamp01((t - 240) / 440));
-      miaPoint = { x: lerp(titlePress.x, titleEnd.x, p), y: lerp(titlePress.y, titleEnd.y, p) };
-    } else if (t < 2120) {
-      miaPoint = { x: sub ? sub.left - 2 : titlePress.x, y: sub ? sub.top + 10 : titlePress.y };
-      miaOpacity = 0;
-    } else {
-      const start = { x: w1.left - 22, y: w1.top + 12 };
-      const p = easeOutCubic(clamp01((t - 2120) / 320));
-      miaPoint = { x: lerp(start.x, h1r.left + 28, p), y: lerp(start.y, h1r.top + 20, p) };
-      miaOpacity = fadeOut;
-    }
-    positionDemoPointer(els.Mia, miaPoint, geo.stageWidth, miaOpacity);
-
-    // Kai: gather -> left canvas -> pull three frames -> settle into middle header.
-    const kaiKeys = [
-      { t: 0, x: origin(1).x, y: origin(1).y },
-      { t: 80, x: origin(1).x, y: origin(1).y },
-      { t: 240, x: leftCanvas.x, y: leftCanvas.y },
-      { t: 720, x: w1.left, y: w1.top },
-      { t: 1000, x: w1.right, y: w1.bottom },
-      { t: 1040, x: w2.left, y: w2.top },
-      { t: 1320, x: w2.right, y: w2.bottom },
-      { t: 1360, x: w3.left, y: w3.top },
-      { t: 1780, x: w3.right, y: w3.bottom },
-      { t: 2120, x: w3.right, y: w3.bottom },
-      { t: 2440, x: h2r.left + 28, y: h2r.top + 20 },
-    ];
-    const kaiPoint = sampleKeys(kaiKeys, t);
-    positionDemoPointer(els.Kai, kaiPoint, geo.stageWidth, fadeOut);
-
-    // Lin: gather -> right blank -> around to third window -> ruler -> snap -> right header.
-    const linKeys = [
-      { t: 0, x: origin(2).x, y: origin(2).y },
-      { t: 160, x: origin(2).x, y: origin(2).y },
-      { t: 240, x: rightBlank.x, y: rightBlank.y },
-      { t: 820, x: w3.right - 8, y: w3.top + 18 },
-      { t: 1240, x: w1.left, y: w1.top - 12 },
-      { t: 1540, x: w3.right, y: w1.top - 12 },
-      { t: 1780, x: w3.right, y: w1.top - 12 },
-      { t: 2120, x: w3.right, y: w1.top - 12 },
-      { t: 2440, x: h3r.left + 28, y: h3r.top + 20 },
-    ];
-    const linPoint = sampleKeys(linKeys, t);
-    positionDemoPointer(els.Lin, linPoint, geo.stageWidth, fadeOut);
-
-    // Text selection box around the title, then around "哪一步".
-    let box = null;
-    if (t >= 240 && t < 680) {
-      const p = easeInOut(clamp01((t - 240) / 580));
-      box = { left: full.left, top: full.top, width: full.width * p, height: full.height * p };
-    } else if (t >= 680 && t < 820 && sub) {
-      const p = easeInOut(clamp01((t - 680) / 140));
-      box = {
-        left: lerp(full.left, sub.left, p),
-        top: lerp(full.top, sub.top, p),
-        width: lerp(full.width, sub.width, p),
-        height: lerp(full.height, sub.height, p),
-      };
-    } else if (t >= 820 && t < 1540 && sub) {
-      box = { left: sub.left, top: sub.top, width: sub.width, height: sub.height };
-    }
-    if (box) {
-      els.selection.hidden = false;
-      els.selection.style.left = box.left.toFixed(2) + "px";
-      els.selection.style.top = box.top.toFixed(2) + "px";
-      els.selection.style.width = Math.max(0, box.width).toFixed(2) + "px";
-      els.selection.style.height = Math.max(0, box.height).toFixed(2) + "px";
-    } else {
-      els.selection.hidden = true;
-    }
-
-    // Typing overlay over "哪一步" (never alters the real heading or layout).
-    if (sub && t >= 820 && t < 1540) {
-      els.typed.hidden = false;
-      const titleStyle = window.getComputedStyle($("#hero-title"));
-      els.typed.style.left = sub.left.toFixed(2) + "px";
-      els.typed.style.top = sub.top.toFixed(2) + "px";
-      els.typed.style.width = sub.width.toFixed(2) + "px";
-      els.typed.style.height = sub.height.toFixed(2) + "px";
-      els.typed.style.fontSize = titleStyle.fontSize;
-      els.typed.style.lineHeight = titleStyle.lineHeight;
-      els.typed.style.fontFamily = titleStyle.fontFamily;
-      els.typed.style.fontWeight = titleStyle.fontWeight;
-      const chars = clamp(Math.floor((t - 820) / 110), 0, 3);
-      els.typedText.textContent = "哪一步".slice(0, chars);
-      let caretVisible = false;
-      if (t >= 1150 && t < 1350) {
-        const phase = Math.floor((t - 1150) / 90);
-        caretVisible = phase !== 1;
-      }
-      els.caret.style.visibility = caretVisible ? "visible" : "hidden";
-      els.typed.style.opacity = t > 1480 ? String(1 - clamp01((t - 1480) / 60)) : "1";
-    } else {
-      els.typed.hidden = true;
-    }
-
-    // I-beam cursor for Mia.
-    if (t >= 680 && t < 1460 && sub) {
-      els.ibeam.hidden = false;
-      const p = t < 820 ? easeInOut(clamp01((t - 680) / 140)) : 1;
-      const baseX = lerp(full.left, sub.left, p) - 3;
-      const chars = clamp(Math.floor((t - 820) / 110), 0, 3);
-      let dx = t >= 820 ? (sub.width * chars) / 3 : 0;
-      if (t > 1400) dx += easeOutCubic(clamp01((t - 1400) / 60)) * 36;
-      const opacity = t > 1400 ? 1 - clamp01((t - 1400) / 100) : 1;
-      els.ibeam.style.transform = "translate(" + (baseX + dx).toFixed(2) + "px, " + (sub.top + 10).toFixed(2) + "px)";
-      els.ibeam.style.opacity = String(opacity);
-    } else {
-      els.ibeam.hidden = true;
-    }
-
-    // Kai pulls out three browser frames at 720 / 1040 / 1360 ms (420 ms each).
-    const starts = [720, 1040, 1360];
-    $$(".sample-window").forEach((win, index) => {
-      const p = clamp01((t - starts[index]) / 420);
-      win.dataset.built = p >= 1 ? "true" : "false";
-      const canvas = win.querySelector(".frame-canvas");
-      if (canvas) {
-        canvas.style.clipPath = p >= 1 ? "" : "inset(0 " + ((1 - p) * 100).toFixed(2) + "% 0 0)";
-      }
-      win.style.transform = "";
-    });
-    const win3El = $$(".sample-window")[2];
-    if (win3El && t >= starts[2] && t < 1780) {
-      const snapP = easeInOut(clamp01((t - 1560) / 220));
-      win3El.style.transform = "translateY(" + (6 * (1 - snapP)).toFixed(2) + "px)";
-    }
-
-    // Lin's ruler, alignment and spacing hints (1240–2180 ms).
-    if (t >= 1240 && t < 2180) {
-      const grow = easeOutCubic(clamp01((t - 1240) / 300));
-      const opacity = t > 2020 ? 1 - clamp01((t - 2020) / 160) : 1;
-      els.ruler.hidden = false;
-      els.ruler.style.left = w1.left.toFixed(2) + "px";
-      els.ruler.style.top = (w1.top - 12).toFixed(2) + "px";
-      els.ruler.style.width = Math.max(0, (w3.right - w1.left) * grow).toFixed(2) + "px";
-      els.ruler.style.opacity = String(opacity);
-    } else {
-      els.ruler.hidden = true;
-    }
-    if (t >= 1480 && t < 2100) {
-      const opacity = t > 1980 ? 1 - clamp01((t - 1980) / 120) : 1;
-      els.alignLine.hidden = false;
-      els.alignLine.style.left = w1.left.toFixed(2) + "px";
-      els.alignLine.style.top = (w1.top - 2).toFixed(2) + "px";
-      els.alignLine.style.width = Math.max(0, w3.right - w1.left).toFixed(2) + "px";
-      els.alignLine.style.opacity = String(opacity);
-      els.hintAlign.hidden = false;
-      els.hintAlign.style.left = (w2.left + 8).toFixed(2) + "px";
-      els.hintAlign.style.top = (w1.top - 44).toFixed(2) + "px";
-      els.hintAlign.style.opacity = String(opacity);
-    } else {
-      els.alignLine.hidden = true;
-      els.hintAlign.hidden = true;
-    }
-    if (t >= 1600 && t < 2020) {
-      els.spacing.hidden = false;
-      els.spacing.style.left = (w1.right + 6).toFixed(2) + "px";
-      els.spacing.style.top = (w1.top + 24).toFixed(2) + "px";
-      els.spacing.style.height = "64px";
-      els.hintSpacing.hidden = false;
-      els.hintSpacing.style.left = (w1.right + 14).toFixed(2) + "px";
-      els.hintSpacing.style.top = (w1.top + 102).toFixed(2) + "px";
-    } else {
-      els.spacing.hidden = true;
-      els.hintSpacing.hidden = true;
-    }
-
-    // Single illustrative click ring when Kai releases the first frame at 1140 ms.
-    if (t >= 1140 && t < 1320) {
-      const p = clamp01((t - 1140) / 180);
-      const size = lerp(10, 28, p);
-      els.ring.hidden = false;
-      els.ring.style.left = (w1.right - 8).toFixed(2) + "px";
-      els.ring.style.top = (w1.bottom - 8).toFixed(2) + "px";
-      els.ring.style.width = size.toFixed(2) + "px";
-      els.ring.style.height = size.toFixed(2) + "px";
-      els.ring.style.opacity = String(1 - p);
-    } else {
-      els.ring.hidden = true;
-    }
-
-    // Orange starting pen dot at 820 ms.
-    if (t >= 820 && t < 1080) {
-      els.penDot.hidden = false;
-      const p = clamp01((t - 820) / 260);
-      const penPos = { x: lerp(w1.left, w1.right, p), y: lerp(w1.top, w1.bottom, p) };
-      els.penDot.style.left = penPos.x.toFixed(2) + "px";
-      els.penDot.style.top = penPos.y.toFixed(2) + "px";
-    } else {
-      els.penDot.hidden = true;
-    }
   }
 
   function demoTick(now) {
@@ -3242,18 +4358,33 @@
     state.demo.elapsed = 0;
     state.demo.geo = null;
     state.sampleAutoplayPending = false;
-    prepareDemoWindows();
+    const heroDemo = $("#hero-demo");
+    if (heroDemo) heroDemo.classList.remove("demo-building");
     setModeDemo();
+    prepareDemoWindows();
     if (prefersReducedMotion()) {
       state.demo.skipped = true;
       finishDemo(false);
       return;
     }
     const layer = $("#tj-demo-layer");
-    if (layer) layer.hidden = false;
+    if (layer) {
+      layer.hidden = false;
+      $$(".demo-click-ring", layer).forEach((node) => node.remove());
+    }
+    const g = measureDemoGeometry();
+    state.demo.geo = g;
+    if (!g) {
+      state.demo.skipped = true;
+      finishDemo(false);
+      return;
+    }
+    const winsEl = $("#sample-windows");
+    if (winsEl) winsEl.style.height = g.gridHeight.toFixed(2) + "px";
+    if (heroDemo) heroDemo.classList.add("demo-building");
     state.demo.running = true;
-    state.demo.geo = measureDemoGeometry();
     state.demo.start = performance.now();
+    state.demo.fired = {};
     applyDemoFrame(0);
     state.demo.raf = requestAnimationFrame(demoTick);
   }
@@ -3276,11 +4407,14 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Scroll narrative sections                                           */
+  /* Scroll narrative sections — §3.3 pointer relays                     */
   /* ------------------------------------------------------------------ */
 
-  function makeSectionPointer(layer, userIndex, name) {
+  function makeSectionPointer(layer, userIndex, name, key) {
     const el = makePointer(userIndex, name);
+    el.dataset.key = key || "c" + userIndex;
+    addPointerTools(el, userIndex);
+    el.classList.add("section-pointer");
     el.hidden = true;
     layer.append(el);
     return el;
@@ -3308,18 +4442,15 @@
       duration: SCROLL_DURATIONS[section.dataset.scrollSection] || 800,
     };
     if (layer) {
-      ctrl.pointers.Mia = makeSectionPointer(layer, 1, "Mia");
-      ctrl.pointers.Kai = makeSectionPointer(layer, 2, "Kai");
-      ctrl.pointers.Lin = makeSectionPointer(layer, 3, "Lin");
+      ctrl.pointers.c1 = makeSectionPointer(layer, 1, "小禾", "c1");
+      ctrl.pointers.c2 = makeSectionPointer(layer, 2, "阿迅", "c2");
+      ctrl.pointers.c3 = makeSectionPointer(layer, 3, "小岚", "c3");
     }
     return ctrl;
   }
 
-  function measureScrollGeometry(ctrl) {
-    const section = ctrl.section;
-    const container = section.querySelector(".v2-container");
-    const base = container.getBoundingClientRect();
-    const rel = (el) => {
+  function scrollRel(base) {
+    return (el) => {
       if (!el) return null;
       const r = el.getBoundingClientRect();
       return {
@@ -3333,20 +4464,52 @@
         cy: r.top - base.top + r.height / 2,
       };
     };
+  }
+
+  function measureScrollGeometry(ctrl) {
+    const section = ctrl.section;
+    const parent = ctrl.layer ? ctrl.layer.parentElement : section;
+    const base = parent.getBoundingClientRect();
+    const rel = scrollRel(base);
     if (ctrl.kind === "evidence") {
-      const crops = $$(".evidence-figure .evidence-crop", section).map(rel);
-      return { crops: crops, width: base.width };
+      const figs = $$(".evidence-figure", section);
+      const signs = $$("[data-evidence-sign]", section);
+      const closeMark = $("[data-close-mark]", section);
+      return {
+        width: base.width,
+        height: base.height,
+        mobile: window.matchMedia && window.matchMedia("(max-width: 767px)").matches,
+        figs: figs.map(rel),
+        crops: $$(".evidence-figure .evidence-crop", section).map(rel),
+        rings: $$(".evidence-figure .diff-ring", section).map(rel),
+        signs: signs.map(rel),
+        closeMark: rel(closeMark),
+        closeLine: rel(closeMark ? closeMark.querySelector(".close-line") : null),
+      };
     }
     if (ctrl.kind === "fix") {
-      return { tag: rel($("#evidence-tag")), row: rel($("#p0-row")), width: base.width };
+      return {
+        width: base.width,
+        height: base.height,
+        mobile: window.matchMedia && window.matchMedia("(max-width: 767px)").matches,
+        row: rel($("#p0-row", section)),
+        tag: rel($("#evidence-tag", section)),
+        fixTags: $$(".fix-tag", section).map(rel),
+        cueStrong: rel($("[data-retest-cue] strong", section)),
+        cue: rel($("[data-retest-cue]", section)),
+      };
     }
     return {
-      message: rel($("#schematic-message")),
-      live: rel($("#agent-live-step")),
-      liveLink: rel($("#sample-live-link")),
-      report: rel($("#agent-report-step")),
-      reportLink: rel($("#sample-report-link")),
       width: base.width,
+      height: base.height,
+      message: rel($("#schematic-message", section)),
+      messageText: rel($("#schematic-message-text", section)),
+      live: rel($("#agent-live-step", section)),
+      liveLink: rel($("#sample-live-link", section)),
+      report: rel($("#agent-report-step", section)),
+      issueNum: rel($("#sample-issue-number", section)),
+      retest: rel($("#agent-retest-step", section)),
+      retestLink: rel($("#sample-retest-link", section)),
     };
   }
 
@@ -3357,12 +4520,58 @@
     });
   }
 
-  function showSectionPointer(ctrl, name, point, opacity) {
-    const el = ctrl.pointers[name];
+  function showSectionPointer(ctrl, key, point, opacity, tool) {
+    const el = ctrl.pointers[key];
     if (!el) return;
+    if (opacity !== undefined && opacity <= 0.001) {
+      el.hidden = true;
+      return;
+    }
     el.hidden = false;
-    const width = ctrl.geo ? ctrl.geo.width : window.innerWidth;
-    positionDemoPointer(el, point, width, opacity === undefined ? 1 : opacity);
+    el.dataset.tool = tool || "arrow";
+    elemsSetPointer(el, point, ctrl.geo ? ctrl.geo.width : window.innerWidth, opacity === undefined ? 1 : opacity);
+  }
+
+  function elemsSetPointer(el, point, stageWidth, opacity) {
+    el.style.transform = "translate(" + point.x.toFixed(2) + "px, " + point.y.toFixed(2) + "px)";
+    el.classList.toggle("flip-x", point.x > stageWidth - 84);
+    el.classList.toggle("flip-y", false);
+    el.style.opacity = opacity === undefined ? "1" : String(opacity);
+  }
+
+  function hidePointer(ctrl, key) {
+    const el = ctrl.pointers[key];
+    if (el) el.hidden = true;
+  }
+
+  function ensureScrollNode(ctrl, role, className) {
+    if (!ctrl.layer) return null;
+    let node = ctrl.layer.querySelector('[data-scroll-role="' + role + '"]');
+    if (!node) {
+      node = document.createElement("div");
+      node.dataset.scrollRole = role;
+      node.className = className;
+      node.hidden = true;
+      ctrl.layer.append(node);
+    }
+    return node;
+  }
+
+  function ensureScrollSvg(ctrl, role, className) {
+    if (!ctrl.layer) return null;
+    let svg = ctrl.layer.querySelector('[data-scroll-role="' + role + '"]');
+    if (!svg) {
+      svg = svgEl("svg", { class: className, "data-scroll-role": role, "aria-hidden": "true" });
+      svg.style.position = "absolute";
+      svg.style.left = "0";
+      svg.style.top = "0";
+      svg.style.width = "1px";
+      svg.style.height = "1px";
+      svg.style.overflow = "visible";
+      svg.hidden = true;
+      ctrl.layer.append(svg);
+    }
+    return svg;
   }
 
   function applyScrollFrame(ctrl, t) {
@@ -3370,160 +4579,384 @@
     const geo = ctrl.geo;
     if (!geo) return;
     if (ctrl.kind === "evidence") {
-      const crops = $$(".evidence-figure .evidence-crop", section);
-      const p0 = clamp01(t / 480);
-      const p1 = clamp01((t - 180) / 480);
-      if (crops[0]) crops[0].style.clipPath = p0 >= 1 ? "" : "inset(0 " + ((1 - p0) * 100).toFixed(2) + "% 0 0)";
-      if (crops[1]) crops[1].style.clipPath = p1 >= 1 ? "" : "inset(0 " + ((1 - p1) * 100).toFixed(2) + "% 0 0)";
-      const pAnnot = clamp01((t - 940) / 400);
-      const compare = $("#evidence-compare");
-      if (compare && !compare.classList.contains("annotations-hidden")) {
-        $$(".diff-annotation", section).forEach((node) => {
-          node.style.opacity = String(pAnnot);
-        });
-      }
-      const fade = t > 1180 ? 1 - clamp01((t - 1180) / 160) : 1;
-      const c0 = geo.crops[0];
-      const c1 = geo.crops[1];
-      if (c0 && c1) {
-        const saveStart = { x: c0.left - 40, y: c0.top + 20 };
-        const saveEnd = { x: c0.left + c0.width * 0.45, y: c0.top + c0.height * 0.4 };
-        const linP = easeOutCubic(clamp01((t - 0) / 480));
-        let linPoint = { x: lerp(saveStart.x, saveEnd.x, linP), y: lerp(saveStart.y, saveEnd.y, linP) };
-        if (t > 940) {
-          const back = easeOutCubic(clamp01((t - 940) / 300));
-          linPoint = { x: lerp(saveEnd.x, c0.left - 50, back), y: lerp(saveEnd.y, c0.bottom - 20, back) };
-        }
-        showSectionPointer(ctrl, "Lin", linPoint, fade);
+      const figs = $$(".evidence-figure", section);
+      const signs = $$("[data-evidence-sign]", section);
+      const closeLine = $("[data-close-mark] .close-line", section);
+      const mobile = geo.mobile;
+      /* 0–460 E09 sign (小岚) / 240–720 E10 sign (小禾). */
+      const applySign = (sign, signRect, fig, startT, endT, pointerKey) => {
+        if (!sign || !signRect || !fig) return;
+        const p = easeTravel(segment(t, startT, endT));
+        const dx = fig.left + 24 - signRect.left;
+        const dy = -(signRect.top + 32);
+        sign.style.transform = "translate(" + (dx * (1 - p)).toFixed(2) + "px, " + (dy * (1 - p)).toFixed(2) + "px)";
+        sign.style.opacity = String(0.35 + 0.65 * p);
+        const sx = fig.left + 28;
+        const sy = fig.top + 6;
+        const start = { x: fig.left + 24, y: -30 };
+        const pos = demoFlight(start, { x: sx, y: sy }, p, 0);
+        const fade = t > 1200 ? 1 - segment(t, 1200, 1340) : 1;
+        return { pos: pos, fade: fade, end: { x: sx, y: sy } };
+      };
+      const s0 = applySign(signs[0], geo.signs[0], geo.figs[0], 0, 460, "c3");
+      const s1 = applySign(signs[1], geo.signs[1], geo.figs[1], 240, 720, "c1");
 
-        const reopenStart = { x: c1.right + 40, y: c1.top + 20 };
-        const reopenEnd = { x: c1.left + c1.width * 0.55, y: c1.top + c1.height * 0.4 };
-        const kaiP = easeOutCubic(clamp01((t - 180) / 480));
-        let kaiPoint = { x: lerp(reopenStart.x, reopenEnd.x, kaiP), y: lerp(reopenStart.y, reopenEnd.y, kaiP) };
-        if (t > 940) {
-          const back = easeOutCubic(clamp01((t - 940) / 300));
-          kaiPoint = { x: lerp(reopenEnd.x, c1.right + 50, back), y: lerp(reopenEnd.y, c1.bottom - 20, back) };
-        }
-        showSectionPointer(ctrl, "Kai", kaiPoint, t < 180 ? 0 : fade);
-
-        const alignP = easeInOut(clamp01((t - 660) / 280));
-        const midGap = { x: (c0.right + c1.left) / 2, y: (c0.top + c1.top) / 2 };
-        let miaPoint = { x: lerp(midGap.x, c0.left + 24, alignP), y: lerp(midGap.y, c0.top + 24, alignP) };
-        if (t > 940) {
-          const back = easeOutCubic(clamp01((t - 940) / 300));
-          miaPoint = { x: lerp(miaPoint.x, midGap.x, back), y: lerp(miaPoint.y, midGap.y + 40, back) };
-        }
-        showSectionPointer(ctrl, "Mia", miaPoint, t < 660 ? 0 : fade);
+      /* 540–940 orange pen draws the close tick between the two images. */
+      const closeP = easeDraw(segment(t, 540, 940));
+      if (closeLine) {
+        closeLine.style.transformOrigin = mobile ? "left center" : "center top";
+        closeLine.style.transform = mobile ? "scaleX(" + closeP.toFixed(3) + ")" : "scaleY(" + closeP.toFixed(3) + ")";
       }
-    } else if (ctrl.kind === "fix") {
-      const tag = $("#evidence-tag");
-      const row = $("#p0-row");
-      if (tag && geo.tag && geo.row) {
-        const p = easeOutCubic(clamp01(t / 460));
-        tag.style.transform = "translate(" + (-(1 - p) * 140).toFixed(2) + "px, " + (-(1 - p) * 22).toFixed(2) + "px)";
-        tag.style.opacity = String(0.35 + 0.65 * p);
-        if (row) row.classList.toggle("is-highlighted", t < 680);
-        const startPt = { x: geo.tag.left - 130, y: geo.tag.top - 16 };
-        const endPt = { x: geo.tag.left + 22, y: geo.tag.top + 14 };
-        const linPoint = { x: lerp(startPt.x, endPt.x, p), y: lerp(startPt.y, endPt.y, p) };
-        if (t < 460) showSectionPointer(ctrl, "Lin", linPoint, 1);
-        else hidePointer(ctrl, "Lin");
-      }
-      if (geo.row) {
-        const q = clamp01((t - 460) / 220);
-        const gather = q <= 0.5 ? q * 2 : (1 - q) * 2;
-        const dir = t >= 460 ? 1 : 0;
-        if (dir) {
-          const miaStart = { x: geo.row.left - 20, y: geo.row.top + 34 };
-          const kaiStart = { x: geo.row.right + 20, y: geo.row.top + 34 };
-          const center = { x: geo.row.cx, y: geo.row.top + 18 };
-          const miaPoint = { x: lerp(miaStart.x, center.x - 26, gather), y: lerp(miaStart.y, center.y, gather) };
-          const kaiPoint = { x: lerp(kaiStart.x, center.x + 26, gather), y: lerp(kaiStart.y, center.y, gather) };
-          const opacity = 1 - clamp01((q - 0.75) / 0.25);
-          showSectionPointer(ctrl, "Mia", miaPoint, opacity);
-          showSectionPointer(ctrl, "Kai", kaiPoint, opacity);
+      const mark = geo.closeMark;
+      const lineBox = geo.closeLine;
+      let c2Point;
+      if (mobile && lineBox) {
+        const from = { x: lineBox.left - 16, y: lineBox.cy };
+        const to = { x: lineBox.right, y: lineBox.cy };
+        const approach = { x: lineBox.left - 40, y: lineBox.cy - 20 };
+        if (t < 540) {
+          const p = easeTravel(segment(t, 400, 540));
+          c2Point = demoFlight(approach, from, p, 0);
         } else {
-          hidePointer(ctrl, "Mia");
-          hidePointer(ctrl, "Kai");
+          c2Point = { x: lerp(from.x, to.x, closeP), y: lineBox.cy };
         }
+        const c2Fade = t > 960 ? 1 - segment(t, 960, 1080) : 1;
+        if (c2Point) showSectionPointer(ctrl, "c2", c2Point, c2Fade, "pen");
+      } else if (mark) {
+        const crop0 = geo.crops[0];
+        const from = { x: mark.cx, y: crop0.top + 8 };
+        const to = { x: mark.cx, y: crop0.bottom - 8 };
+        const approach = { x: mark.cx, y: crop0.top - 26 };
+        if (t < 540) {
+          const p = easeTravel(segment(t, 380, 540));
+          c2Point = demoFlight(approach, from, p, 0);
+        } else {
+          c2Point = { x: mark.cx, y: lerp(from.y, to.y, closeP) };
+        }
+        const c2Fade = t > 960 ? 1 - segment(t, 960, 1080) : 1;
+        if (c2Point) showSectionPointer(ctrl, "c2", c2Point, c2Fade, "pen");
       }
-    } else if (ctrl.kind === "agent") {
-      const textEl = $("#schematic-message-text");
-      if (textEl) {
-        const fullText = textEl.dataset.fullText || "测试这个网页";
-        const p = clamp01(t / 320);
-        const chars = Math.floor(p * fullText.length + 0.00001);
-        textEl.textContent = fullText.slice(0, chars);
-      }
-      const message = $("#schematic-message");
-      const live = $("#agent-live-step");
-      const report = $("#agent-report-step");
-      if (message) message.classList.toggle("is-typing", t < 320);
-      if (live) live.classList.toggle("is-highlighted", t >= 320 && t < 680);
-      if (report) report.classList.toggle("is-highlighted", t >= 620);
-      if (geo.message) {
-        const miaPoint = { x: geo.message.right - 24, y: geo.message.top + 16 };
-        showSectionPointer(ctrl, "Mia", miaPoint, t < 320 ? 1 : 0);
-      }
-      if (geo.live) {
-        const targetPt = geo.liveLink
-          ? { x: geo.liveLink.left + 18, y: geo.liveLink.top + 16 }
-          : { x: geo.live.left + 24, y: geo.live.top + 24 };
-        const p = easeOutCubic(clamp01((t - 320) / 300));
-        const startPt = { x: geo.width - 20, y: geo.live.top + 10 };
-        showSectionPointer(
-          ctrl,
-          "Kai",
-          { x: lerp(startPt.x, targetPt.x, p), y: lerp(startPt.y, targetPt.y, p) },
-          t < 320 ? 0 : t > 820 ? 1 - clamp01((t - 820) / 80) : 1
-        );
-      }
-      if (geo.report) {
-        const targetPt = geo.reportLink
-          ? { x: geo.reportLink.left + 18, y: geo.reportLink.top + 16 }
-          : { x: geo.report.left + 24, y: geo.report.top + 24 };
-        const p = easeOutCubic(clamp01((t - 620) / 280));
-        const startPt = { x: geo.width - 20, y: geo.report.bottom - 10 };
-        showSectionPointer(
-          ctrl,
-          "Lin",
-          { x: lerp(startPt.x, targetPt.x, p), y: lerp(startPt.y, targetPt.y, p) },
-          t < 620 ? 0 : t > 880 ? 1 - clamp01((t - 880) / 20) : 1
-        );
-      }
-    }
-  }
 
-  function hidePointer(ctrl, name) {
-    const el = ctrl.pointers[name];
-    if (el) el.hidden = true;
+      /* 820–1240 小岚 + 小禾 frame one changed word together. */
+      const pickAlpha = Math.min(segment(t, 820, 900), 1 - segment(t, 1180, 1280));
+      const frames = geo.rings.map((r) => (r ? demoBoxAround(r, 4) : null));
+      ["pick0", "pick1"].forEach((role, i) => {
+        const node = ensureScrollNode(ctrl, role, "demo-pick-frame");
+        if (!node) return;
+        const base = frames[i];
+        if (!base || pickAlpha <= 0.01) {
+          node.hidden = true;
+          return;
+        }
+        const grow = easeDraw(segment(t, 820, 900));
+        node.dataset.user = i === 0 ? "c3" : "c1";
+        node.hidden = false;
+        node.style.left = (base.left + (base.width * (1 - grow)) / 2).toFixed(2) + "px";
+        node.style.top = (base.top + (base.height * (1 - grow)) / 2).toFixed(2) + "px";
+        node.style.width = (base.width * grow).toFixed(2) + "px";
+        node.style.height = (base.height * grow).toFixed(2) + "px";
+        node.style.opacity = String(pickAlpha);
+      });
+
+      /* Ruler segments outside both figures at the changed row centre. */
+      const ring0 = geo.rings[0];
+      const ring1 = geo.rings[1];
+      const rulerAlpha = Math.min(segment(t, 900, 960), 1 - segment(t, 1180, 1280));
+      const rulerGrow = easeDraw(segment(t, 900, 1040));
+      const rulerLeft = ensureScrollNode(ctrl, "ruler-left", "demo-align-line is-horizontal");
+      const rulerRight = ensureScrollNode(ctrl, "ruler-right", "demo-align-line is-horizontal");
+      if (ring0 && ring1 && rulerAlpha > 0.01) {
+        const y = ring0.cy;
+        if (rulerLeft) {
+          rulerLeft.hidden = false;
+          rulerLeft.style.left = (geo.figs[0].left - 28).toFixed(2) + "px";
+          rulerLeft.style.top = y.toFixed(2) + "px";
+          rulerLeft.style.width = (26 * rulerGrow).toFixed(2) + "px";
+          rulerLeft.style.height = "1px";
+          rulerLeft.style.opacity = String(rulerAlpha);
+        }
+        if (rulerRight) {
+          rulerRight.hidden = false;
+          rulerRight.style.left = (geo.figs[1].right + 2).toFixed(2) + "px";
+          rulerRight.style.top = y.toFixed(2) + "px";
+          rulerRight.style.width = (26 * rulerGrow).toFixed(2) + "px";
+          rulerRight.style.height = "1px";
+          rulerRight.style.opacity = String(rulerAlpha);
+        }
+      } else {
+        if (rulerLeft) rulerLeft.hidden = true;
+        if (rulerRight) rulerRight.hidden = true;
+      }
+
+      /* Pointer positions: after pulling signs, move to the changed word. */
+      const fadeAll = t > 1200 ? 1 - segment(t, 1200, 1340) : 1;
+      if (s0 && frames[0]) {
+        let pos = s0.pos;
+        if (t >= 820) {
+          const p = easeTravel(segment(t, 820, 1040));
+          const target = { x: frames[0].left + frames[0].width + 10, y: frames[0].top + frames[0].height / 2 };
+          pos = demoFlight(s0.end, target, p, 0);
+        }
+        if (t < 400) {
+          /* Approach the top edge before pulling the sign. */
+          const p = easeTravel(segment(t, 0, 60));
+          pos = { x: pos.x, y: lerp(-30, pos.y, p) };
+        }
+        showSectionPointer(ctrl, "c3", pos, (t < 60 ? segment(t, 0, 60) : 1) * fadeAll, "arrow");
+      } else {
+        hidePointer(ctrl, "c3");
+      }
+      if (s1 && frames[1]) {
+        let pos = s1.pos;
+        if (t < 240) {
+          const approach = { x: geo.figs[1].right - 24, y: -30 };
+          const p = easeTravel(segment(t, 140, 240));
+          pos = { x: approach.x, y: lerp(-52, -30, p) };
+          showSectionPointer(ctrl, "c1", pos, p, "arrow");
+        } else if (t >= 820) {
+          const p = easeTravel(segment(t, 820, 1040));
+          const target = { x: frames[1].left - 10, y: frames[1].top + frames[1].height / 2 };
+          pos = demoFlight(s1.end, target, p, 0);
+          showSectionPointer(ctrl, "c1", pos, fadeAll, "arrow");
+        } else {
+          showSectionPointer(ctrl, "c1", pos, 1, "arrow");
+        }
+      } else {
+        hidePointer(ctrl, "c1");
+      }
+      if (t < 380 || t > 1080) hidePointer(ctrl, "c2");
+      return;
+    }
+
+    if (ctrl.kind === "fix") {
+      const row = geo.row;
+      const fixTags = $$(".fix-tag", section);
+      const steps = $$(".repro-steps li", section);
+      const cue = $("[data-retest-cue]", section);
+      const cueStrong = $("[data-retest-cue] strong", section);
+      const mobile = geo.mobile;
+      const carryP = easeTravel(segment(t, 0, 500));
+      const targets = geo.fixTags;
+      /* 0–500 小岚 (E09) + 小禾 (E10) carry the numbered signs to the row end. */
+      [0, 1].forEach((i) => {
+        const node = fixTags[i];
+        const target = targets[i];
+        if (!node || !target || !row) return;
+        const start = { x: row.left - 48, y: row.top + (i === 0 ? 8 : 42) };
+        const dx = start.x - target.left;
+        const dy = start.y - target.top;
+        node.style.transform = "translate(" + (dx * (1 - carryP)).toFixed(2) + "px, " + (dy * (1 - carryP)).toFixed(2) + "px)";
+        node.style.opacity = String(0.35 + 0.65 * carryP);
+        const key = i === 0 ? "c3" : "c1";
+        const from = { x: start.x - 8, y: start.y - 4 };
+        const to = { x: target.left - 8, y: target.top - 4 };
+        const pos = demoFlight(from, to, easeTravel(segment(t, i === 0 ? 0 : 40, i === 0 ? 460 : 500)), 0);
+        const fade = t > 460 ? 1 - segment(t, 460, 560) : 1;
+        showSectionPointer(ctrl, key, pos, fade, "arrow");
+      });
+
+      /* 320–760 阿迅 pulls the row bottom edge; steps reveal one by one. */
+      if (row) {
+        const pullP = easeTravel(segment(t, 320, 760));
+        const from = { x: row.left - 16, y: row.bottom + 28 };
+        const startEdge = { x: row.left, y: row.bottom };
+        const endEdge = { x: row.right, y: row.bottom };
+        let c2Pos;
+        if (t < 320) {
+          c2Pos = demoFlight(from, startEdge, easeTravel(segment(t, 240, 320)), 0);
+        } else if (t < 760) {
+          c2Pos = demoFlight(startEdge, endEdge, pullP, 0);
+        } else {
+          c2Pos = endEdge;
+        }
+        const c2Fade = t < 240 ? 0 : t > 800 ? 1 - segment(t, 800, 900) : 1;
+        const edgeLine = ensureScrollNode(ctrl, "row-edge", "demo-align-line is-horizontal");
+        if (edgeLine) {
+          const edgeAlpha = Math.min(segment(t, 320, 360), 1 - segment(t, 760, 820));
+          if (edgeAlpha > 0.01) {
+            edgeLine.hidden = false;
+            edgeLine.style.left = row.left.toFixed(2) + "px";
+            edgeLine.style.top = row.bottom.toFixed(2) + "px";
+            edgeLine.style.width = Math.max(0, c2Pos.x - row.left).toFixed(2) + "px";
+            edgeLine.style.height = "2px";
+            edgeLine.style.background = "var(--user-c2-line)";
+            edgeLine.style.opacity = String(edgeAlpha);
+          } else {
+            edgeLine.hidden = true;
+          }
+        }
+        showSectionPointer(ctrl, "c2", c2Pos, c2Fade, "arrow");
+        $$("#p0-row", section)[0].classList.toggle("is-highlighted", t >= 320 && t < 760);
+      }
+      steps.forEach((li, i) => {
+        const p = easeTravel(segment(t, 320 + i * 90, 520 + i * 90));
+        li.style.opacity = String(0.35 + 0.65 * p);
+        li.style.transform = "translateY(" + (6 * (1 - p)).toFixed(2) + "px)";
+      });
+
+      /* 760–1040 小岚 draws a short line under "再试这一项" (never checks/triggers). */
+      if (geo.cueStrong && cueStrong) {
+        const mark = ensureScrollNode(ctrl, "retest-line", "demo-align-line is-horizontal");
+        const drawP = easeDraw(segment(t, 760, 1040));
+        const start = { x: geo.cueStrong.left, y: geo.cueStrong.bottom + 4 };
+        const end = { x: geo.cueStrong.right, y: geo.cueStrong.bottom + 4 };
+        const from = { x: geo.cueStrong.left - 30, y: geo.cueStrong.bottom + 26 };
+        let c3Pos;
+        if (t < 760) {
+          const approach = easeTravel(segment(t, 660, 760));
+          const prev = t < 660 ? { x: row ? row.right : start.x, y: row ? row.top + 20 : start.y } : null;
+          c3Pos = prev ? demoFlight(prev, from, approach, 0) : from;
+        } else {
+          c3Pos = { x: lerp(start.x, end.x, drawP), y: start.y - 1 };
+        }
+        if (mark) {
+          const alpha = Math.min(segment(t, 760, 790), 1 - segment(t, 1040, 1100));
+          if (alpha > 0.01) {
+            mark.hidden = false;
+            mark.style.left = start.x.toFixed(2) + "px";
+            mark.style.top = start.y.toFixed(2) + "px";
+            mark.style.width = Math.max(0, (end.x - start.x) * drawP).toFixed(2) + "px";
+            mark.style.height = "2px";
+            mark.style.background = "var(--user-c3-line)";
+            mark.style.opacity = String(alpha);
+          } else {
+            mark.hidden = true;
+          }
+        }
+        const c3Fade = t < 660 ? 0 : t > 1040 ? 1 - segment(t, 1040, 1100) : 1;
+        showSectionPointer(ctrl, "c3", c3Pos, c3Fade, "pen");
+      }
+      return;
+    }
+
+    /* Agent section: 调用示意 */
+    const textEl = $("#schematic-message-text", section);
+    const bubble = $("#schematic-message", section);
+    const live = $("#agent-live-step", section);
+    const report = $("#agent-report-step", section);
+    const retest = $("#agent-retest-step", section);
+    if (textEl) {
+      const fullText = textEl.dataset.fullText || "试用笔记的保存与重开";
+      const p = clamp01(t / 420);
+      const chars = Math.min(fullText.length, Math.floor(p * fullText.length + 0.00001));
+      textEl.textContent = fullText.slice(0, chars);
+    }
+    if (bubble) bubble.classList.toggle("is-typing", t < 420);
+    if (live) live.classList.toggle("is-highlighted", t >= 300 && t < 820);
+    if (report) report.classList.toggle("is-highlighted", t >= 680 && t < 1100);
+    if (retest) retest.classList.toggle("is-highlighted", t >= 800 && t < 1100);
+
+    /* 0–420 小禾 I-beam types the request. */
+    if (geo.message && geo.messageText) {
+      const fullText = (textEl && textEl.dataset.fullText) || "试用笔记的保存与重开";
+      const typed = textEl ? textEl.textContent || "" : fullText;
+      const startSpot = { x: geo.messageText.left + 4, y: geo.messageText.top + 10 };
+      const flyIn = easeTravel(segment(t, 0, 80));
+      const pos = demoFlight({ x: geo.message.right - 10, y: geo.message.top + 14 }, { x: startSpot.x + typed.length * 15, y: startSpot.y }, flyIn, 0);
+      const fade = t < 420 ? 1 : 1 - segment(t, 420, 500);
+      if (t < 500) showSectionPointer(ctrl, "c1", pos, t < 80 ? flyIn : fade, "ibeam");
+      else hidePointer(ctrl, "c1");
+    }
+
+    /* 300–820 阿迅 pulls out the live link row. */
+    if (geo.live && geo.liveLink) {
+      const target = { x: geo.liveLink.left + 22, y: geo.liveLink.top + 14 };
+      const start = { x: geo.live.left + 4, y: geo.live.top - 22 };
+      const p = easeTravel(segment(t, 300, 820));
+      const pos = demoFlight(start, target, p, 24);
+      const fade = t < 300 ? 0 : t > 820 ? 1 - segment(t, 820, 900) : 1;
+      if (t < 900) showSectionPointer(ctrl, "c2", pos, fade, "arrow");
+      else hidePointer(ctrl, "c2");
+    }
+
+    /* 680–1100 小岚 pen connects issue number to the single retest entry. */
+    const linkSvg = ensureScrollSvg(ctrl, "link-line", "demo-link-line");
+    if (geo.issueNum && geo.retestLink && linkSvg) {
+      const a = { x: geo.issueNum.right, y: geo.issueNum.cy };
+      const b = { x: geo.retestLink.left, y: geo.retestLink.cy };
+      const ctrlPt = { x: (a.x + b.x) / 2 - 18, y: Math.min(a.y, b.y) - 26 };
+      const p = easeDraw(segment(t, 680, 1100));
+      let path = linkSvg.querySelector("path");
+      if (!path) {
+        path = svgEl("path", { d: "", pathLength: "1", fill: "none" });
+        path.style.stroke = "var(--user-c3-line)";
+        path.style.strokeWidth = "1.6";
+        path.style.strokeLinecap = "round";
+        path.style.strokeDasharray = "1";
+        linkSvg.append(path);
+      }
+      path.setAttribute(
+        "d",
+        "M" + a.x.toFixed(2) + " " + a.y.toFixed(2) + " Q" + ctrlPt.x.toFixed(2) + " " + ctrlPt.y.toFixed(2) + " " + b.x.toFixed(2) + " " + b.y.toFixed(2)
+      );
+      path.style.strokeDashoffset = String(1 - p);
+      const alpha = Math.min(segment(t, 680, 720), 1 - segment(t, 1080, 1160));
+      linkSvg.hidden = alpha <= 0.01;
+      linkSvg.style.opacity = String(alpha);
+      /* pointer follows the quadratic curve while drawing. */
+      const quad = (u) => ({
+        x: (1 - u) * (1 - u) * a.x + 2 * (1 - u) * u * ctrlPt.x + u * u * b.x,
+        y: (1 - u) * (1 - u) * a.y + 2 * (1 - u) * u * ctrlPt.y + u * u * b.y,
+      });
+      const from = { x: a.x - 26, y: a.y - 20 };
+      let pos;
+      if (t < 680) {
+        const approach = easeTravel(segment(t, 600, 680));
+        pos = demoFlight(from, a, approach, 0);
+      } else {
+        pos = quad(p);
+      }
+      const fade = t < 600 ? 0 : t > 1100 ? 1 - segment(t, 1100, 1160) : 1;
+      if (t < 1160) showSectionPointer(ctrl, "c3", pos, fade, "pen");
+      else hidePointer(ctrl, "c3");
+    } else if (linkSvg) {
+      linkSvg.hidden = true;
+    }
   }
 
   function applyScrollFinal(ctrl) {
     const section = ctrl.section;
     hideSectionPointers(ctrl);
     if (ctrl.layer) ctrl.layer.hidden = true;
-    $$(".evidence-figure .evidence-crop", section).forEach((node) => {
-      node.style.clipPath = "";
+    $$(".evidence-sign", section).forEach((node) => {
+      node.style.transform = "";
+      node.style.opacity = "";
     });
+    $$(".evidence-figure", section).forEach((fig) => fig.classList.add("is-annotated"));
     $$(".diff-annotation", section).forEach((node) => {
       node.style.opacity = "";
+    });
+    $$(".evidence-close-mark .close-line", section).forEach((node) => {
+      node.style.transform = "";
     });
     const tag = $("#evidence-tag", section);
     if (tag) {
       tag.style.transform = "";
       tag.style.opacity = "";
     }
+    $$(".fix-tag", section).forEach((node) => {
+      node.style.transform = "";
+      node.style.opacity = "";
+    });
+    $$(".repro-steps li", section).forEach((node) => {
+      node.style.opacity = "";
+      node.style.transform = "";
+    });
     const row = $("#p0-row", section);
     if (row) row.classList.remove("is-highlighted");
+    const cue = $("[data-retest-cue]", section);
+    if (cue) cue.classList.add("is-marked");
     const textEl = $("#schematic-message-text", section);
-    if (textEl) textEl.textContent = textEl.dataset.fullText || "测试这个网页";
+    if (textEl) textEl.textContent = textEl.dataset.fullText || "试用笔记的保存与重开";
     const message = $("#schematic-message", section);
     if (message) message.classList.remove("is-typing");
-    const live = $("#agent-live-step", section);
-    if (live) live.classList.remove("is-highlighted");
-    const report = $("#agent-report-step", section);
-    if (report) report.classList.remove("is-highlighted");
+    ["#agent-live-step", "#agent-report-step", "#agent-retest-step"].forEach((sel) => {
+      const node = $(sel, section);
+      if (node) node.classList.remove("is-highlighted");
+    });
+    $$("[data-scroll-role]", section).forEach((node) => {
+      if (node.parentNode === ctrl.layer) node.remove();
+    });
   }
 
   function markScrollFinal(ctrl) {
@@ -3560,6 +4993,14 @@
     ctrl.raf = requestAnimationFrame((time) => scrollTick(ctrl, time));
   }
 
+  function markVisibleFiguresAnnotated(section) {
+    if (!section || section.dataset.scrollSection !== "evidence") return;
+    $$(".evidence-figure", section).forEach((fig) => {
+      const r = fig.getBoundingClientRect();
+      if (r.top < window.innerHeight * 0.9 && r.bottom > 0) fig.classList.add("is-annotated");
+    });
+  }
+
   function startScrollAnimation(ctrl) {
     if (ctrl.played) return;
     if (prefersReducedMotion()) {
@@ -3571,6 +5012,7 @@
     const current = parseInt(ctrl.section.dataset.playCount || "0", 10) || 0;
     ctrl.section.dataset.playCount = String(current + 1);
     ctrl.section.dataset.state = "running";
+    markVisibleFiguresAnnotated(ctrl.section);
     ctrl.geo = measureScrollGeometry(ctrl);
     if (ctrl.layer) ctrl.layer.hidden = false;
     ctrl.start = performance.now();
@@ -3585,12 +5027,29 @@
       state.scrollControllers.push(ctrl);
       if (prefersReducedMotion()) markScrollFinal(ctrl);
     });
+    const figures = $$(".evidence-figure");
     if (prefersReducedMotion() || !("IntersectionObserver" in window)) {
       state.scrollControllers.forEach((ctrl) => {
         if (!ctrl.played) markScrollFinal(ctrl);
       });
+      figures.forEach((fig) => fig.classList.add("is-annotated"));
       return;
     }
+    /* Single-figure annotation reveal: only when that figure enters the viewport. */
+    const figureObserver = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          const fig = entry.target;
+          const minVisible = 0.35 * Math.min(entry.boundingClientRect.height, window.innerHeight);
+          if (entry.isIntersecting && entry.intersectionRect.height >= minVisible) {
+            fig.classList.add("is-annotated");
+          }
+        });
+      },
+      { threshold: Array.from({ length: 21 }, (_, i) => i / 20) }
+    );
+    figures.forEach((fig) => figureObserver.observe(fig));
+
     let scrollScheduled = false;
     let lastScrollY = window.scrollY || 0;
     const markReachedSectionsFinal = () => {
@@ -3598,7 +5057,6 @@
         if (ctrl.played) return;
         const rect = ctrl.section.getBoundingClientRect();
         if (rect.bottom < 0 || rect.top < window.innerHeight) {
-          // Fast-jumped past or onto: show the finished state directly, never replay later.
           markScrollFinal(ctrl);
         }
       });
@@ -3608,10 +5066,7 @@
       state.scrollControllers.forEach((ctrl) => {
         if (ctrl.played) return;
         const rect = ctrl.section.getBoundingClientRect();
-        if (rect.bottom < 0) {
-          // Fast-scrolled past: jump straight to the final state, never replay later.
-          markScrollFinal(ctrl);
-        }
+        if (rect.bottom < 0) markScrollFinal(ctrl);
       });
     };
     window.addEventListener(
@@ -3621,7 +5076,6 @@
         const delta = Math.abs(currentY - lastScrollY);
         lastScrollY = currentY;
         if (delta > window.innerHeight * 1.2) {
-          // A large jump (scrollbar drag, End key, anchor jump, programmatic jump) lands on final states.
           markReachedSectionsFinal();
           return;
         }
@@ -3636,12 +5090,14 @@
         entries.forEach((entry) => {
           const ctrl = state.scrollControllers.find((item) => item.section === entry.target);
           if (!ctrl) return;
-          if (entry.isIntersecting && entry.intersectionRatio >= 0.33) {
+          const rect = entry.boundingClientRect;
+          const minVisible = 0.35 * Math.min(rect.height, window.innerHeight);
+          if (entry.isIntersecting && entry.intersectionRect.height >= minVisible) {
             ctrl.visible = true;
             if (!ctrl.played) startScrollAnimation(ctrl);
           } else if (!entry.isIntersecting) {
             ctrl.visible = false;
-            if (entry.boundingClientRect && entry.boundingClientRect.bottom < 0 && !ctrl.played) {
+            if (rect && rect.bottom < 0 && !ctrl.played) {
               markScrollFinal(ctrl);
             } else if (ctrl.running) {
               finishScrollAnimation(ctrl);
@@ -3650,7 +5106,7 @@
         });
         checkPassedSections();
       },
-      { threshold: [0, 0.33, 0.34] }
+      { threshold: Array.from({ length: 21 }, (_, i) => i / 20) }
     );
     sections.forEach((section) => observer.observe(section));
   }
@@ -3703,27 +5159,57 @@
     }
     const form = $("#url-form");
     if (form) {
-      form.addEventListener("submit", startTest);
+      form.addEventListener("submit", (event) => {
+        collapseDecoration();
+        startTest(event);
+      });
     }
     const retryAnalyze = $("#retry-analyze-button");
     if (retryAnalyze) retryAnalyze.addEventListener("click", startTest);
 
     const userCount = $("#user-count");
     if (userCount) {
-      userCount.addEventListener("change", updatePlanCountCopy);
-      userCount.addEventListener("input", updatePlanCountCopy);
+      userCount.addEventListener("change", () => {
+        collapseDecoration();
+        updatePlanCountCopy();
+      });
+      userCount.addEventListener("input", () => {
+        collapseDecoration();
+        updatePlanCountCopy();
+      });
+    }
+
+    const optionsPanel = $("#options-panel");
+    if (optionsPanel) {
+      optionsPanel.addEventListener("toggle", () => collapseDecoration());
     }
 
     const confirm = $("#confirm-run-button");
-    if (confirm) confirm.addEventListener("click", confirmRun);
+    if (confirm) {
+      confirm.addEventListener("click", () => {
+        collapseDecoration();
+        confirmRun();
+      });
+    }
     const reset = $("#plan-reset-button");
-    if (reset) reset.addEventListener("click", resetPlanToBaseline);
+    if (reset) {
+      reset.addEventListener("click", () => {
+        collapseDecoration();
+        resetPlanToBaseline();
+      });
+    }
     const addForm = $("#add-case-form");
-    if (addForm) addForm.addEventListener("submit", addCustomCase);
+    if (addForm) {
+      addForm.addEventListener("submit", (event) => {
+        collapseDecoration();
+        addCustomCase(event);
+      });
+    }
 
     const modelButton = $("#tj-model-settings-open");
     if (modelButton) {
       modelButton.addEventListener("click", () => {
+        collapseDecoration();
         if (!openModelSettings()) {
           /* fallback note is shown */
         }
@@ -3745,23 +5231,47 @@
     }
 
     const replayButton = $("#replay-button");
-    if (replayButton) replayButton.addEventListener("click", navigateFullReplay);
-    const sampleRetry = $("#sample-retry");
-    if (sampleRetry) sampleRetry.addEventListener("click", () => loadSample());
-    const demoSkip = $("#demo-skip");
-    if (demoSkip) {
-      demoSkip.addEventListener("click", () => {
-        state.demo.skipped = true;
-        finishDemo(false);
+    if (replayButton) {
+      replayButton.addEventListener("click", () => {
+        collapseDecoration();
+        navigateFullReplay();
       });
     }
+    const sampleRetry = $("#sample-retry");
+    if (sampleRetry) sampleRetry.addEventListener("click", () => loadSample());
+    const skipBuild = () => {
+      if (!state.demo.running && state.mode !== "demo") return;
+      state.demo.skipped = true;
+      finishDemo(false);
+    };
+    const demoSkip = $("#demo-skip");
+    if (demoSkip) demoSkip.addEventListener("click", skipBuild);
+    const demoStageStatus = $("#demo-stage-status");
+    if (demoStageStatus) demoStageStatus.addEventListener("click", skipBuild);
+    const sampleWindows = $("#sample-windows");
+    if (sampleWindows) {
+      sampleWindows.addEventListener("click", (event) => {
+        const target = event.target;
+        if (target && target.closest && target.closest("a,button,input,select,textarea")) return;
+        if (state.demo.running) skipBuild();
+      });
+    }
+    const closeMoreMenu = () => {
+      const more = $("#demo-more");
+      if (more) more.open = false;
+    };
     const demoReplay = $("#demo-replay");
     if (demoReplay) {
-      demoReplay.addEventListener("click", () => startDemo());
+      demoReplay.addEventListener("click", () => {
+        closeMoreMenu();
+        window.scrollTo(0, 0);
+        startDemo();
+      });
     }
     const sampleReplay = $("#sample-replay");
     if (sampleReplay) {
       sampleReplay.addEventListener("click", () => {
+        closeMoreMenu();
         if (state.mode === "demo") {
           state.demo.skipped = true;
           finishDemo(false);
@@ -3781,6 +5291,7 @@
     const sampleToggle = $("#sample-toggle");
     if (sampleToggle) {
       sampleToggle.addEventListener("click", () => {
+        closeMoreMenu();
         if (!state.sample) return;
         if (state.samplePlaying) {
           pauseSamplePlayback();
@@ -3789,6 +5300,48 @@
         }
       });
     }
+    const cycleSpeed = () => {
+      const order = [1, 2, 4];
+      const index = order.indexOf(state.sampleSpeed);
+      setSampleSpeed(order[(index + 1) % order.length]);
+    };
+    const sampleSpeedMobile = $("#sample-speed-mobile");
+    if (sampleSpeedMobile) sampleSpeedMobile.addEventListener("click", cycleSpeed);
+    const mobileQuery = window.matchMedia ? window.matchMedia("(max-width: 767px)") : null;
+    const activateMobileWindow = (win) => {
+      if (!win || !mobileQuery || !mobileQuery.matches) return;
+      if (state.demo.running || state.mode !== "sample") return;
+      if (win.dataset.mobileActive === "true") return;
+      const caseId = win.dataset.caseId;
+      if (caseId !== "N-01" && caseId !== "N-02") return;
+      $$(".sample-window").forEach((item) => {
+        item.dataset.mobileActive = item === win ? "true" : "false";
+      });
+      $$(".mobile-thumb").forEach((item) => {
+        item.setAttribute("aria-selected", item.dataset.caseId === caseId ? "true" : "false");
+      });
+      win.setAttribute("tabindex", "-1");
+      if (typeof win.focus === "function") win.focus({ preventScroll: true });
+      if (state.sample) {
+        requestAnimationFrame(() => {
+          renderSampleAt(state.sampleTime);
+          schedulePointerFlipRefresh();
+        });
+      }
+    };
+    $$(".sample-window").forEach((win) => {
+      win.addEventListener("click", (event) => {
+        const target = event.target;
+        if (target && target.closest && target.closest("a")) return;
+        activateMobileWindow(win);
+      });
+      win.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          activateMobileWindow(win);
+        }
+      });
+    });
     const sampleScrub = $("#sample-scrub");
     if (sampleScrub) {
       const onScrub = () => {
@@ -3807,11 +5360,7 @@
     }
     const sampleSpeed = $("#sample-speed");
     if (sampleSpeed) {
-      sampleSpeed.addEventListener("click", () => {
-        const order = [1, 2, 4];
-        const index = order.indexOf(state.sampleSpeed);
-        setSampleSpeed(order[(index + 1) % order.length]);
-      });
+      sampleSpeed.addEventListener("click", cycleSpeed);
     }
 
     const annotationToggle = $("#evidence-annotations-toggle");
@@ -3855,7 +5404,29 @@
         else schedulePointerFlipRefresh();
       });
     });
-    window.addEventListener("resize", schedulePointerFlipRefresh);
+    document.addEventListener(
+      "pointermove",
+      (event) => {
+        if (event.pointerType === "touch") return;
+        state.visitorPointer = { x: event.clientX, y: event.clientY };
+      },
+      { passive: true }
+    );
+    window.addEventListener("resize", () => {
+      if (state.demo.running) {
+        const hero = $("#hero-demo");
+        const winsEl = $("#sample-windows");
+        if (hero) hero.classList.remove("demo-building");
+        if (winsEl) winsEl.style.height = "";
+        state.demo.geo = measureDemoGeometry();
+        if (state.demo.geo && winsEl) winsEl.style.height = state.demo.geo.gridHeight.toFixed(2) + "px";
+        if (hero) hero.classList.add("demo-building");
+        applyDemoFrame(state.demo.elapsed || 0);
+      } else if (state.sample && state.mode === "sample") {
+        renderSampleAt(state.sampleTime);
+      }
+      schedulePointerFlipRefresh();
+    });
 
     // Decoration yields immediately to user input; never changes values or focus.
     document.addEventListener("focusin", (event) => {
@@ -3907,6 +5478,22 @@
         }
       });
     }
+    /* "试试我的网址" returns to the existing input without clearing it. */
+    $$("a.footer-cta, a.agent-cta").forEach((link) => {
+      link.addEventListener("click", () => {
+        window.setTimeout(() => {
+          const input = $("#url-input");
+          if (input) input.focus({ preventScroll: true });
+        }, 0);
+      });
+    });
+    /* Keyboard skip: Esc collapses the build at any time; buttons stay focusable. */
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (!state.demo.running) return;
+      state.demo.skipped = true;
+      finishDemo(false);
+    });
   }
 
   function bindReducedMotion() {

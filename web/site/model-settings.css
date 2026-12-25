@@ -18,7 +18,7 @@
   z-index: 1200;
   display: flex;
   justify-content: flex-end;
-  background: rgba(25, 27, 30, 0.36);
+  background: rgba(18, 28, 54, 0.42);
   font-family: var(
     --font-sans,
     system-ui,
@@ -43,9 +43,10 @@
   height: 100dvh;
   max-height: 100vh;
   max-height: 100dvh;
-  background: var(--paper, #ffffff);
-  color: var(--text, #191b1e);
-  border-left: var(--border-width, 1px) solid var(--divider, #d8dad5);
+  background: var(--surface, var(--paper, #ffffff));
+  color: var(--ink, var(--text, #191b1e));
+  border-left: var(--border-width, 1px) solid var(--hairline, var(--divider, #d8dad5));
+  box-shadow: -18px 0 46px -24px rgba(18, 28, 54, 0.34);
   outline: none;
 }
 
@@ -76,8 +77,8 @@
   min-height: var(--control-height, 48px);
   min-width: var(--touch-target, 44px);
   padding: 0 var(--space-3, 12px);
-  border: var(--border-width, 1px) solid var(--input-border, #747a78);
-  border-radius: var(--radius, 8px);
+  border: var(--border-width, 1px) solid var(--boundary, var(--input-border, #747a78));
+  border-radius: var(--radius-9, 9px);
   background: var(--paper, #ffffff);
   color: var(--text, #191b1e);
   font-size: var(--font-size-control, 14px);
@@ -101,9 +102,9 @@
   flex: 0 0 auto;
   margin: 0;
   padding: var(--space-3, 12px) var(--space-6, 24px);
-  background: #fdf3e7;
-  border-bottom: var(--border-width, 1px) solid var(--input-border, #747a78);
-  color: #6b3d00;
+  background: var(--blocked-bg, #fff2d6);
+  border-bottom: var(--border-width, 1px) solid var(--blocked, var(--input-border, #747a78));
+  color: var(--blocked, #865000);
   font-size: var(--font-size-control, 14px);
   line-height: var(--line-height-control, 20px);
   font-weight: var(--font-weight-semibold, 600);
@@ -160,16 +161,16 @@
 
 #tj-model-settings-root .tj-ms-pill[data-state="connected"],
 #tj-model-settings-root .tj-ms-pill[data-state="ready"] {
-  border-color: var(--status-pass, #166444);
-  color: var(--status-pass, #166444);
-  background: #eef7f2;
+  border-color: var(--pass, var(--status-pass, #166444));
+  color: var(--pass, var(--status-pass, #166444));
+  background: var(--pass-bg, #e1f8ef);
 }
 
 #tj-model-settings-root .tj-ms-pill[data-state="verifying"],
 #tj-model-settings-root .tj-ms-pill[data-state="pending"] {
-  border-color: var(--status-blocked, #855300);
-  color: var(--status-blocked, #855300);
-  background: #fff8ec;
+  border-color: var(--blocked, var(--status-blocked, #855300));
+  color: var(--blocked, var(--status-blocked, #855300));
+  background: var(--blocked-bg, #fff2d6);
 }
 
 #tj-model-settings-root .tj-ms-pill[data-state="missing_config"],
@@ -180,9 +181,9 @@
 #tj-model-settings-root .tj-ms-pill[data-state="incompatible"],
 #tj-model-settings-root .tj-ms-pill[data-state="error"],
 #tj-model-settings-root .tj-ms-pill[data-state="disconnected"] {
-  border-color: var(--status-fail, #ac2929);
-  color: var(--status-fail, #ac2929);
-  background: #fdf1f1;
+  border-color: var(--fail, var(--status-fail, #ac2929));
+  color: var(--fail, var(--status-fail, #ac2929));
+  background: var(--fail-bg, #ffebf0);
 }
 
 #tj-model-settings-root .tj-ms-row-desc,
@@ -237,8 +238,8 @@
   width: 100%;
   min-height: var(--control-height, 48px);
   padding: 0 var(--space-3, 12px);
-  border: var(--border-width, 1px) solid var(--input-border, #747a78);
-  border-radius: var(--radius, 8px);
+  border: var(--border-width, 1px) solid var(--boundary, var(--input-border, #747a78));
+  border-radius: var(--radius-9, 9px);
   background: var(--paper, #ffffff);
   color: var(--text, #191b1e);
   font: inherit;
@@ -276,7 +277,7 @@
   height: 20px;
   min-height: 20px;
   flex: 0 0 auto;
-  accent-color: var(--text, #191b1e);
+  accent-color: var(--action, #2045f5);
 }
 
 #tj-model-settings-root .tj-ms-actions {
@@ -290,7 +291,7 @@
 #tj-model-settings-root .tj-ms-btn {
   min-height: var(--control-height, 48px);
   padding: 0 var(--space-4, 16px);
-  border-radius: var(--radius, 8px);
+  border-radius: var(--radius-button, var(--radius-11, 11px));
   border: var(--border-width, 1px) solid var(--text, #191b1e);
   font: inherit;
   font-size: var(--font-size-control, 14px);
@@ -299,17 +300,28 @@
   cursor: pointer;
   white-space: normal;
   text-align: center;
+  transition: background-color 120ms linear, border-color 120ms linear;
 }
 
 #tj-model-settings-root .tj-ms-btn-primary {
-  background: var(--text, #191b1e);
-  color: var(--paper, #ffffff);
+  background: var(--action, #2045f5);
+  border-color: var(--action, #2045f5);
+  color: #FFFFFF;
+}
+
+#tj-model-settings-root .tj-ms-btn-primary:hover:not(:disabled) {
+  background: var(--action-hover, #1837d1);
+  border-color: var(--action-hover, #1837d1);
+}
+
+#tj-model-settings-root .tj-ms-btn-primary:active:not(:disabled) {
+  background: var(--action-pressed, #142b9f);
 }
 
 #tj-model-settings-root .tj-ms-btn-secondary {
   background: var(--paper, #ffffff);
   color: var(--text, #191b1e);
-  border-color: var(--input-border, #747a78);
+  border-color: var(--boundary, var(--input-border, #747a78));
 }
 
 #tj-model-settings-root .tj-ms-btn:disabled,
@@ -325,9 +337,9 @@
   gap: var(--space-1, 4px);
   margin: var(--space-3, 12px) 0;
   padding: var(--space-3, 12px);
-  border: var(--border-width, 1px) solid var(--status-pass, #166444);
-  border-radius: var(--radius, 8px);
-  background: #eef7f2;
+  border: var(--border-width, 1px) solid var(--pass, var(--status-pass, #166444));
+  border-radius: var(--radius-11, 11px);
+  background: var(--pass-bg, #e1f8ef);
   color: var(--text, #191b1e);
   font-size: var(--font-size-control, 14px);
   line-height: var(--line-height-control, 20px);
@@ -347,6 +359,7 @@
   min-height: var(--touch-target, 44px);
   padding: 0 var(--space-2, 8px);
   border: 0;
+  border-radius: var(--radius, 8px);
   background: transparent;
   color: var(--text, #191b1e);
   font: inherit;
@@ -361,18 +374,18 @@
 #tj-model-settings-root .tj-ms-result {
   margin: var(--space-3, 12px) 0;
   padding: var(--space-3, 12px);
-  border: var(--border-width, 1px) solid var(--divider, #d8dad5);
-  border-radius: var(--radius, 8px);
-  background: var(--canvas, #f8f8f4);
+  border: var(--border-width, 1px) solid var(--hairline, var(--divider, #d8dad5));
+  border-radius: var(--radius-11, 11px);
+  background: var(--surface, var(--canvas, #f8f8f4));
   font-size: var(--font-size-control, 14px);
   line-height: var(--line-height-control, 20px);
   overflow-wrap: anywhere;
 }
 
 #tj-model-settings-root .tj-ms-result[data-state="connected"] {
-  border-color: var(--status-pass, #166444);
-  background: #eef7f2;
-  color: var(--status-pass, #166444);
+  border-color: var(--pass, var(--status-pass, #166444));
+  background: var(--pass-bg, #e1f8ef);
+  color: var(--pass, var(--status-pass, #166444));
 }
 
 #tj-model-settings-root .tj-ms-result[data-state="missing_config"],
@@ -382,9 +395,9 @@
 #tj-model-settings-root .tj-ms-result[data-state="timeout"],
 #tj-model-settings-root .tj-ms-result[data-state="incompatible"],
 #tj-model-settings-root .tj-ms-result[data-state="error"] {
-  border-color: var(--status-fail, #ac2929);
-  background: #fdf1f1;
-  color: var(--status-fail, #ac2929);
+  border-color: var(--fail, var(--status-fail, #ac2929));
+  background: var(--fail-bg, #ffebf0);
+  color: var(--fail, var(--status-fail, #ac2929));
 }
 
 #tj-model-settings-root .tj-ms-result-line {
@@ -449,9 +462,9 @@
 #tj-model-settings-root select:focus-visible,
 #tj-model-settings-root textarea:focus-visible,
 #tj-model-settings-root [tabindex]:focus-visible {
-  outline: var(--focus-width, 2px) solid var(--focus-ring, #191b1e);
+  outline: var(--focus-width, 2px) solid var(--focus, var(--focus-ring, #191b1e));
   outline-offset: 2px;
-  box-shadow: 0 0 0 4px var(--focus-halo, #ffffff);
+  box-shadow: 0 0 0 4px var(--surface, var(--focus-halo, #ffffff));
 }
 
 @media (max-width: 520px) {
