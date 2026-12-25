@@ -23,9 +23,33 @@
   // for at least this long before the same action's authoritative observation
   // snapshot takes over (perceptible dwell; static seek bypasses it).
   const MIN_ACTIVITY_DWELL_MS = 500;
+  // T-083 (T-080 v3) visual timings — exposed for real-Chrome checks.
+  const TRAIL_WINDOW_MS = 160;
+  const TRAIL_MAX_PX = Object.freeze({ big: 80, small: 52, mini: 28 });
+  const TAG_IDLE_MS = 700;
+  const RIPPLE_MS = 320;
+  const FOCUS_ENTER_MS = 100;
+  const FOCUS_HOLD_MS = 420;
+  const FOCUS_DIM = 0.45;
+  const PRESS_DOWN_MS = 70;
+  const PRESS_RETURN_MS = 110;
+  const TIMELINE_WINDOW_MS = 6000;
   let preloadSeq = 0;
+  let trailGradSeq = 0;
   if (typeof window !== 'undefined') {
-    window.__tjLiveTiming = Object.freeze({ MIN_ACTIVITY_DWELL_MS });
+    window.__tjLiveTiming = Object.freeze({
+      MIN_ACTIVITY_DWELL_MS,
+      TRAIL_WINDOW_MS,
+      TRAIL_MAX_PX,
+      TAG_IDLE_MS,
+      RIPPLE_MS,
+      FOCUS_ENTER_MS,
+      FOCUS_HOLD_MS,
+      FOCUS_DIM,
+      PRESS_DOWN_MS,
+      PRESS_RETURN_MS,
+      TIMELINE_WINDOW_MS,
+    });
   }
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -120,7 +144,10 @@
     const w = Number(b.width);
     const h = Number(b.height);
     if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return null;
-    return { x, y, width: w, height: h };
+    const box = { x, y, width: w, height: h };
+    const radius = Number(b.radius);
+    if (Number.isFinite(radius) && radius >= 0) box.radius = radius;
+    return box;
   }
 
   function normalizeViewport(v) {
@@ -138,9 +165,61 @@
     };
   }
 
+  // T-080 §4.2: one geometry for the picture and every overlay (arrows, focus
+  // box, trails, hit rings). Full frame uses the viewport; a crop subtracts its
+  // origin before mapping by its own size.
+  function viewGeometry(c) {
+    const view = c ? c.view : null;
+    const vp = (view && view.viewport) || viewViewport(c) || null;
+    let w = vp ? vp.width : 0;
+    let h = vp ? vp.height : 0;
+    let ox = 0;
+    let oy = 0;
+    const crop = view && view.crop && typeof view.crop === 'object' ? view.crop : null;
+    if (crop) {
+      const cx = Number(crop.x);
+      const cy = Number(crop.y);
+      const cw = Number(crop.width);
+      const ch = Number(crop.height);
+      if ([cx, cy, cw, ch].every(Number.isFinite) && cw > 0 && ch > 0) {
+        ox = cx;
+        oy = cy;
+        w = cw;
+        h = ch;
+      }
+    }
+    if (!(w > 0 && h > 0)) return null;
+    return { w, h, ox, oy };
+  }
+
+  function pctInView(c, point) {
+    const g = viewGeometry(c);
+    if (!g || !point) return { left: '0%', top: '0%' };
+    return {
+      left: `${((point.x - g.ox) / g.w) * 100}%`,
+      top: `${((point.y - g.oy) / g.h) * 100}%`,
+    };
+  }
+
   function isReducedMotion() {
     if (document.documentElement.dataset.reducedMotion === 'true') return true;
     return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  function isMobileLayout() {
+    return !!(window.matchMedia && window.matchMedia('(max-width: 820px)').matches);
+  }
+
+  function eventTimeMs(ev, d) {
+    const ts = parseTs(ev && ev.ts);
+    if (Number.isFinite(ts)) return ts;
+    if (ev && ev.ts_ms !== undefined && ev.ts_ms !== null && Number.isFinite(Number(ev.ts_ms))) {
+      return Number(ev.ts_ms);
+    }
+    if (d && d.ts_ms !== undefined && d.ts_ms !== null && Number.isFinite(Number(d.ts_ms))) {
+      return Number(d.ts_ms);
+    }
+    return NaN;
   }
 
   function parseRunId() {
@@ -197,6 +276,7 @@
     traceCaseId: null,
     traceTrigger: null,
     planTrigger: null,
+    lastDisplayedMs: null,
   };
 
   const stripEls = new Map();
@@ -245,8 +325,36 @@
       activityDwellToken: 0,
       lastHit: null,
       ripplesShown: new Set(),
-      visual: { cursor: null, focus: null, scroll: null, pageKey: null, moveToken: 0 },
+      feed: [],
+      trustedView: null,
+      mismatchSrc: null,
+      visual: {
+        cursor: null,
+        focus: null,
+        scroll: null,
+        pageKey: null,
+        moveToken: 0,
+        trail: null,
+        trailToken: 0,
+        idleTimer: null,
+        pressTimer: null,
+        focusTimer: null,
+      },
     };
+  }
+
+  function clearCaseTimers(c) {
+    if (!c) return;
+    if (c.activityDwellTimer) {
+      clearTimeout(c.activityDwellTimer);
+      c.activityDwellTimer = null;
+    }
+    const v = c.visual;
+    if (!v) return;
+    if (v.idleTimer) { clearTimeout(v.idleTimer); v.idleTimer = null; }
+    if (v.pressTimer) { clearTimeout(v.pressTimer); v.pressTimer = null; }
+    if (v.focusTimer) { clearTimeout(v.focusTimer); v.focusTimer = null; }
+    v.trailToken = (v.trailToken || 0) + 1;
   }
 
   function resetDerived() {
@@ -262,11 +370,9 @@
       grid.dataset.layout = '0';
     }
     for (const c of S.cases.values()) {
-      if (c && c.activityDwellTimer) {
-        clearTimeout(c.activityDwellTimer);
-        c.activityDwellTimer = null;
-      }
-      if (c && c.visual) c.visual.moveToken = (c.visual.moveToken || 0) + 1;
+      if (!c) continue;
+      clearCaseTimers(c);
+      if (c.visual) c.visual.moveToken = (c.visual.moveToken || 0) + 1;
     }
     S.users = new Map();
     S.userOrder = [];
@@ -282,6 +388,7 @@
     S.zoomedCaseId = null;
     S.events = [];
     S.lastEventTs = null;
+    S.lastDisplayedMs = null;
     S.hasFrames = false;
     S.stopRequested = new Set();
     S.stopRequestedAll = false;
@@ -477,10 +584,75 @@
   function clearOverlayDom(caseId) {
     const c = S.cases.get(caseId);
     if (!c) return;
+    if (c.visual) {
+      c.visual.trail = null;
+      c.visual.trailToken = (c.visual.trailToken || 0) + 1;
+    }
     const win = windowEl(caseId);
     if (!win) return;
     const ripples = win.querySelector('.ripples');
     if (ripples) ripples.textContent = '';
+    const trailPath = win.querySelector('.trail-path');
+    if (trailPath) {
+      trailPath.setAttribute('d', '');
+      trailPath.dataset.lenPx = '0';
+      trailPath.dataset.points = '0';
+    }
+    const trailSvg = win.querySelector('.trail-svg');
+    if (trailSvg) setSvgHidden(trailSvg, true);
+    const past = win.querySelector('.past-trails');
+    if (past) {
+      setSvgHidden(past, true);
+      past.textContent = '';
+    }
+  }
+
+  // T-083: an image whose intrinsic size disagrees with its declared viewport
+  // must not be stretched to fake a full frame; keep the last trusted picture
+  // and hide pointers until a valid image arrives (R11 defence).
+  function frameMatchesView(img, view) {
+    const w = Number(img && img.naturalWidth) || 0;
+    const h = Number(img && img.naturalHeight) || 0;
+    if (!(w > 0 && h > 0)) return false;
+    const vp = view && view.viewport ? view.viewport : null;
+    if (!vp || !(vp.width > 0) || !(vp.height > 0)) return true;
+    const tolW = Math.max(1, vp.width * 0.02);
+    const tolH = Math.max(1, vp.height * 0.02);
+    return Math.abs(w - vp.width) <= tolW && Math.abs(h - vp.height) <= tolH;
+  }
+
+  function hideUnmatchedPointer(c) {
+    if (!c || !c.visual) return;
+    const v = c.visual;
+    if (v.idleTimer) { clearTimeout(v.idleTimer); v.idleTimer = null; }
+    if (v.pressTimer) { clearTimeout(v.pressTimer); v.pressTimer = null; }
+    if (v.focusTimer) { clearTimeout(v.focusTimer); v.focusTimer = null; }
+    v.trailToken = (v.trailToken || 0) + 1;
+    v.cursor = null;
+    v.focus = null;
+    v.scroll = null;
+    v.trail = null;
+  }
+
+  function handleImageMismatch(caseId, src) {
+    const c = S.cases.get(caseId);
+    if (!c) return;
+    const win = windowEl(caseId);
+    hideUnmatchedPointer(c);
+    c.mismatchSrc = src;
+    c.imgState = { src, status: 'mismatch' };
+    const trusted = c.trustedView;
+    if (trusted && trusted.src && trusted.src !== src) {
+      c.view = { ...trusted };
+      if (win) {
+        const img = win.querySelector('.frame-img');
+        if (img) img.setAttribute('src', trusted.src);
+      }
+    } else {
+      c.view = null;
+    }
+    renderWindow(caseId);
+    if (win) layoutFrame(win);
   }
 
   function normalizeObservation(d, ev, fallbackStep) {
@@ -633,7 +805,7 @@
     c.obs = obs;
     c.step = Math.max(c.step, obs.step);
     c.lastUpdateTs = evTs || c.lastUpdateTs;
-    if (c.visual.focus && obs.step > c.visual.focus.step) c.visual.focus = null;
+    if (c.visual.focus && obs.step > c.visual.focus.step) clearFocusFrame(c);
   }
 
   // Commit a new observation to window state. The visible <img> is only
@@ -670,9 +842,7 @@
       c.inFlight = null;
       c.pendingObs = null;
       if (isClosed) clearPendingActivity(c);
-      c.visual.cursor = null;
-      c.visual.focus = null;
-      c.visual.scroll = null;
+      hideUnmatchedPointer(c);
       clearOverlayDom(caseId);
       c.visual.pageKey = key;
     } else if (!c.visual.pageKey) {
@@ -680,7 +850,7 @@
     }
     // F-04: a focus frame only belongs to the step whose fill action produced
     // it; a newer observation clears any older focus frame.
-    if (c.visual.focus && obs.step > c.visual.focus.step) c.visual.focus = null;
+    if (c.visual.focus && obs.step > c.visual.focus.step) clearFocusFrame(c);
     const newSrc = obsFrameSrc(obs);
     if (opts.preloaded === 'error') {
       c.imgState = { src: newSrc, status: 'error' };
@@ -731,7 +901,7 @@
         const oldFinal = c.inFlight.finalPoint;
         cancelInFlightAnimation(caseId, { clearPending: true });
         c.pendingFrame = null;
-        if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: evTs || '' };
+        if (oldFinal) setCursorPos(c, oldFinal, evTs || '');
         commitObservationDisplay(caseId, evTs, obs, { preloaded: status, overrideActivity, immediate: true });
         renderAll();
       } else {
@@ -880,7 +1050,7 @@
         // latest valid state: latest frame + pointer at the latest real landing.
         const oldFinal = c.inFlight.finalPoint;
         cancelInFlightAnimation(caseId, { clearPending: true });
-        if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: ev.ts || '' };
+        if (oldFinal) setCursorPos(c, oldFinal, ev.ts || '');
         presentObservation(caseId, obs, ev.ts || '', { animate: true });
         return;
       }
@@ -1109,7 +1279,7 @@
       if (info.step !== null && inflightStep !== null && info.step > inflightStep) {
         const oldFinal = c.inFlight.finalPoint;
         cancelInFlightAnimation(caseId, { clearPending: true });
-        if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: ev.ts || '' };
+        if (oldFinal) setCursorPos(c, oldFinal, ev.ts || '');
         c.activityToken = ++preloadSeq;
         commitFrameDisplay(caseId, info, loc, ev, { preloaded: 'loaded' });
         return;
@@ -1168,7 +1338,7 @@
         // A frame from a newer step supersedes the stale in-flight animation.
         const oldFinal = c.inFlight.finalPoint;
         cancelInFlightAnimation(caseId, { clearPending: true });
-        if (oldFinal) c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: ev.ts || '' };
+        if (oldFinal) setCursorPos(c, oldFinal, ev.ts || '');
       } else {
         return stashPendingActivity(caseId, c.inFlight, ev, info, loc);
       }
@@ -1339,14 +1509,16 @@
     if (!win) return;
     const layer = win.querySelector('.ripples');
     if (!layer) return;
-    const pos = pct(point, vp);
+    const pos = pctInView(c, point);
     const ring = el('span', 'ripple');
     ring.setAttribute('aria-hidden', 'true');
     if (step !== undefined && step !== null) ring.dataset.step = String(step);
+    ring.dataset.durationMs = String(RIPPLE_MS);
     ring.style.left = pos.left;
     ring.style.top = pos.top;
     layer.appendChild(ring);
-    const lifetime = isReducedMotion() ? 900 : 700;
+    const reduced = isReducedMotion();
+    const lifetime = reduced ? 900 : RIPPLE_MS + 600;
     setTimeout(() => {
       if (ring.parentNode) ring.parentNode.removeChild(ring);
     }, lifetime);
@@ -1360,7 +1532,7 @@
     if (!win) return;
     const layer = win.querySelector('.ripples');
     if (!layer) return;
-    const pos = pct(point, vp);
+    const pos = pctInView(c, point);
     const tag = el('span', 'scroll-ind', '滚动');
     tag.setAttribute('aria-hidden', 'true');
     tag.style.left = pos.left;
@@ -1380,6 +1552,313 @@
     spawnRipple(caseId, point, step);
   }
 
+  /* --------------------------------------------- T-083 pointer / feedback */
+
+  function touchCursorIdle(c) {
+    if (!c || !c.visual) return;
+    const v = c.visual;
+    if (v.idleTimer) { clearTimeout(v.idleTimer); v.idleTimer = null; }
+    if (isReducedMotion() || !v.cursor) return;
+    v.idleTimer = setTimeout(() => {
+      v.idleTimer = null;
+      if (S.cases.get(c.caseId) !== c || c.inFlight) return;
+      if (!v.cursor) return;
+      v.cursor.idle = true;
+      renderWindow(c.caseId);
+    }, TAG_IDLE_MS);
+  }
+
+  function setCursorPos(c, point, ts) {
+    if (!c || !point || !c.visual) return;
+    const v = c.visual;
+    if (!v.cursor) {
+      v.cursor = {
+        x: point.x,
+        y: point.y,
+        ts: ts || '',
+        idle: false,
+        press: false,
+        placement: null,
+        placementKey: null,
+      };
+    } else {
+      v.cursor.x = point.x;
+      v.cursor.y = point.y;
+      v.cursor.ts = ts || '';
+      v.cursor.idle = false;
+    }
+    touchCursorIdle(c);
+  }
+
+  function triggerPress(c) {
+    if (!c || !c.visual || !c.visual.cursor || isReducedMotion()) return;
+    const v = c.visual;
+    v.cursor.press = true;
+    if (v.pressTimer) clearTimeout(v.pressTimer);
+    renderWindow(c.caseId);
+    v.pressTimer = setTimeout(() => {
+      v.pressTimer = null;
+      if (S.cases.get(c.caseId) !== c) return;
+      if (v.cursor) v.cursor.press = false;
+      renderWindow(c.caseId);
+    }, PRESS_DOWN_MS);
+  }
+
+  function clearFocusTimer(c) {
+    const v = c && c.visual;
+    if (!v) return;
+    if (v.focusTimer) { clearTimeout(v.focusTimer); v.focusTimer = null; }
+  }
+
+  function clearFocusFrame(c) {
+    if (!c || !c.visual) return;
+    clearFocusTimer(c);
+    c.visual.focus = null;
+  }
+
+  function setFocusFrame(c, point, box, step, ts) {
+    if (!c || !c.visual) return;
+    clearFocusTimer(c);
+    const reduced = isReducedMotion();
+    c.visual.focus = {
+      point,
+      box: box || null,
+      ts: ts || '',
+      step,
+      dim: false,
+      shownAt: performance.now(),
+    };
+    if (reduced) return;
+    c.visual.focusTimer = setTimeout(() => {
+      if (S.cases.get(c.caseId) !== c) return;
+      const f = c.visual.focus;
+      if (!f) return;
+      c.visual.focusTimer = null;
+      f.dim = true;
+      renderWindow(c.caseId);
+    }, FOCUS_ENTER_MS + FOCUS_HOLD_MS);
+  }
+
+  function computeTagPlacement(c, win, point, vp) {
+    const tagEl = win && win.querySelector('.cursor-tag');
+    if (!tagEl) return null;
+    const fit = win._fit;
+    if (!fit || !(fit.w > 0) || !(fit.h > 0) || !vp || !(vp.width > 0) || !(vp.height > 0)) return null;
+    const geom = viewGeometry(c) || { w: vp.width, h: vp.height, ox: 0, oy: 0 };
+    const scaleX = fit.w / geom.w;
+    const scaleY = fit.h / geom.h;
+    const fitW = fit.w;
+    const fitH = fit.h;
+    const w = tagEl.offsetWidth || 40;
+    const h = tagEl.offsetHeight || 22;
+    const tipX = (point.x - fit.ox) * scaleX;
+    const tipY = (point.y - fit.oy) * scaleY;
+    const tier = windowTier(c.caseId);
+    const offX = tier === 'big' ? 14 : 10;
+    const offY = tier === 'big' ? 16 : 12;
+    const margin = 6;
+    const boxRaw = (c.visual && c.visual.focus && c.visual.focus.box) ||
+      (c.lastAction && c.lastAction.data && c.lastAction.data.element_box) || null;
+    let box = null;
+    if (boxRaw && boxRaw.width > 0 && boxRaw.height > 0) {
+      box = {
+        left: (boxRaw.x - geom.ox) * scaleX,
+        top: (boxRaw.y - geom.oy) * scaleY,
+        right: (boxRaw.x + boxRaw.width - geom.ox) * scaleX,
+        bottom: (boxRaw.y + boxRaw.height - geom.oy) * scaleY,
+      };
+    }
+    let focusRect = null;
+    const fpt = c.visual && c.visual.focus ? c.visual.focus.point : null;
+    if (fpt) {
+      const fx = (fpt.x - geom.ox) * scaleX;
+      const fy = (fpt.y - geom.oy) * scaleY;
+      focusRect = { left: fx - 8, top: fy - 10, right: fx + 8, bottom: fy + 14 };
+    }
+    const rect = (left, top) => ({ left, top, right: left + w, bottom: top + h });
+    const fits = (r) => r.left >= margin && r.top >= margin && r.right <= fitW - margin && r.bottom <= fitH - margin;
+    const overlaps = (r, b) => !!(b && r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top);
+    const ok = (r) => fits(r) && !overlaps(r, box) && !overlaps(r, focusRect);
+    const cands = [
+      { ...rect(tipX + offX, tipY + offY), side: 'right', vside: 'below' },
+      { ...rect(tipX + offX, tipY - offY - h), side: 'right', vside: 'above' },
+      { ...rect(tipX - offX - w, tipY + offY), side: 'left', vside: 'below' },
+      { ...rect(tipX - offX - w, tipY - offY - h), side: 'left', vside: 'above' },
+    ];
+    if (box) {
+      const px = Math.max(margin, Math.min(tipX + offX, fitW - margin - w));
+      const py = Math.max(margin, Math.min(tipY + offY, fitH - margin - h));
+      const leftOfBox = box.left - 6 - w;
+      const rightOfBox = box.right + 6;
+      cands.push({ ...rect(px, box.bottom + 6), side: 'right', vside: 'below' });
+      cands.push({ ...rect(px, box.top - 6 - h), side: 'right', vside: 'above' });
+      cands.push({ ...rect(leftOfBox, py), side: 'left', vside: 'below' });
+      cands.push({ ...rect(rightOfBox, py), side: 'right', vside: 'below' });
+    }
+    if (fpt && focusRect) {
+      const fx = (fpt.x - geom.ox) * scaleX;
+      const fy = (fpt.y - geom.oy) * scaleY;
+      cands.push({ ...rect(fx + 12, fy + 10), side: 'right', vside: 'below' });
+      cands.push({ ...rect(fx - 12 - w, fy - 10 - h), side: 'left', vside: 'above' });
+    }
+    for (const cand of cands) {
+      if (!ok(cand)) continue;
+      let nearClass = 'near-tl';
+      if (cand.side === 'right' && cand.vside === 'below') nearClass = 'near-tl';
+      else if (cand.side === 'right' && cand.vside === 'above') nearClass = 'near-bl';
+      else if (cand.side === 'left' && cand.vside === 'below') nearClass = 'near-tr';
+      else nearClass = 'near-br';
+      return {
+        dx: cand.left - tipX,
+        dy: cand.top - tipY,
+        side: cand.side,
+        vside: cand.vside,
+        tagLeft: cand.side === 'left',
+        tagAbove: cand.vside === 'above',
+        nearClass,
+      };
+    }
+    return null;
+  }
+
+  function tagPlacementRect(c, win, point, vp, pl) {
+    const fit = win._fit;
+    const geom = viewGeometry(c) || { w: vp.width, h: vp.height, ox: 0, oy: 0 };
+    const sx = fit.w / geom.w;
+    const sy = fit.h / geom.h;
+    const tipX = (point.x - fit.ox) * sx;
+    const tipY = (point.y - fit.oy) * sy;
+    const tagEl = win.querySelector('.cursor-tag');
+    const w = tagEl ? (tagEl.offsetWidth || 40) : 40;
+    const h = tagEl ? (tagEl.offsetHeight || 22) : 22;
+    return { left: tipX + pl.dx, top: tipY + pl.dy, right: tipX + pl.dx + w, bottom: tipY + pl.dy + h };
+  }
+
+  function tagPlacementFits(c, win, point, vp, pl) {
+    const fit = win._fit;
+    if (!fit || !(fit.w > 0) || !(fit.h > 0)) return false;
+    const r = tagPlacementRect(c, win, point, vp, pl);
+    const m = 6;
+    if (r.left < m || r.top < m || r.right > fit.w - m || r.bottom > fit.h - m) return false;
+    const geom = viewGeometry(c) || { w: vp.width, h: vp.height, ox: 0, oy: 0 };
+    const sx = fit.w / geom.w;
+    const sy = fit.h / geom.h;
+    const boxRaw = (c.visual && c.visual.focus && c.visual.focus.box) ||
+      (c.lastAction && c.lastAction.data && c.lastAction.data.element_box) || null;
+    if (boxRaw && boxRaw.width > 0 && boxRaw.height > 0) {
+      const bl = (boxRaw.x - geom.ox) * sx;
+      const bt = (boxRaw.y - geom.oy) * sy;
+      const br = bl + boxRaw.width * sx;
+      const bb = bt + boxRaw.height * sy;
+      if (r.left < br && r.right > bl && r.top < bb && r.bottom > bt) return false;
+    }
+    return true;
+  }
+
+  function computeTrailPoints(moves, tEnd, tier, fit, vp) {
+    if (!moves || moves.length < 2 || !fit || !vp) return null;
+    const span = moves[moves.length - 1].t - moves[0].t;
+    if (span <= 0) return null;
+    if (tEnd - moves[0].t < 16) return null;
+    const maxCss = TRAIL_MAX_PX[tier] || 80;
+    const geom = fit;
+    const scale = geom.w > 0 && geom.vw > 0 ? geom.w / geom.vw : 1;
+    const maxView = maxCss / scale;
+    const tStart = Math.max(moves[0].t, tEnd - TRAIL_WINDOW_MS);
+    const head = sampleMoveAt(moves, tEnd);
+    const startPt = sampleMoveAt(moves, tStart);
+    if (!head || !startPt) return null;
+    let pts = [{ x: startPt.x, y: startPt.y }];
+    for (const m of moves) {
+      if (m.t > tStart && m.t < tEnd) pts.push({ x: m.x, y: m.y });
+    }
+    pts.push({ x: head.x, y: head.y });
+    const dedup = [pts[0]];
+    for (let i = 1; i < pts.length; i += 1) {
+      const last = dedup[dedup.length - 1];
+      if (Math.hypot(pts[i].x - last.x, pts[i].y - last.y) > 0.5) dedup.push(pts[i]);
+    }
+    if (dedup.length < 2) return null;
+    pts = dedup;
+    let acc = 0;
+    let keepFrom = 0;
+    let cutPoint = null;
+    for (let i = pts.length - 1; i > 0; i -= 1) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const seg = Math.hypot(a.x - b.x, a.y - b.y);
+      if (acc + seg > maxView) {
+        const remain = Math.max(0, maxView - acc);
+        const frac = seg > 0 ? remain / seg : 0;
+        cutPoint = { x: b.x + (a.x - b.x) * frac, y: b.y + (a.y - b.y) * frac };
+        keepFrom = i;
+        break;
+      }
+      acc += seg;
+      keepFrom = i - 1;
+    }
+    let out = pts.slice(keepFrom).map((p) => ({ x: p.x, y: p.y }));
+    if (cutPoint) out = [cutPoint, ...out];
+    if (out.length < 2) return null;
+    return out;
+  }
+
+  function updateTrailForMove(c, inFlight, actionElapsed) {
+    const v = c && c.visual;
+    if (!v) return;
+    if (isReducedMotion()) { v.trail = null; return; }
+    const win = windowEl(c.caseId);
+    const vp = viewViewport(c);
+    if (!win || !win._fit || !vp) { v.trail = null; return; }
+    const pts = computeTrailPoints(inFlight.moves, actionElapsed, windowTier(c.caseId), win._fit, {
+      width: win._fit.vw,
+      height: win._fit.vh,
+    });
+    if (pts && pts.length >= 2) v.trail = { pts, opacity: 1, key: inFlight.token };
+    else v.trail = null;
+  }
+
+  function fadeTrail(caseId, c) {
+    const v = c && c.visual;
+    const trail = v && v.trail;
+    if (!trail || !trail.pts || trail.pts.length < 2 || isReducedMotion()) {
+      if (v) v.trail = null;
+      return;
+    }
+    const token = (v.trailToken || 0) + 1;
+    v.trailToken = token;
+    const startAt = performance.now();
+    const step = (now) => {
+      if (S.cases.get(caseId) !== c || v.trailToken !== token) return;
+      const p = Math.min(1, (now - startAt) / TRAIL_WINDOW_MS);
+      if (v.trail) {
+        v.trail.opacity = 1 - p;
+        renderWindow(caseId);
+      }
+      if (p < 1) requestAnimationFrame(step);
+      else {
+        v.trail = null;
+        renderWindow(caseId);
+      }
+    };
+    requestAnimationFrame(step);
+  }
+
+  function pushFeed(c, data, step, ev) {
+    if (!c || !data) return;
+    const ts = (ev && ev.ts) || '';
+    const last = c.feed.length ? c.feed[c.feed.length - 1] : null;
+    if (last && last.step === step && last.ts === ts && last.type === data.type) return;
+    c.feed.push({
+      step,
+      type: data.type,
+      text: data.description || describeAction(data),
+      ok: data.ok,
+      ts,
+    });
+    if (c.feed.length > 6) c.feed.splice(0, c.feed.length - 6);
+  }
+
   function startMoveAnimation(caseId, inFlight) {
     const c = S.cases.get(caseId);
     if (!c || !inFlight) return;
@@ -1397,9 +1876,11 @@
         finishInFlightAnimation(caseId, inFlight);
         return;
       }
-      const point = sampleMoveAt(samples, samples[0].t + elapsed * speed);
+      const actionElapsed = samples[0].t + elapsed * speed;
+      const point = sampleMoveAt(samples, actionElapsed);
       if (point) {
-        c.visual.cursor = { x: point.x, y: point.y, ts: '' };
+        setCursorPos(c, point, '');
+        updateTrailForMove(c, inFlight, actionElapsed);
         renderWindow(caseId);
       }
       requestAnimationFrame(frame);
@@ -1416,13 +1897,13 @@
     const data = inFlight.data;
     const step = inFlight.step;
     const finalPoint = inFlight.finalPoint;
-    c.visual.cursor = { x: finalPoint.x, y: finalPoint.y, ts: inFlight.evTs || '' };
+    setCursorPos(c, finalPoint, inFlight.evTs || '');
     // Arrival feedback fires exactly once, at hit/focus, still on the
     // pre-action frame; the new observation frame switches after this.
     if (data.type === 'fill' && data.focus) {
-      c.visual.focus = { point: data.focus, box: data.element_box || null, ts: inFlight.evTs || '', step };
+      setFocusFrame(c, data.focus, data.element_box || null, step, inFlight.evTs || '');
     } else if (data.type === 'fill') {
-      c.visual.focus = null;
+      clearFocusFrame(c);
     }
     noteHit(c, data, step, { ts_ms: inFlight.evTsMs, ts: inFlight.evTs || '' });
     if ((data.type === 'click' || data.type === 'select') && data.hit) {
@@ -1433,6 +1914,8 @@
       spawnScrollIndicator(caseId, data.scroll);
     }
     renderWindow(caseId);
+    if ((data.type === 'click' || data.type === 'select') && data.hit) triggerPress(c);
+    fadeTrail(caseId, c);
     const pendingObs = c.pendingObs;
     const pendingAct = c.pendingActivity;
     c.pendingObs = null;
@@ -1461,6 +1944,8 @@
     const animate = opts.animate !== false;
     const spawn = opts.spawnRipple !== false && animate;
     clearPendingActivity(c);
+    c.visual.trail = null;
+    c.visual.trailToken = (c.visual.trailToken || 0) + 1;
     if (opts.invalidatePendingFrame !== false && c.pendingFrame) {
       const pendingStep = stepNum(c.pendingFrame.obs.step);
       if (pendingStep < step) {
@@ -1471,22 +1956,24 @@
     c.lastUpdateTs = ev.ts || c.lastUpdateTs;
     c.lastAction = makeLastAction(data, step, ev);
     c.lastActionSeq = Number.isFinite(Number(ev.seq)) ? Number(ev.seq) : c.lastActionSeq + 1;
+    pushFeed(c, data, step, ev);
     // F-04: only the latest fill action may own a focus frame; every other
     // action (click/wait/open_app/close_app/press_key/select/done/blocked)
     // clears the old one immediately.
     if (data.type === 'fill' && data.focus) {
-      c.visual.focus = { point: data.focus, box: data.element_box || null, ts: ev.ts || '', step };
+      setFocusFrame(c, data.focus, data.element_box || null, step, ev.ts || '');
     } else {
-      c.visual.focus = null;
+      clearFocusFrame(c);
     }
     const frameReady = hasReadyFrame(c);
     const moves = data.moves || [];
     const finalPoint = actionFinalPoint(data);
     noteHit(c, data, step, ev);
     if (finalPoint && (moves.length || data.hit)) {
-      c.visual.cursor = { x: finalPoint.x, y: finalPoint.y, ts: ev.ts || '' };
+      setCursorPos(c, finalPoint, ev.ts || '');
       if (spawn && (data.type === 'click' || data.type === 'select') && data.hit) {
         spawnRippleOnce(c.caseId, step, data.hit);
+        triggerPress(c);
       }
     }
     if (data.scroll) {
@@ -1520,7 +2007,7 @@
         cancelInFlightAnimation(caseId, { clearPending: true });
         applyActionStatic(c, ev, data, step, { animate: false, spawnRipple: false, invalidatePendingFrame: true });
         if (oldFinal && !actionFinalPoint(data)) {
-          c.visual.cursor = { x: oldFinal.x, y: oldFinal.y, ts: ev.ts || '' };
+          setCursorPos(c, oldFinal, ev.ts || '');
         }
         return;
       }
@@ -1546,9 +2033,12 @@
       c.lastUpdateTs = ev.ts || c.lastUpdateTs;
       c.lastAction = makeLastAction(data, step, ev);
       c.lastActionSeq = Number.isFinite(Number(ev.seq)) ? Number(ev.seq) : c.lastActionSeq + 1;
+      pushFeed(c, data, step, ev);
       // Clear the old focus frame immediately; a fill's new focus frame
       // appears only when the pointer reaches the field centre.
-      c.visual.focus = null;
+      clearFocusFrame(c);
+      c.visual.trail = null;
+      c.visual.trailToken = (c.visual.trailToken || 0) + 1;
       const durationMs = Math.max(0, moves[moves.length - 1].t - moves[0].t);
       const playbackSpeed = S.replayMode ? Math.max(0.1, Number(S.replaySpeed) || 1) : 1;
       const inFlight = {
@@ -1570,7 +2060,7 @@
       c.framePending = null;
       c.activityToken = ++preloadSeq;
       clearActivityDwell(c);
-      c.visual.cursor = { x: moves[0].x, y: moves[0].y, ts: '' };
+      setCursorPos(c, moves[0], '');
       renderWindow(caseId);
       if (durationMs <= 0) finishInFlightAnimation(caseId, inFlight);
       else startMoveAnimation(caseId, inFlight);
@@ -1601,6 +2091,8 @@
     if (!ev || typeof ev !== 'object') return false;
     if (ev.ts) S.lastEventTs = ev.ts;
     const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
+    const evMs = eventTimeMs(ev, d);
+    if (Number.isFinite(evMs)) S.lastDisplayedMs = evMs;
     const caseId = ev.case_id || d.case_id || null;
     let record = true;
     switch (ev.type) {
@@ -1685,26 +2177,87 @@
     return $$('.window', grid).find((w) => w.dataset.caseId === caseId) || null;
   }
 
+  // T-083 size tier (T-080 §4.2): 总览 26px / 小窗 22px / 手机次窗 16px.
+  function windowTier(caseId) {
+    const order = S.windowOrder;
+    if (isMobileLayout()) {
+      const mainId = S.focusedCaseId || order[0] || null;
+      return caseId === mainId ? 'small' : 'mini';
+    }
+    if (S.focusedCaseId) return caseId === S.focusedCaseId ? 'big' : 'small';
+    if (order.length === 3) return caseId === order[0] ? 'big' : 'small';
+    if (order.length === 1 || order.length === 2) return 'big';
+    return 'small';
+  }
+
+  function isCompactTier(tier) {
+    if (tier === 'mini') return true;
+    if (tier === 'small') return !isMobileLayout();
+    return false;
+  }
+
+  function applyWindowRole(win, caseId) {
+    if (!win) return { tier: 'big', compact: false };
+    const c = S.cases.get(caseId);
+    const order = S.windowOrder;
+    const tier = windowTier(caseId);
+    const compact = isCompactTier(tier);
+    const mainCase = S.focusedCaseId || order[0] || null;
+    const isMain = caseId === mainCase;
+    const queued = !!(c && !c.started && !(c && c.verdict));
+    win.classList.toggle('is-main', isMain);
+    win.classList.toggle('is-compact', compact);
+    win.classList.toggle('is-queued', queued);
+    win.dataset.arrowSize = tier;
+    win.dataset.tier = tier;
+    win.dataset.compact = compact ? 'true' : 'false';
+    win.dataset.main = isMain ? 'true' : 'false';
+    return { tier, compact, isMain, queued };
+  }
+
   const WINDOW_TEMPLATE = `
     <header class="win-head">
-      <span class="win-badge" aria-hidden="true"></span>
+      <span class="win-id">
+        <svg class="win-arrow" viewBox="0 0 12 14" aria-hidden="true" focusable="false"><path d="M1.2 1 L1.2 11 L4.1 8.3 L6.1 12.4 L8 11.5 L6 7.5 L9.8 7.3 Z"></path></svg>
+        <span class="win-badge" aria-hidden="true"></span>
+      </span>
       <span class="win-name"><span class="win-name-short"></span><span class="win-name-sep"></span><span class="win-name-role"></span></span>
       <span class="win-case mono"></span>
+      <span class="win-goal"></span>
+      <span class="win-summary" hidden></span>
+      <span class="win-source" data-source="snapshot">步骤快照</span>
       <span class="win-state"></span>
-      <button class="win-zoom btn btn-ghost btn-small" type="button" hidden aria-pressed="false">原尺寸</button>
+      <span class="win-verdict-slot"></span>
+      <span class="spacer" aria-hidden="true"></span>
       <button class="win-focus btn btn-ghost btn-small" type="button" aria-pressed="false">聚焦</button>
+      <button class="win-zoom btn btn-ghost btn-small" type="button" hidden aria-pressed="false">原尺寸</button>
     </header>
-    <div class="win-goal"></div>
     <div class="stage">
       <div class="frame-fit" hidden>
         <img class="frame-img" alt="" draggable="false">
         <div class="overlay">
+          <svg class="past-trails" aria-hidden="true" preserveAspectRatio="none" hidden></svg>
+          <svg class="trail-svg" aria-hidden="true" preserveAspectRatio="none" hidden>
+            <defs>
+              <linearGradient class="trail-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="0">
+                <stop offset="0" class="trail-stop-head"></stop>
+                <stop offset="0.5" class="trail-stop-mid"></stop>
+                <stop offset="1" class="trail-stop-tail"></stop>
+              </linearGradient>
+            </defs>
+            <path class="trail-path" d=""></path>
+          </svg>
           <div class="focus-box" hidden></div>
+          <div class="focus-corners" hidden aria-hidden="true"><i></i><i></i><i></i><i></i></div>
           <div class="ripples"></div>
           <div class="scroll-ind" hidden></div>
           <div class="cursor" hidden>
-            <svg class="cursor-arrow" viewBox="0 0 16 22" width="20" height="25" aria-hidden="true" focusable="false"><path d="M0 0 L0 17 L5.2 12.6 L8.4 19.6 L11.2 18.3 L8 11.2 L14.5 10.8 Z"/></svg>
+            <svg class="cursor-arrow" viewBox="0 0 26 26" aria-hidden="true" focusable="false">
+              <path class="arrow-dark" d="M3 3 L3 21.4 L8 17 L11.3 23.2 L14.4 21.8 L11.3 15 L18.4 14.6 Z"></path>
+              <path class="arrow-body" d="M3 3 L3 21.4 L8 17 L11.3 23.2 L14.4 21.8 L11.3 15 L18.4 14.6 Z"></path>
+            </svg>
             <span class="cursor-tag"></span>
+            <span class="cursor-sign" tabindex="0"></span>
           </div>
         </div>
       </div>
@@ -1714,11 +2267,15 @@
       </div>
     </div>
     <footer class="win-foot">
-      <span class="win-step"></span>
-      <span class="win-action"></span>
-      <span class="win-time mono"></span>
-      <span class="win-verdict" hidden></span>
-      <button class="win-trace btn btn-ghost btn-small" type="button">轨迹</button>
+      <div class="win-now">
+        <span class="win-step"></span>
+        <span class="win-action"></span>
+        <span class="win-time mono"></span>
+        <span class="win-verdict" hidden></span>
+        <button class="win-verdict-link" type="button" hidden></button>
+        <button class="win-trace btn btn-ghost btn-small" type="button">轨迹 ›</button>
+      </div>
+      <div class="win-feedback" hidden></div>
     </footer>
   `;
 
@@ -1727,6 +2284,14 @@
     win.dataset.caseId = caseId;
     win.tabIndex = -1;
     win.innerHTML = WINDOW_TEMPLATE;
+    const grad = win.querySelector('.trail-grad');
+    const trailPath = win.querySelector('.trail-path');
+    if (grad && trailPath) {
+      const id = `trail-grad-${trailGradSeq += 1}`;
+      grad.id = id;
+      trailPath.setAttribute('fill', `url(#${id})`);
+      win._trailGrad = grad;
+    }
     win.querySelector('.win-focus').addEventListener('click', (event) => {
       event.stopPropagation();
       focusCase(caseId);
@@ -1736,22 +2301,41 @@
       S.selectedCaseId = caseId;
       openTrace(caseId);
     });
+    win.querySelector('.win-verdict-link').addEventListener('click', (event) => {
+      event.stopPropagation();
+      S.selectedCaseId = caseId;
+      openTrace(caseId);
+    });
     win.querySelector('.win-zoom').addEventListener('click', (event) => {
       event.stopPropagation();
       toggleZoom(caseId);
     });
     const stage = win.querySelector('.stage');
-    stage.addEventListener('click', () => {
-      if (S.focusedCaseId === caseId && !S.zoomedCaseId) return;
-      S.selectedCaseId = caseId;
-      S.focusedCaseId = caseId;
-      S.zoomedCaseId = null;
-      renderAll();
-    });
+    stage.addEventListener('click', () => activateWindow(caseId));
     const img = win.querySelector('.frame-img');
     img.addEventListener('load', () => {
+      const srcNow = img.getAttribute('src') || '';
       const c = S.cases.get(caseId);
-      if (c) c.imgState = { src: img.getAttribute('src'), status: 'loaded' };
+      if (!c) return;
+      const viewNow = c.view && c.view.src === srcNow ? c.view : null;
+      if (!srcNow || !viewNow) return;
+      if (!frameMatchesView(img, viewNow)) {
+        handleImageMismatch(caseId, srcNow);
+        return;
+      }
+      c.mismatchSrc = null;
+      c.imgState = { src: srcNow, status: 'loaded' };
+      c.trustedView = {
+        kind: viewNow.kind,
+        src: viewNow.src,
+        app_state: viewNow.app_state,
+        seq: viewNow.seq,
+        step: viewNow.step,
+        viewport: viewNow.viewport,
+        capturedMs: viewNow.capturedMs,
+        frame: viewNow.frame || null,
+        crop: viewNow.crop || null,
+      };
       renderWindow(caseId);
       layoutFrame(win);
     });
@@ -1760,6 +2344,16 @@
       if (c) c.imgState = { src: img.getAttribute('src'), status: 'error' };
       renderWindow(caseId);
     });
+    const softSign = win.querySelector('.cursor-sign');
+    const cursorEl = win.querySelector('.cursor');
+    if (softSign && cursorEl) {
+      const peek = (on) => cursorEl.classList.toggle('is-peek', on);
+      softSign.addEventListener('mouseenter', () => peek(true));
+      softSign.addEventListener('mouseleave', () => peek(false));
+      softSign.addEventListener('focus', () => peek(true));
+      softSign.addEventListener('blur', () => peek(false));
+      softSign.addEventListener('click', (event) => event.stopPropagation());
+    }
     if (typeof ResizeObserver === 'function') {
       const ro = new ResizeObserver(() => layoutFrame(win));
       ro.observe(stage);
@@ -1798,6 +2392,7 @@
       win.className = `window u-c${user.colorIndex + 1}` +
         (caseId === S.selectedCaseId ? ' is-selected' : '') +
         (caseId === S.focusedCaseId ? ' is-focused' : '');
+      applyWindowRole(win, caseId);
       ordered.push(win);
     }
     // Reconcile order without moving windows that are already in place.
@@ -1818,16 +2413,17 @@
   }
 
   function windowStateInfo(c) {
-    if (!c) return { stateText: '等待中', detail: '等待分配任务', cls: 'queued' };
+    if (!c) return { stateText: '等待下一步', detail: '等待分配任务', cls: 'queued' };
     if (!c.started) {
       if (S.runFinished) {
         return { stateText: '未运行', detail: '本轮未运行', cls: 'queued' };
       }
-      return { stateText: '排队中', detail: '等待执行资源', cls: 'queued' };
+      return { stateText: '等待空位', detail: '等待执行资源', cls: 'queued' };
     }
     const st = c.state || 'acting';
     if (c.verdict) {
-      // The final verdict is the only primary result badge; the state chip is neutral.
+      // The final verdict badge is the only primary result; the process state
+      // is hidden in the window header when a verdict exists.
       return { stateText: '已结束', detail: c.verdict.reason || '已结束', cls: 'done' };
     }
     if (TERMINAL_STATES.has(st)) {
@@ -1835,7 +2431,15 @@
       // Do not present blocked/stopped as a final conclusion or show "受阻" here.
       return { stateText: '操作已停，正在核验', detail: '等待最终判定', cls: 'active' };
     }
-    if (st === 'waiting') return { stateText: '等待中', detail: c.label || '等待中', cls: 'waiting' };
+    if (c.view && c.view.app_state === 'closed') {
+      return { stateText: '浏览器已关闭', detail: '等待重新打开', cls: 'closed' };
+    }
+    if (c.inFlight) {
+      return { stateText: '操作中', detail: inflightDescription(c.inFlight.data), cls: 'active' };
+    }
+    if (st === 'waiting' || st === 'thinking') {
+      return { stateText: '等待下一步', detail: c.label || DEFAULT_LABELS[st] || '等待下一步', cls: 'waiting' };
+    }
     return { stateText: '操作中', detail: c.label || DEFAULT_LABELS[st] || '操作中', cls: 'active' };
   }
 
@@ -1860,7 +2464,13 @@
   }
 
   function windowFooterLine(c) {
-    if (!c) return '等待分配任务';
+    if (!c) return '等待空位';
+    if (!c.started) {
+      let idleLine = S.runFinished ? '未运行' : '等待空位';
+      const extraIdle = missingVerification(c);
+      if (extraIdle) idleLine = `${idleLine} · ${extraIdle}`;
+      return idleLine;
+    }
     let line;
     if (c.inFlight) {
       line = inflightDescription(c.inFlight.data);
@@ -1903,18 +2513,213 @@
   }
 
   function stagePlaceholder(c, imgFailed) {
-    if (!c) return { main: '等待分配任务', sub: '尚未分配必测案例' };
+    if (!c) return { main: '等待空位', sub: '尚未分配必测案例' };
     const view = c.view || null;
     if (!c.started && !c.obs && !view) {
       if (S.runFinished) return { main: '未运行', sub: '本轮未运行' };
-      return { main: '排队中', sub: '等待执行资源' };
+      return { main: '等待空位', sub: '排队中，尚未开始' };
     }
     if (!c.obs && !view) return { main: '正在打开页面', sub: '等待真实画面' };
     if (view && view.app_state === 'closed') return { main: '应用已关闭', sub: '等待重新打开' };
+    if (!view && c.imgState && c.imgState.status === 'mismatch') {
+      return { main: '画面比例不一致', sub: '等待有效画面' };
+    }
     if (imgFailed) {
       return { main: '画面暂不可用', sub: c.lastUpdateTs ? `最后更新于 ${clock(c.lastUpdateTs)}` : '未能加载真实截图' };
     }
     return { main: '正在打开页面', sub: '等待真实画面' };
+  }
+
+  function arrangeChildren(parent, nodes) {
+    if (!parent) return;
+    let ref = parent.firstElementChild;
+    for (const node of nodes) {
+      if (!node) continue;
+      if (ref === node) {
+        ref = ref.nextElementSibling;
+        continue;
+      }
+      parent.insertBefore(node, ref);
+    }
+  }
+
+  function toCssPoint(fit, p) {
+    const ox = fit.ox || 0;
+    const oy = fit.oy || 0;
+    const vw = fit.vw || fit.w || 1;
+    const vh = fit.vh || fit.h || 1;
+    return {
+      x: ((p.x - ox) / vw) * fit.w,
+      y: ((p.y - oy) / vh) * fit.h,
+    };
+  }
+
+  function trailPolyline(fit, trail) {
+    const pts = trail.pts.map((p) => toCssPoint(fit, p));
+    if (pts.length < 2) return { d: '', len: 0, head: pts[0] || null, tail: pts[0] || null };
+    const lens = [0];
+    for (let i = 1; i < pts.length; i += 1) {
+      lens.push(lens[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+    }
+    const total = lens[lens.length - 1];
+    if (total < 0.5) return { d: '', len: 0, head: pts[pts.length - 1], tail: pts[0] };
+    const n = pts.length;
+    const left = [];
+    const right = [];
+    for (let i = 0; i < n; i += 1) {
+      const prev = pts[Math.max(0, i - 1)];
+      const next = pts[Math.min(n - 1, i + 1)];
+      let tx = next.x - prev.x;
+      let ty = next.y - prev.y;
+      const mag = Math.hypot(tx, ty);
+      if (mag < 1e-6) { tx = 1; ty = 0; } else { tx /= mag; ty /= mag; }
+      const nx = -ty;
+      const ny = tx;
+      const frac = total > 0 ? lens[i] / total : 0; // 0 at tail, 1 at head
+      const hw = 1.5 * frac; // 3px wide at the arrow head, tapering to 0
+      left.push({ x: pts[i].x + nx * hw, y: pts[i].y + ny * hw });
+      right.push({ x: pts[i].x - nx * hw, y: pts[i].y - ny * hw });
+    }
+    const poly = [];
+    for (let i = 0; i < n; i += 1) poly.push(left[i]);
+    for (let i = n - 1; i >= 0; i -= 1) poly.push(right[i]);
+    const d = `M${poly.map((p) => `${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(' L')} Z`;
+    return { d, len: total, head: pts[n - 1], tail: pts[0] };
+  }
+
+  function setSvgHidden(svg, hidden) {
+    if (!svg) return;
+    if (hidden) svg.setAttribute('hidden', '');
+    else svg.removeAttribute('hidden');
+  }
+
+  function drawTrail(c, win) {
+    if (!c || !win) return;
+    const svg = win.querySelector('.trail-svg');
+    const path = win.querySelector('.trail-path');
+    if (!svg || !path) return;
+    const v = c.visual;
+    const view = c.view;
+    const fit = win._fit;
+    const show = !!(v && v.trail && v.trail.pts && v.trail.pts.length >= 2 &&
+      view && view.app_state === 'open' && fit && !isReducedMotion());
+    if (!show) {
+      setSvgHidden(svg, true);
+      path.setAttribute('d', '');
+      path.dataset.lenPx = '0';
+      path.dataset.points = '0';
+      return;
+    }
+    svg.setAttribute('viewBox', `0 0 ${Math.max(1, fit.w)} ${Math.max(1, fit.h)}`);
+    const pl = trailPolyline(fit, v.trail);
+    if (!pl.d) {
+      setSvgHidden(svg, true);
+      path.setAttribute('d', '');
+      path.dataset.lenPx = '0';
+      path.dataset.points = '0';
+      return;
+    }
+    setSvgHidden(svg, false);
+    path.setAttribute('d', pl.d);
+    path.dataset.lenPx = pl.len.toFixed(2);
+    path.dataset.windowMs = String(TRAIL_WINDOW_MS);
+    path.dataset.maxPx = String(TRAIL_MAX_PX[windowTier(c.caseId)] || 80);
+    path.dataset.points = String(v.trail.pts.length);
+    if (win._trailGrad) {
+      win._trailGrad.setAttribute('x1', pl.head.x.toFixed(2));
+      win._trailGrad.setAttribute('y1', pl.head.y.toFixed(2));
+      win._trailGrad.setAttribute('x2', pl.tail.x.toFixed(2));
+      win._trailGrad.setAttribute('y2', pl.tail.y.toFixed(2));
+    }
+    svg.style.opacity = v.trail.opacity === undefined ? '1' : String(v.trail.opacity);
+  }
+
+  function drawPastTrails(c, win) {
+    if (!c || !win) return;
+    const svg = win.querySelector('.past-trails');
+    if (!svg) return;
+    const active = !!(S.traceOpen && S.traceCaseId === c.caseId && c.view &&
+      c.view.app_state === 'open' && c.view.src && win._fit && !isReducedMotion());
+    if (!active) {
+      setSvgHidden(svg, true);
+      if (svg.childNodes.length) svg.textContent = '';
+      svg.dataset.count = '0';
+      return;
+    }
+    const fit = win._fit;
+    svg.setAttribute('viewBox', `0 0 ${Math.max(1, fit.w)} ${Math.max(1, fit.h)}`);
+    svg.textContent = '';
+    const events = S.events.filter((ev) => ev && ev.case_id === c.caseId && ev.type === 'action');
+    const dispStep = c.view.kind === 'frame'
+      ? Math.max(stepNum(c.step), c.view.frame && c.view.frame.step !== null && c.view.frame.step !== undefined ? stepNum(c.view.frame.step) : 0)
+      : (c.view.step !== undefined && c.view.step !== null ? c.view.step : c.step);
+    let count = 0;
+    for (const ev of events) {
+      const d = ev.data || {};
+      const moves = normalizeMoves(d.moves);
+      if (moves.length < 2) continue;
+      const step = d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step)) ? Number(d.step) : null;
+      if (step !== null && dispStep && step > stepNum(dispStep)) continue;
+      const pts = moves.map((m) => toCssPoint(fit, m));
+      const dAttr = `M${pts.map((p) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' L')}`;
+      const path = document.createElementNS(svg.namespaceURI, 'path');
+      path.setAttribute('d', dAttr);
+      path.setAttribute('class', 'past-trail');
+      if (step !== null) path.dataset.step = String(step);
+      svg.appendChild(path);
+      count += 1;
+    }
+    svg.dataset.count = String(count);
+    setSvgHidden(svg, count === 0);
+  }
+
+  function renderFeedback(c, win, compact) {
+    const wrap = win.querySelector('.win-feedback');
+    if (!wrap) return;
+    if (compact || isMobileLayout() || !c.started) {
+      wrap.hidden = true;
+      wrap.textContent = '';
+      return;
+    }
+    const lines = [];
+    const v = c.verdict;
+    if (v) {
+      if (v.result === 'FAIL' && v.reason) {
+        lines.push({ step: '', text: `问题：${v.reason}`, cls: 'is-fail is-verdict' });
+      } else if (v.result === 'BLOCKED' && ((v.missing && v.missing.length) || v.reason)) {
+        const missing = v.missing && v.missing.length ? `未验证：${v.missing[0]}` : `阻塞原因：${v.reason}`;
+        lines.push({ step: '', text: missing, cls: 'is-blocked is-verdict' });
+      } else if (v.reason) {
+        lines.push({ step: '', text: `判定：${v.reason}`, cls: 'is-verdict' });
+      }
+    }
+    const feed = c.feed || [];
+    let idx = feed.length - 1;
+    if (idx >= 0 && c.lastAction && feed[idx].step === c.lastAction.step && feed[idx].ts === c.lastAction.ts) idx -= 1;
+    for (let i = idx; i >= 0 && lines.length < 2; i -= 1) {
+      const f = feed[i];
+      lines.push({
+        step: f.step !== undefined && f.step !== null ? `第 ${f.step} 步` : '',
+        text: `${f.text}${f.ok === false ? ' · 未成功' : ''}`,
+        cls: f.ok === false ? 'is-fail' : '',
+      });
+    }
+    if (c.view && c.view.app_state === 'closed' && lines.length < 2) {
+      lines.push({ step: '', text: '浏览器已关闭，等待重新打开', cls: '' });
+    }
+    if (!lines.length) {
+      wrap.hidden = true;
+      wrap.textContent = '';
+      return;
+    }
+    wrap.hidden = false;
+    wrap.textContent = '';
+    for (const line of lines.slice(0, 2)) {
+      const row = el('div', `win-fb ${line.cls || ''}`.trim());
+      if (line.step) row.appendChild(el('span', 'win-fb-step', line.step));
+      row.appendChild(el('span', 'win-fb-text', line.text));
+      wrap.appendChild(row);
+    }
   }
 
   function renderWindow(caseId) {
@@ -1925,6 +2730,9 @@
     const multi = mustCountForUser(user.userId) > 1;
     const parts = userParts(user);
     const num = pad2(user.order + 1);
+    const role = applyWindowRole(win, caseId);
+    const tier = role.tier;
+    const compact = role.compact;
     win.dataset.userId = user.userId;
     win.querySelector('.win-badge').textContent = num;
     const nameEl = win.querySelector('.win-name');
@@ -1946,17 +2754,41 @@
     const stateEl = win.querySelector('.win-state');
     stateEl.textContent = info.stateText;
     stateEl.dataset.state = info.cls;
+    stateEl.title = info.stateText;
+    stateEl.hidden = !!c.verdict;
     const goalEl = win.querySelector('.win-goal');
     goalEl.textContent = c.title || c.goal || '等待任务';
     goalEl.title = c.goal ? `${c.caseId} · ${c.goal}` : c.caseId;
     const isFocused = S.focusedCaseId === caseId;
     const focusBtn = win.querySelector('.win-focus');
     focusBtn.setAttribute('aria-pressed', String(isFocused));
+    focusBtn.hidden = !c.started;
     const zoomBtn = win.querySelector('.win-zoom');
     zoomBtn.hidden = !isFocused;
     const zoomed = isFocused && S.zoomedCaseId === caseId;
     zoomBtn.textContent = zoomed ? '适配画面' : '原尺寸';
     zoomBtn.setAttribute('aria-pressed', String(zoomed));
+
+    // Header summary (step + current action) + verdict placement depend on
+    // the window role so compact windows keep a footer-free 16:10 frame.
+    const headEl = win.querySelector('.win-head');
+    const summaryEl = win.querySelector('.win-summary');
+    const nowEl = win.querySelector('.win-now');
+    const verdictSlot = win.querySelector('.win-verdict-slot');
+    const stepEl = win.querySelector('.win-step');
+    const actionEl = win.querySelector('.win-action');
+    const timeEl = win.querySelector('.win-time');
+    const verdictEl = win.querySelector('.win-verdict');
+    const vlinkEl = win.querySelector('.win-verdict-link');
+    const traceBtn = win.querySelector('.win-trace');
+    if (compact) {
+      summaryEl.hidden = !c.started;
+      arrangeChildren(summaryEl, [stepEl, actionEl]);
+      arrangeChildren(verdictSlot, [verdictEl, vlinkEl]);
+    } else {
+      summaryEl.hidden = true;
+      arrangeChildren(nowEl, [stepEl, actionEl, timeEl, verdictEl, vlinkEl, traceBtn]);
+    }
 
     const view = c.view || null;
     const vp = viewViewport(c);
@@ -1965,10 +2797,20 @@
     const fit = win.querySelector('.frame-fit');
     const empty = win.querySelector('.stage-empty');
     const imgFailed = !!(c.imgState && c.imgState.src === src && c.imgState.status === 'error');
-    const showFrame = !!(view && view.app_state === 'open' && view.src && !imgFailed);
+    const srcMismatch = !!(c.imgState && c.imgState.status === 'mismatch' && c.imgState.src === src);
+    const showFrame = !!(view && view.app_state === 'open' && view.src && !imgFailed && !srcMismatch);
     const displayStep = view && view.kind === 'frame'
       ? Math.max(stepNum(c.step), view.frame && view.frame.step !== null && view.frame.step !== undefined ? stepNum(view.frame.step) : 0)
       : (view && view.step !== undefined && view.step !== null ? view.step : c.step);
+    const visibleActivity = !!(showFrame && view.kind === 'frame');
+    const sourceEl = win.querySelector('.win-source');
+    if (sourceEl) {
+      sourceEl.textContent = visibleActivity ? '活动画面' : '步骤快照';
+      sourceEl.dataset.source = visibleActivity ? 'activity' : 'snapshot';
+      sourceEl.hidden = !c.started;
+    }
+    win.dataset.source = visibleActivity ? 'activity' : 'snapshot';
+    win.dataset.pointerHidden = (srcMismatch || !!(c.mismatchSrc && !(c.visual && c.visual.cursor))) ? 'true' : 'false';
     if (showFrame) {
       fit.hidden = false;
       empty.hidden = true;
@@ -2040,64 +2882,143 @@
     }
 
     const cursorEl = win.querySelector('.cursor');
+    const tagEl = win.querySelector('.cursor-tag');
+    const signEl = win.querySelector('.cursor-sign');
     const focusBox = win.querySelector('.focus-box');
+    const focusCorners = win.querySelector('.focus-corners');
     const scrollEl = win.querySelector('.scroll-ind');
     const canOverlay = !!(showFrame && vp);
     const vis = c.visual;
+    const staticVisual = isReducedMotion();
     if (canOverlay && vis && vis.cursor) {
       cursorEl.hidden = false;
-      const pos = pct(vis.cursor, vp);
-      cursorEl.style.transition = 'none';
+      const pos = pctInView(c, vis.cursor);
       cursorEl.style.left = pos.left;
       cursorEl.style.top = pos.top;
-      cursorEl.classList.toggle('tag-left', vis.cursor.x > vp.width * 0.78);
-      cursorEl.classList.toggle('tag-above', vis.cursor.y > vp.height * 0.82);
-      cursorEl.querySelector('.cursor-tag').textContent = parts.short;
+      const fullLabel = `${num} ${parts.short}`;
+      tagEl.textContent = parts.short;
+      tagEl.title = fullLabel;
+      signEl.textContent = num;
+      signEl.title = fullLabel;
+      signEl.setAttribute('aria-label', `${fullLabel} 的指针`);
+      cursorEl.setAttribute('aria-label', `${fullLabel} 的指针`);
+      const pkey = `${c.lastAction ? c.lastAction.step : ''}|${c.lastAction ? c.lastAction.ts : ''}|${parts.short}`;
+      const fitReady = !!(win._fit && win._fit.w > 0 && win._fit.h > 0);
+      if (fitReady && (vis.cursor.placementKey !== pkey || !vis.cursor.placement ||
+          !tagPlacementFits(c, win, vis.cursor, vp, vis.cursor.placement))) {
+        vis.cursor.placement = computeTagPlacement(c, win, vis.cursor, vp);
+        vis.cursor.placementKey = pkey;
+      }
+      const pl = fitReady ? vis.cursor.placement : null;
+      cursorEl.classList.toggle('tag-left', !!(pl && pl.tagLeft));
+      cursorEl.classList.toggle('tag-above', !!(pl && pl.tagAbove));
+      cursorEl.classList.toggle('tag-in-head', !pl);
+      for (const cn of ['near-tl', 'near-tr', 'near-bl', 'near-br']) {
+        tagEl.classList.toggle(cn, !!pl && pl.nearClass === cn);
+      }
+      if (pl && fitReady) {
+        // Locked relative to the tip so the tag travels with the arrow.
+        tagEl.style.left = `${pl.dx}px`;
+        tagEl.style.top = `${pl.dy}px`;
+        signEl.style.left = `${pl.dx}px`;
+        signEl.style.top = `${pl.dy}px`;
+      } else {
+        tagEl.style.left = '';
+        tagEl.style.top = '';
+        signEl.style.left = '';
+        signEl.style.top = '';
+      }
+      cursorEl.classList.toggle('is-idle', !staticVisual && !c.inFlight && !!vis.cursor.idle);
+      cursorEl.classList.toggle('is-press', !staticVisual && !!vis.cursor.press);
+      cursorEl.dataset.tier = tier;
     } else {
       cursorEl.hidden = true;
+      cursorEl.classList.remove('is-press', 'is-idle', 'tag-left', 'tag-above', 'tag-in-head', 'is-peek');
     }
     // F-04: focus frame is shown only while the latest action is a fill with focus.
-    const focusValid = !!(canOverlay && vis && vis.focus && vis.focus.box &&
-      c.lastAction && c.lastAction.type === 'fill');
-    if (focusValid) {
+    const focusValid = !!(canOverlay && vis && vis.focus && c.lastAction && c.lastAction.type === 'fill');
+    const geom = viewGeometry(c);
+    if (focusValid && vis.focus.box && (vis.focus.box.width > 0 || vis.focus.box.height > 0)) {
       focusBox.hidden = false;
+      focusCorners.hidden = true;
       const b = vis.focus.box;
-      focusBox.style.left = `${(b.x / vp.width) * 100}%`;
-      focusBox.style.top = `${(b.y / vp.height) * 100}%`;
-      focusBox.style.width = `${(b.width / vp.width) * 100}%`;
-      focusBox.style.height = `${(b.height / vp.height) * 100}%`;
+      const ex = 3;
+      const gw = geom ? geom.w : vp.width;
+      const gh = geom ? geom.h : vp.height;
+      const gx = geom ? geom.ox : 0;
+      const gy = geom ? geom.oy : 0;
+      focusBox.style.left = `${((b.x - ex - gx) / gw) * 100}%`;
+      focusBox.style.top = `${((b.y - ex - gy) / gh) * 100}%`;
+      focusBox.style.width = `${((b.width + ex * 2) / gw) * 100}%`;
+      focusBox.style.height = `${((b.height + ex * 2) / gh) * 100}%`;
+      const baseRadius = Number.isFinite(Number(b.radius)) ? Number(b.radius) : 4;
+      const radius = Math.min(10, Math.max(0, baseRadius + 3));
+      focusBox.style.borderRadius = `${radius}px`;
+      focusBox.dataset.radius = String(radius);
+      focusBox.dataset.expandPx = String(ex);
+      focusBox.classList.toggle('is-dim', !!vis.focus.dim && !staticVisual);
+    } else if (focusValid && vis.focus.point) {
+      focusBox.hidden = true;
+      focusCorners.hidden = false;
+      const pos = pctInView(c, vis.focus.point);
+      focusCorners.style.left = pos.left;
+      focusCorners.style.top = pos.top;
+      focusCorners.classList.toggle('is-dim', !!vis.focus.dim && !staticVisual);
     } else {
       focusBox.hidden = true;
+      focusCorners.hidden = true;
     }
     if (canOverlay && vis && vis.scroll) {
       scrollEl.hidden = false;
-      const pos = pct(vis.scroll, vp);
+      const pos = pctInView(c, vis.scroll);
       scrollEl.style.left = pos.left;
       scrollEl.style.top = pos.top;
     } else {
       scrollEl.hidden = true;
     }
 
-    const stepEl = win.querySelector('.win-step');
-    stepEl.textContent = c.started || c.step > 0 || c.obs || view ? `第 ${c.step} 步` : '等待开始';
-    const actionEl = win.querySelector('.win-action');
+    stepEl.textContent = c.started || c.step > 0 || c.obs || view ? `第 ${c.step} 步` : (S.runFinished ? '未运行' : '等待空位');
     const line = windowFooterLine(c);
     actionEl.textContent = line;
     actionEl.title = line;
     actionEl.classList.toggle('is-error', !!(c.lastAction && !c.lastAction.ok));
-    win.querySelector('.win-time').textContent = c.lastUpdateTs ? clock(c.lastUpdateTs) : '';
-    const verdictEl = win.querySelector('.win-verdict');
+    timeEl.textContent = c.lastUpdateTs ? clock(c.lastUpdateTs) : '';
     if (c.verdict) {
       const result = c.verdict.result;
       verdictEl.hidden = false;
       verdictEl.textContent = `${RESULT_SYMBOL[result] || ''} ${RESULT_TEXT[result] || result}`.trim();
       verdictEl.className = `win-verdict result-${result}`;
       verdictEl.title = c.verdict.reason || '';
+      if (result === 'FAIL') {
+        vlinkEl.hidden = false;
+        vlinkEl.dataset.result = result;
+        vlinkEl.textContent = '看问题';
+        vlinkEl.title = c.verdict.reason || '查看问题';
+        vlinkEl.setAttribute('aria-label', '看问题');
+      } else if (result === 'BLOCKED') {
+        vlinkEl.hidden = false;
+        vlinkEl.dataset.result = result;
+        vlinkEl.textContent = '看缺少的证据';
+        vlinkEl.title = (c.verdict.missing && c.verdict.missing.length ? c.verdict.missing.join('；') : c.verdict.reason) || '看缺少的证据';
+        vlinkEl.setAttribute('aria-label', '看缺少的证据');
+      } else {
+        vlinkEl.hidden = true;
+        vlinkEl.textContent = '';
+        vlinkEl.title = '';
+        vlinkEl.removeAttribute('data-result');
+      }
     } else {
       verdictEl.hidden = true;
       verdictEl.textContent = '';
       verdictEl.title = '';
+      vlinkEl.hidden = true;
+      vlinkEl.textContent = '';
+      vlinkEl.title = '';
+      vlinkEl.removeAttribute('data-result');
     }
+    renderFeedback(c, win, compact);
+    drawTrail(c, win);
+    drawPastTrails(c, win);
     win.setAttribute('aria-label', `${num} ${parts.short}${multi ? ` · ${c.caseId}` : ''} 的浏览器窗口`);
   }
 
@@ -2114,8 +3035,9 @@
     const fit = win.querySelector('.frame-fit');
     const img = win.querySelector('.frame-img');
     if (!view || view.app_state !== 'open' || !view.src || fit.hidden) return;
-    let vw = view.viewport ? view.viewport.width : 0;
-    let vh = view.viewport ? view.viewport.height : 0;
+    const geom = viewGeometry(c);
+    let vw = geom ? geom.w : 0;
+    let vh = geom ? geom.h : 0;
     if (!vw || !vh) {
       vw = img.naturalWidth || 0;
       vh = img.naturalHeight || 0;
@@ -2123,23 +3045,44 @@
     if (!vw || !vh) return;
     const zoomed = S.focusedCaseId === caseId && S.zoomedCaseId === caseId;
     stage.classList.toggle('zoomed', zoomed);
+    let w;
+    let h;
     if (zoomed) {
       fit.style.left = '0px';
       fit.style.top = '0px';
       fit.style.width = `${vw}px`;
       fit.style.height = `${vh}px`;
-      return;
+      w = vw;
+      h = vh;
+    } else {
+      const cw = stage.clientWidth;
+      const ch = stage.clientHeight;
+      if (!cw || !ch) return;
+      const scale = Math.min(cw / vw, ch / vh);
+      w = Math.max(1, vw * scale);
+      h = Math.max(1, vh * scale);
+      fit.style.width = `${w}px`;
+      fit.style.height = `${h}px`;
+      fit.style.left = `${Math.max(0, (cw - w) / 2)}px`;
+      fit.style.top = `${Math.max(0, (ch - h) / 2)}px`;
     }
-    const cw = stage.clientWidth;
-    const ch = stage.clientHeight;
-    if (!cw || !ch) return;
-    const scale = Math.min(cw / vw, ch / vh);
-    const w = Math.max(1, vw * scale);
-    const h = Math.max(1, vh * scale);
-    fit.style.width = `${w}px`;
-    fit.style.height = `${h}px`;
-    fit.style.left = `${Math.max(0, (cw - w) / 2)}px`;
-    fit.style.top = `${Math.max(0, (ch - h) / 2)}px`;
+    const ox = geom ? geom.ox : 0;
+    const oy = geom ? geom.oy : 0;
+    const prev = win._fit;
+    const changed = !prev || Math.abs(prev.w - w) > 0.25 || Math.abs(prev.h - h) > 0.25 ||
+      prev.vw !== vw || prev.vh !== vh || prev.ox !== ox || prev.oy !== oy;
+    win._fit = { w, h, vw, vh, ox, oy };
+    const trailSvg = win.querySelector('.trail-svg');
+    if (trailSvg) trailSvg.setAttribute('viewBox', `0 0 ${Math.max(1, w)} ${Math.max(1, h)}`);
+    const pastSvg = win.querySelector('.past-trails');
+    if (pastSvg) pastSvg.setAttribute('viewBox', `0 0 ${Math.max(1, w)} ${Math.max(1, h)}`);
+    if (changed && c) {
+      if (c.visual && c.visual.cursor) c.visual.cursor.placementKey = null;
+      drawTrail(c, win);
+      drawPastTrails(c, win);
+      const cursorEl = win.querySelector('.cursor');
+      if (c.visual && c.visual.cursor && cursorEl && !cursorEl.hidden) renderWindow(caseId);
+    }
   }
 
   function layoutAllFrames() {
@@ -2162,13 +3105,13 @@
       cls = 'chip-muted';
     } else if (S.replayMode) {
       if (S.stream === 'replay-ready') {
-        text = '回放';
+        text = '已就绪';
         cls = 'chip-replay';
       } else if (S.stream === 'replay-loading-retry') {
-        text = '连接重试中…';
+        text = '正在重连…';
         cls = 'chip-retry';
       } else {
-        text = '回放载入中…';
+        text = '载入中…';
         cls = 'chip-connecting';
       }
     } else if (S.stream === 'live') {
@@ -2176,7 +3119,7 @@
       cls = 'chip-live';
     } else if (S.stream === 'retry') {
       const stamp = clock(S.lastEventTs || new Date().toISOString());
-      text = `连接重试中 · 最后更新于 ${stamp}`;
+      text = `正在重连 · 最后更新于 ${stamp}`;
       cls = 'chip-retry';
     } else if (S.stream === 'closed') {
       text = S.runFinished ? '已结束' : '连接已关闭';
@@ -2212,9 +3155,12 @@
     return `${chars.slice(0, limit).join('')}…`;
   }
 
-  function normalizeRuntimeExecutor(raw) {
+  function normalizeRuntimeExecutor(raw, explicit) {
     const value = sanitizeRuntimeText(raw);
-    if (!value) return { label: '本地隔离 Chrome', key: 'local-chrome' };
+    if (!value) {
+      if (explicit) return { label: '执行位置未记录', key: 'unrecorded' };
+      return { label: '本地隔离 Chrome', key: 'local-chrome' };
+    }
     const low = value.toLowerCase();
     if (low === 'local-chrome' || low === 'local_chrome' || low === 'localchrome') {
       return { label: '本地隔离 Chrome', key: 'local-chrome' };
@@ -2238,10 +3184,15 @@
     const runtime = meta && typeof meta === 'object' && meta.runtime && typeof meta.runtime === 'object'
       ? meta.runtime
       : null;
-    const executor = normalizeRuntimeExecutor(runtime ? runtime.executor : null);
+    const executor = normalizeRuntimeExecutor(runtime ? runtime.executor : null, !!runtime);
+    const location = runtime ? sanitizeRuntimeText(runtime.location) : '';
+    const executorLabel = executor.key === 'cloud-browser' && location
+      ? truncateRuntimeText(location)
+      : executor.label;
     const model = normalizeRuntimeModel(runtime ? runtime.model_mode : null);
     return {
-      label: `实际模式：${executor.label} · ${model.label}`,
+      label: `实际模式：${executorLabel} · ${model.label}`,
+      detail: `执行位置：${executorLabel} · 模型：${model.label}`,
       key: `${executor.key}-${model.key}`,
     };
   }
@@ -2251,7 +3202,10 @@
     if (!node) return;
     const runtime = deriveRuntimeDisplay(S.meta);
     node.textContent = runtime.label;
+    node.title = runtime.detail;
     node.dataset.runtime = runtime.key;
+    const detail = $('#runtime-detail');
+    if (detail) detail.textContent = runtime.detail;
   }
 
   function renderTop() {
@@ -2263,6 +3217,8 @@
     } else {
       $('#product-label').textContent = S.stream === 'init' ? '加载中…' : '正在规划';
     }
+    const stageLabel = $('#stage-label');
+    if (stageLabel) stageLabel.hidden = !!S.replayMode;
     $('#replay-badge').hidden = !S.replayMode;
     renderRuntimeLabel();
     renderStreamChip();
@@ -2369,9 +3325,9 @@
     }
     if (S.replayMode) {
       if (S.stream === 'replay-loading' || S.stream === 'replay-loading-retry') {
-        setStatePanel('正在载入回放…', '正在读取这次运行的真实事件记录，载入后可按时间回放。', []);
+        setStatePanel('正在载入…', '正在读取这次运行的真实事件记录，载入后可按时间回放。', []);
       } else {
-        setStatePanel('回放暂无内容', '这次回放没有可用的事件记录。', []);
+        setStatePanel('暂无内容', '这次运行没有可用的事件记录。', []);
       }
       return;
     }
@@ -2414,6 +3370,109 @@
     stopAll.disabled = !liveRunning || !S.runId;
   }
 
+  // T-080 §4.1: shared 6-second per-user timeline. The right edge is the
+  // current replay time or the latest displayed live moment; positions are
+  // computed from real event timestamps only (never from event counts).
+  function timelineAnchorMs() {
+    if (S.replayMode && S.replayIndex >= 0 && S.replayEvents[S.replayIndex]) {
+      const ev = S.replayEvents[S.replayIndex];
+      const ms = eventTimeMs(ev, ev.data || {});
+      if (Number.isFinite(ms)) return ms;
+    }
+    return Number.isFinite(S.lastDisplayedMs) ? S.lastDisplayedMs : null;
+  }
+
+  function caseTimelineActions(caseId) {
+    const out = [];
+    for (const ev of S.events) {
+      if (!ev || ev.case_id !== caseId || ev.type !== 'action') continue;
+      const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
+      const endMs = eventTimeMs(ev, d);
+      const type = String(d.type || '');
+      const step = d.step !== undefined && d.step !== null && Number.isFinite(Number(d.step)) ? Number(d.step) : null;
+      const moves = normalizeMoves(d.moves);
+      const span = moves.length >= 2 ? Math.max(0, moves[moves.length - 1].t - moves[0].t) : 0;
+      const startMs = Number.isFinite(endMs) && span > 0 ? endMs - span : NaN;
+      out.push({
+        endMs,
+        startMs,
+        type,
+        step,
+        ok: !!d.ok,
+        description: d.description || describeAction(d),
+      });
+    }
+    return out;
+  }
+
+  function makeTimelineMarker(a, pct, phase) {
+    const kind = a.type === 'fill' ? 'tick' : 'dot';
+    const node = el('span', kind === 'tick' ? 'tl-tick' : 'tl-dot');
+    node.dataset.step = a.step !== null ? String(a.step) : '';
+    node.dataset.type = a.type || '';
+    node.dataset.phase = phase;
+    node.dataset.left = Number(pct).toFixed(2);
+    node.style.left = `${Number(pct).toFixed(2)}%`;
+    return node;
+  }
+
+  function renderUserTimeline(btn, caseId) {
+    const tl = btn.querySelector('.user-tl');
+    if (!tl) return;
+    tl.textContent = '';
+    tl.dataset.windowMs = String(TIMELINE_WINDOW_MS);
+    const actions = caseTimelineActions(caseId);
+    const timed = actions.filter((a) => Number.isFinite(a.endMs));
+    const track = el('span', 'tl-track');
+    const endTick = el('span', 'tl-end');
+    tl.appendChild(track);
+    tl.appendChild(endTick);
+    const tips = [];
+    if (!timed.length || !Number.isFinite(timelineAnchorMs())) {
+      // Missing comparable time: list only the most recent step at the end.
+      tl.dataset.mode = 'latest';
+      if (actions.length) {
+        const last = actions[actions.length - 1];
+        tl.appendChild(makeTimelineMarker(last, 97, 'latest'));
+        tips.push(`${last.step !== null ? `第 ${last.step} 步 ` : ''}${last.description}`);
+        tl.dataset.count = '1';
+      } else {
+        tl.dataset.count = '0';
+      }
+      tl.dataset.anchor = '';
+      btn.title = tips.length ? `最近一步：${tips[0]}` : '暂无动作';
+      return;
+    }
+    const anchor = timelineAnchorMs();
+    const windowStart = anchor - TIMELINE_WINDOW_MS;
+    let shown = 0;
+    for (const a of timed) {
+      if (a.endMs < windowStart || a.endMs > anchor + 1) continue;
+      const endPct = Math.max(0, Math.min(100, ((a.endMs - windowStart) / TIMELINE_WINDOW_MS) * 100));
+      if (Number.isFinite(a.startMs) && a.endMs > a.startMs) {
+        const sClamped = Math.max(windowStart, a.startMs);
+        const startPct = Math.max(0, Math.min(100, ((sClamped - windowStart) / TIMELINE_WINDOW_MS) * 100));
+        const seg = el('span', 'tl-seg');
+        seg.dataset.step = a.step !== null ? String(a.step) : '';
+        seg.dataset.type = a.type;
+        seg.dataset.start = startPct.toFixed(2);
+        seg.dataset.end = endPct.toFixed(2);
+        seg.dataset.left = startPct.toFixed(2);
+        seg.dataset.width = Math.max(0.5, endPct - startPct).toFixed(2);
+        seg.style.left = `${startPct.toFixed(2)}%`;
+        seg.style.width = `${Math.max(0.5, endPct - startPct).toFixed(2)}%`;
+        tl.appendChild(seg);
+      }
+      tl.appendChild(makeTimelineMarker(a, endPct, 'time'));
+      shown += 1;
+      tips.push(`${a.step !== null ? `第 ${a.step} 步 ` : ''}${a.description}`);
+    }
+    tl.dataset.mode = 'time';
+    tl.dataset.anchor = String(Math.round(anchor));
+    tl.dataset.count = String(shown);
+    btn.title = tips.length ? `最近 6 秒：${tips.join('；')}` : '最近 6 秒：无动作';
+  }
+
   function renderUserSwitch() {
     const wrap = $('#user-switch');
     if (!wrap) return;
@@ -2436,10 +3495,16 @@
       if (!btn) {
         btn = document.createElement('button');
         btn.type = 'button';
+        const top = el('span', 'user-btn-top');
         const dot = el('span', 'u-dot');
         dot.setAttribute('aria-hidden', 'true');
-        btn.appendChild(dot);
-        btn.appendChild(el('span', 'user-btn-label'));
+        top.appendChild(dot);
+        top.appendChild(el('span', 'user-btn-label'));
+        btn.appendChild(top);
+        const tl = el('span', 'user-tl');
+        tl.setAttribute('aria-hidden', 'true');
+        tl.dataset.windowMs = String(TIMELINE_WINDOW_MS);
+        btn.appendChild(tl);
         btn.addEventListener('click', () => selectCase(caseId));
         switchEls.set(caseId, btn);
       }
@@ -2452,6 +3517,7 @@
       btn.querySelector('.user-btn-label').textContent = label;
       btn.setAttribute('aria-pressed', String(S.selectedCaseId === caseId));
       btn.setAttribute('aria-label', `查看 ${label} 的窗口`);
+      renderUserTimeline(btn, caseId);
       keep.add(btn);
       if (ref === btn) {
         ref = ref.nextElementSibling;
@@ -2502,13 +3568,7 @@
         btn.appendChild(top);
         btn.appendChild(shot);
         btn.appendChild(state);
-        btn.addEventListener('click', () => {
-          if (!S.windowOrder.includes(caseId)) return;
-          S.selectedCaseId = caseId;
-          if (S.focusedCaseId) S.focusedCaseId = caseId;
-          S.zoomedCaseId = null;
-          renderAll();
-        });
+        btn.addEventListener('click', () => selectCase(caseId));
         stripEls.set(caseId, btn);
       }
       btn.className = `thumb u-c${user.colorIndex + 1}`;
@@ -2520,7 +3580,7 @@
       btn.querySelector('.thumb-label').textContent = `${pad2(user.order + 1)} ${parts.short}${multi ? ` · ${caseId}` : ''}${selected ? ' · 已选' : ''}`;
       const view = c.view || null;
       const src = view ? view.src : '';
-      const failed = !!(c.imgState && c.imgState.src === src && c.imgState.status === 'error');
+      const failed = !!(c.imgState && c.imgState.src === src && (c.imgState.status === 'error' || c.imgState.status === 'mismatch'));
       const wantImg = !!(view && view.app_state === 'open' && view.src && !failed);
       const shot = btn.querySelector('.thumb-shot');
       if (wantImg) {
@@ -2700,9 +3760,15 @@
     const runStartMs = parseTs(S.runStartedTs);
     let frameIndex = 0;
     let prevCapturedMs = null;
+    let landingCount = 0;
+    const displayedStep = stepNum(c.step);
     for (const ev of events) {
       const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
       const item = el('div', 'trace-item');
+      if (ev.type === 'action' && d.step !== undefined && d.step !== null &&
+          Number.isFinite(Number(d.step)) && Number(d.step) === displayedStep) {
+        item.classList.add('is-current');
+      }
       const head = el('div', 'trace-head');
       head.appendChild(el('span', 'trace-time', clock(ev.ts)));
       head.appendChild(el('span', 'trace-kind', traceKindLabel(ev.type)));
@@ -2728,6 +3794,40 @@
       }
       const textEl = el('div', `trace-text${ev.type === 'action' && d.ok === false ? ' is-error' : ''}`, text);
       item.appendChild(textEl);
+      if (ev.type === 'action') {
+        const moves = normalizeMoves(d.moves);
+        const hitPt = validPoint(d.hit);
+        const focusPt = validPoint(d.focus);
+        const landing = hitPt || focusPt || (moves.length ? { x: moves[moves.length - 1].x, y: moves[moves.length - 1].y } : null);
+        let landingNo = 0;
+        if (landing) {
+          landingCount += 1;
+          landingNo = landingCount;
+          const landEl = el('div', 'trace-landing', `落点 #${landingNo} · (${Math.round(landing.x)}, ${Math.round(landing.y)})`);
+          landEl.dataset.landing = String(landingNo);
+          item.appendChild(landEl);
+        }
+        if (moves.length) {
+          const det = document.createElement('details');
+          det.className = 'trace-samples';
+          det.dataset.step = d.step !== undefined && d.step !== null ? String(d.step) : '';
+          det.dataset.sampleCount = String(moves.length);
+          if (landingNo) det.dataset.landing = String(landingNo);
+          const sum = document.createElement('summary');
+          sum.textContent = `本步骤原始采样 ${moves.length} 点${landingNo ? ` · 落点 #${landingNo}` : ''}`;
+          det.appendChild(sum);
+          const list = document.createElement('ol');
+          list.className = 'trace-sample-list';
+          moves.forEach((m) => {
+            const li = document.createElement('li');
+            li.textContent = `+${m.t}ms (${Math.round(m.x)}, ${Math.round(m.y)})`;
+            li.dataset.t = String(m.t);
+            list.appendChild(li);
+          });
+          det.appendChild(list);
+          item.appendChild(det);
+        }
+      }
       if (ev.type === 'observation' && d.screenshot) {
         const link = el('a', 'trace-link', '打开真实快照');
         const rel = String(d.screenshot).split('/').map(encodeURIComponent).join('/');
@@ -2767,6 +3867,7 @@
     $('#trace-drawer').hidden = false;
     $('#trace-scrim').hidden = false;
     renderTraceDrawer();
+    renderWindows();
     const closeBtn = $('#btn-trace-close');
     if (closeBtn) closeBtn.focus();
   }
@@ -2776,16 +3877,47 @@
     S.traceOpen = false;
     $('#trace-drawer').hidden = true;
     $('#trace-scrim').hidden = true;
+    renderWindows();
     const target = S.traceTrigger && document.contains(S.traceTrigger) ? S.traceTrigger : windowEl(S.selectedCaseId);
     if (target && typeof target.focus === 'function') target.focus();
     S.traceTrigger = null;
   }
 
+  function swapToMain(caseId) {
+    if (!S.windowOrder.includes(caseId)) return;
+    if (S.windowOrder[0] === caseId) return;
+    S.windowOrder = [caseId, ...S.windowOrder.filter((id) => id !== caseId)];
+  }
+
   function selectCase(caseId) {
     if (!S.windowOrder.includes(caseId)) return;
     S.selectedCaseId = caseId;
-    if (S.focusedCaseId) S.focusedCaseId = caseId;
+    if (S.focusedCaseId) {
+      S.focusedCaseId = caseId;
+    } else {
+      // User-initiated switch: one swap to the main slot, keeping timing and identity.
+      swapToMain(caseId);
+    }
     S.zoomedCaseId = null;
+    renderAll();
+  }
+
+  function activateWindow(caseId) {
+    if (!S.windowOrder.includes(caseId)) return;
+    if (S.focusedCaseId) {
+      selectCase(caseId);
+      return;
+    }
+    const n = S.windowOrder.length;
+    if (isMobileLayout() || n === 3) {
+      selectCase(caseId);
+      return;
+    }
+    if (n >= 4) {
+      focusCase(caseId);
+      return;
+    }
+    S.selectedCaseId = caseId;
     renderAll();
   }
 
@@ -2801,6 +3933,7 @@
     if (!S.focusedCaseId) return;
     S.focusedCaseId = null;
     S.zoomedCaseId = null;
+    if (S.windowOrder.length) S.selectedCaseId = S.windowOrder[0];
     renderAll();
     const win = windowEl(S.selectedCaseId);
     if (win && typeof win.focus === 'function') win.focus({ preventScroll: true });
@@ -3305,6 +4438,24 @@
       document.documentElement.dataset.reducedMotion = next ? 'true' : 'false';
       renderAll();
     });
+    const runtimeBtn = $('#runtime-label');
+    if (runtimeBtn) {
+      runtimeBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        const detail = $('#runtime-detail');
+        if (!detail) return;
+        const open = detail.hidden;
+        detail.hidden = !open;
+        runtimeBtn.setAttribute('aria-expanded', String(open));
+      });
+      document.addEventListener('click', (event) => {
+        const detail = $('#runtime-detail');
+        if (!detail || detail.hidden) return;
+        if (event.target === runtimeBtn || detail.contains(event.target)) return;
+        detail.hidden = true;
+        runtimeBtn.setAttribute('aria-expanded', 'false');
+      });
+    }
     $('#btn-trace-close').addEventListener('click', closeTrace);
     $('#trace-scrim').addEventListener('click', closeTrace);
     $('#btn-replay-toggle').addEventListener('click', toggleReplayPlayback);
@@ -3332,7 +4483,10 @@
         clearFocus();
       }
     });
-    window.addEventListener('resize', layoutAllFrames);
+    window.addEventListener('resize', () => {
+      ensureWindows();
+      renderAll();
+    });
     if (window.matchMedia) {
       const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
       const onChange = () => renderAll();

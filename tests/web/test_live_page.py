@@ -183,13 +183,23 @@ def test_live_page_static_assets_are_self_contained_unit():
                  'id="btn-stop-all"', 'id="btn-stop-user"', 'id="replay-badge"', 'id="replay-slider"',
                  'id="replay-speed"', 'id="btn-motion"', 'id="snapshot-badge"'):
         assert hook in html, f"missing hook {hook}"
-    # identity colors with same-name tokens + fallback values
-    for idx, color in enumerate(("#2455C3", "#A33E08", "#7340AC", "#006B62", "#A42157"), start=1):
+    # identity colors (T-080 v3) with same-name tokens + fallback values
+    for idx, color in enumerate(("#2651FA", "#FF6B3D", "#08C49B", "#7A48E5", "#F25298"), start=1):
         assert f"var(--user-c{idx}, {color})" in css
+    for idx, text_color in enumerate(("#FFFFFF", "#24120A", "#06271F", "#FFFFFF", "#22091C"), start=1):
+        assert f"var(--user-c{idx}-text, {text_color})" in css
+    for idx, line_color in enumerate(("#2045F5", "#BD3810", "#00725A", "#6537BF", "#9A2662"), start=1):
+        assert f"var(--user-c{idx}-line, {line_color})" in css
     assert "prefers-reduced-motion" in css
     assert "data-reduced-motion" in css
-    assert "animation: lj-ripple 220ms" in css
+    assert "animation: lj-ripple 320ms" in css
     assert "grid-template-columns: repeat(6, minmax(0, 1fr))" in css
+    # T-083 v3 visual hooks
+    for hook in ("trail-svg", "trail-path", "past-trails", "cursor-sign", "window.is-compact", "win-source"):
+        assert hook in css, f"missing css hook {hook}"
+    for token in ("trail-svg", "cursor-sign", "win-source", "past-trails", "focus-corners", "user-tl"):
+        assert token in js, f"missing js hook {token}"
+    assert 'id="stage-label"' in html and 'id="runtime-detail"' in html
     assert "EventSource" in js
     assert "/events?since=${S.lastSeq}" in js
     assert "/events?since=${replayCollectedSeq}" in js
@@ -280,11 +290,12 @@ def test_live_page_three_user_layout_real_geometry_and_controls(browser):
             expect(focus2).to_be_visible()
             fit2 = _bbox(page.locator('.window[data-user-id="U2"] .frame-fit'))
             fbox = _bbox(focus2)
-            fx, fy = _mapped(fit2, (1280, 800), (200, 200))
+            # T-080 §4.2: focus frame expands 3 viewport px around the real box.
+            fx, fy = _mapped(fit2, (1280, 800), (197, 197))
             _assert_close(fbox["x"], fx)
             _assert_close(fbox["y"], fy)
-            _assert_close(fbox["width"], fit2["width"] * 240 / 1280)
-            _assert_close(fbox["height"], fit2["height"] * 80 / 800)
+            _assert_close(fbox["width"], fit2["width"] * 246 / 1280)
+            _assert_close(fbox["height"], fit2["height"] * 86 / 800)
             assert "在「正文」输入" in page.locator('.window[data-user-id="U2"] .win-action').inner_text()
             expect(page.locator('.window[data-user-id="U2"] .cursor')).to_be_hidden()
 
@@ -574,8 +585,8 @@ def test_live_page_replay_badge_slider_speed_and_no_stop_controls(browser):
             # seek to start (only run_started applied)
             page.eval_on_selector("#replay-slider", "el => { el.value = '0'; el.dispatchEvent(new Event('input', {bubbles: true})); }")
             expect(page.locator("#stat-verified")).to_have_text("已验证 0/2")
-            expect(page.locator('.window[data-user-id="U1"] .win-state')).to_have_text("排队中")
-            expect(page.locator('.window[data-user-id="U2"] .win-state')).to_have_text("排队中")
+            expect(page.locator('.window[data-user-id="U1"] .win-state')).to_have_text("等待空位")
+            expect(page.locator('.window[data-user-id="U2"] .win-state')).to_have_text("等待空位")
 
             # seek to the end -> final verdicts/stats from real events
             page.eval_on_selector("#replay-slider", "el => { el.value = el.max; el.dispatchEvent(new Event('input', {bubbles: true})); }")
@@ -610,7 +621,9 @@ def test_live_page_replay_badge_slider_speed_and_no_stop_controls(browser):
 
 @requires_chrome
 def test_live_page_mobile_single_main_window_and_thumbnail_strip(browser):
-    # run_started + all case_started + one observation per user
+    # T-080 §4.1: 390x844 keeps all three windows on one screen — main window
+    # on top (head 36 / frame 224 / action row 44) and two 174px secondary
+    # windows below; tapping a secondary window or thumbnail swaps main.
     events = []
     seq = 0
 
@@ -630,10 +643,37 @@ def test_live_page_mobile_single_main_window_and_thumbnail_strip(browser):
         with open_page(browser, (390, 844)) as (page, errors):
             page.goto(f"{srv.base_url}/live/{RUN_ID}")
             expect(page.locator(".window")).to_have_count(3)
-            # only the selected window is shown on mobile
-            expect(page.locator('.window[data-user-id="U1"]')).to_be_visible()
-            expect(page.locator('.window[data-user-id="U2"]')).to_be_hidden()
-            expect(page.locator('.window[data-user-id="U3"]')).to_be_hidden()
+            # three windows on screen; main on top, two secondary below side by side
+            for uid in ("U1", "U2", "U3"):
+                expect(page.locator(f'.window[data-user-id="{uid}"]')).to_be_visible()
+            top_box = _bbox(page.locator(".top"))
+            assert top_box["height"] <= 96 + 1, top_box
+            assert top_box["y"] >= -1
+            main = page.locator('.window[data-user-id="U1"]')
+            small2 = page.locator('.window[data-user-id="U2"]')
+            small3 = page.locator('.window[data-user-id="U3"]')
+            assert main.get_attribute("data-main") == "true"
+            assert small2.get_attribute("data-arrow-size") == "mini"
+            assert small3.get_attribute("data-arrow-size") == "mini"
+            bm = _bbox(main)
+            b2 = _bbox(small2)
+            b3 = _bbox(small3)
+            _assert_close(bm["x"], 16)
+            _assert_close(bm["width"], 358)
+            _assert_close(b2["width"], 174)
+            _assert_close(b3["width"], 174)
+            _assert_close(b2["y"], b3["y"])
+            assert b3["x"] > b2["x"] + b2["width"]
+            _assert_close(b3["x"] - (b2["x"] + b2["width"]), 10)
+            assert b2["y"] > bm["y"] + bm["height"]
+            _assert_close(_bbox(main.locator(".win-head"))["height"], 36)
+            _assert_close(_bbox(main.locator(".stage"))["height"], 224)
+            _assert_close(_bbox(main.locator(".win-foot"))["height"], 44)
+            _assert_close(_bbox(small2.locator(".win-head"))["height"], 32)
+            _assert_close(_bbox(small2.locator(".stage"))["height"], 109)
+            # bottom bar carries the per-user identity switch (6s timeline 54px wide)
+            assert page.locator("#user-switch .user-btn").count() == 3
+            assert page.locator("#user-switch .user-btn").first.evaluate("el => el.querySelector('.user-tl').getBoundingClientRect().width") == 54
             # thumbnail strip visible with three real users; selected marked with text
             strip = page.locator("#mobile-strip")
             expect(strip).to_be_visible()
@@ -644,10 +684,19 @@ def test_live_page_mobile_single_main_window_and_thumbnail_strip(browser):
             # emergency stop all is reachable at the bottom
             expect(page.locator("#btn-stop-all")).to_be_visible()
             expect(page.locator("#btn-overview")).to_be_hidden()
-            # switch main window via thumbnail
+            # tapping a secondary window swaps it into the main slot once
+            small2.locator(".stage").click()
+            expect(page.locator('.window[data-user-id="U2"]')).to_have_attribute("data-main", "true")
+            expect(page.locator('.window[data-user-id="U1"]')).to_have_attribute("data-main", "false")
+            _assert_close(_bbox(page.locator('.window[data-user-id="U2"]'))["width"], 358)
+            _assert_close(_bbox(page.locator('.window[data-user-id="U1"]'))["width"], 174)
+            expect(strip.locator('[data-thumb-user="U2"]')).to_have_attribute("aria-pressed", "true")
+            assert "已选" in strip.locator('[data-thumb-user="U2"]').inner_text()
+            expect(page.locator("#btn-stop-user")).to_have_text("停止阿迅")
+            # thumbnail strip still switches main/secondary
             strip.locator('[data-thumb-user="U3"]').click()
-            expect(page.locator('.window[data-user-id="U3"]')).to_be_visible()
-            expect(page.locator('.window[data-user-id="U1"]')).to_be_hidden()
+            expect(page.locator('.window[data-user-id="U3"]')).to_have_attribute("data-main", "true")
+            expect(page.locator('.window[data-user-id="U2"]')).to_have_attribute("data-main", "false")
             expect(strip.locator('[data-thumb-user="U3"]')).to_have_attribute("aria-pressed", "true")
             assert "已选" in strip.locator('[data-thumb-user="U3"]').inner_text()
             expect(page.locator("#btn-stop-user")).to_have_text("停止小岚")
@@ -1105,9 +1154,11 @@ def test_live_focus_box_only_shown_for_latest_fill_action(browser):
             expect(focus_box).to_be_visible()
             fit = _bbox(page.locator('.window[data-case-id="A-01"] .frame-fit'))
             fbox = _bbox(focus_box)
-            fx, fy = _mapped(fit, (1280, 800), (100, 80))
+            fx, fy = _mapped(fit, (1280, 800), (97, 77))
             _assert_close(fbox["x"], fx)
             _assert_close(fbox["y"], fy)
+            _assert_close(fbox["width"], fit["width"] * 206 / 1280)
+            _assert_close(fbox["height"], fit["height"] * 46 / 800)
 
             # wait action clears focus; paired observation does not bring it back
             push_event("action", {"step": 4, "type": "wait", "ok": True, "error": None, "description": "等待", "target": None, "hit": None, "focus": None, "scroll": None, "element_box": None})
@@ -1441,9 +1492,11 @@ def test_live_b4_short_names_roles_terminal_status_and_verdict_states(browser):
             assert "受阻" not in win1.inner_text()
             expect(page.locator("#stat-blocked")).to_have_text("阻塞 0")
             srv.state.push(make_event(502, "verdict", {"case_id": "A-01", "result": "FAIL", "reason": "保存后重开仍是旧内容", "issue": {"category": "data_loss", "priority": "P0", "title": "保存后重开仍是旧内容"}, "missing": []}, case_id="A-01", ts=iso_at(61), run_id=RUN_ID))
-            expect(win1.locator(".win-state")).to_have_text("已结束")
+            # T-080 §4.1: the final verdict badge replaces the process state.
+            expect(win1.locator(".win-state")).to_be_hidden()
             expect(win1.locator(".win-verdict")).to_contain_text("失败 FAIL")
             expect(win1.locator(".win-verdict")).to_contain_text("✗")
+            expect(win1.locator(".win-verdict-link")).to_have_text("看问题")
             assert "受阻" not in win1.inner_text()
             expect(page.locator("#stat-blocked")).to_have_text("阻塞 0")
             expect(page.locator("#stat-issues")).to_have_text("已发现问题 1")
@@ -1458,9 +1511,10 @@ def test_live_b4_short_names_roles_terminal_status_and_verdict_states(browser):
             assert "受阻" not in win2.inner_text()
             expect(page.locator("#stat-blocked")).to_have_text("阻塞 0")
             srv.state.push(make_event(505, "verdict", {"case_id": "A-02", "result": "BLOCKED", "reason": "无法确认保存结果", "issue": None, "missing": ["保存证据"]}, case_id="A-02", ts=iso_at(64), run_id=RUN_ID))
-            expect(win2.locator(".win-state")).to_have_text("已结束")
+            expect(win2.locator(".win-state")).to_be_hidden()
             expect(win2.locator(".win-verdict")).to_contain_text("阻塞 BLOCKED")
             expect(win2.locator(".win-verdict")).to_contain_text("⏸")
+            expect(win2.locator(".win-verdict-link")).to_have_text("看缺少的证据")
             assert "受阻" not in win2.inner_text()
             expect(page.locator("#stat-blocked")).to_have_text("阻塞 1")
             assert errors == [], f"page errors: {errors}"
