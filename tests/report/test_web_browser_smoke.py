@@ -202,6 +202,59 @@ def _wait_sample_ready(page: Page) -> None:
     )
 
 
+def _open_more(page: Page) -> None:
+    """Open the compact "更多" popover that holds 重看样例 / 重播搭建 / 倍速 / 看全图."""
+    page.evaluate("() => { const d = document.querySelector('#demo-more'); if (d) d.open = true; }")
+    page.wait_for_function(
+        "() => { const b = document.querySelector('#sample-replay'); return b && b.offsetParent !== null; }"
+    )
+
+
+def _close_more(page: Page) -> None:
+    page.evaluate("() => { const d = document.querySelector('#demo-more'); if (d) d.open = false; }")
+
+
+def _click_more(page: Page, selector: str) -> None:
+    _open_more(page)
+    page.locator(selector).click()
+    _close_more(page)
+
+
+def _scroll_to_section(page: Page, selector: str) -> None:
+    """Scroll in small steps so the 35% visibility trigger starts the relay animation."""
+    page.evaluate(
+        """async (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return;
+          const target = Math.max(0, el.getBoundingClientRect().top + window.scrollY - 80);
+          const step = Math.max(100, Math.floor(window.innerHeight * 0.3));
+          let y = window.scrollY;
+          while (Math.abs(y - target) > 2) {
+            y += Math.sign(target - y) * Math.min(step, Math.abs(target - y));
+            window.scrollTo(0, y);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          }
+        }""",
+        selector,
+    )
+
+
+def _expand_mobile_window(page: Page, case_id: str) -> None:
+    button = page.locator(f'[data-expand="{case_id}"]')
+    if button.count() and button.first.is_visible():
+        button.first.click()
+    else:
+        page.locator(f'.sample-window[data-case-id="{case_id}"]').click()
+    page.wait_for_function(
+        """(cid) => {
+          const w = document.querySelector('.sample-window[data-case-id="' + cid + '"]');
+          return w && w.dataset.mobileActive === 'true' && w.querySelector('.sample-frame').clientWidth > 0;
+        }""",
+        arg=case_id,
+    )
+    page.wait_for_timeout(80)
+
+
 def _set_sample_time(page: Page, ms: float) -> None:
     duration = float(page.locator("#hero-demo").get_attribute("data-sample-duration") or "0")
     assert duration > 0
@@ -358,9 +411,10 @@ def test_site_v2_hero_interactive_immediately_and_decoration_non_interactive_rea
     with StubServer(state) as srv:
         with open_page(chrome_browser, width=1440, height=900) as (page, errors):
             page.goto(srv.url("/"), wait_until="domcontentloaded")
-            assert page.locator("#hero-title").inner_text() == "看看 AI 用户在哪一步卡住。"
+            assert _normalize(page.locator("#hero-title").inner_text()) == "AI 用户会 卡在哪一步？"
+            assert page.locator("#hero-title br").count() == 1
             lede = _normalize(page.locator(".hero-lede").inner_text())
-            assert "让 AI 用户各自打开浏览器试用" in lede
+            assert lede == "输入网址，看他们一起试用。 点开问题，就能看到出错前后。"
             assert page.locator("#url-input").get_attribute("placeholder") == "粘贴你有权测试的网址"
             assert _normalize(page.locator(".url-label").inner_text()) == "测试网址"
             assert page.locator("#user-count").input_value() == "3"
@@ -390,7 +444,7 @@ def test_site_v2_hero_interactive_immediately_and_decoration_non_interactive_rea
             # Focusing/typing immediately collapses decoration and pauses the sample.
             page.wait_for_function("() => document.querySelector('#tj-demo-layer').hidden === true")
             page.wait_for_function("() => document.querySelector('#hero-demo').dataset.demoState === 'sample'")
-            assert page.locator("#hero-title").inner_text() == "看看 AI 用户在哪一步卡住。"
+            assert _normalize(page.locator("#hero-title").inner_text()) == "AI 用户会 卡在哪一步？"
             # Count select updates subcopy immediately, including 5.
             page.locator("#user-count").select_option("5")
             assert _normalize(page.locator("#plan-count-line").inner_text()) == "计划让 5 名 AI 用户试用"
@@ -416,7 +470,8 @@ def test_site_v2_demo_controls_sample_frames_and_error_state_real_chrome(
             assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
             assert page.locator("#demo-mode-badge").is_hidden()
             assert page.locator("#sample-title").is_visible()
-            assert "样例回放 · 本地笔记" in page.locator("#sample-title").inner_text()
+            title_text = page.locator("#sample-title").inner_text()
+            assert "样例回放 · 3 人" in title_text and "本地笔记" in title_text
             assert _normalize(page.locator("#sample-quality-badge").inner_text()) == "活动画面"
             _wait_sample_ready(page)
             srcs = page.locator("[data-sample-img]").evaluate_all("imgs => imgs.map(i => i.getAttribute('src'))")
@@ -449,9 +504,9 @@ def test_site_v2_demo_controls_sample_frames_and_error_state_real_chrome(
             _set_sample_time(page, 0)
             assert page.locator('.sample-window[data-case-id="N-03"] [data-landing="N-03"]').is_hidden()
             # Replaying the build clears sample pointers/steps/frames first.
-            page.locator("#sample-replay").click()
+            _click_more(page, "#sample-replay")
             page.wait_for_timeout(150)
-            page.locator("#demo-replay").click()
+            _click_more(page, "#demo-replay")
             assert page.locator("#hero-demo").get_attribute("data-demo-state") == "running"
             assert page.locator("#tj-demo-layer").is_visible()
             assert page.locator("#sample-title").is_hidden()
@@ -463,11 +518,11 @@ def test_site_v2_demo_controls_sample_frames_and_error_state_real_chrome(
             assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
             assert page.locator("#sample-scrub").input_value() == "0"
             # Rapid switching never overlaps replays or throws.
-            page.locator("#sample-replay").click()
+            _click_more(page, "#sample-replay")
             page.wait_for_timeout(120)
             page.locator("#sample-toggle").click()
-            page.locator("#sample-replay").click()
-            page.locator("#demo-replay").click()
+            _click_more(page, "#sample-replay")
+            _click_more(page, "#demo-replay")
             page.locator("#demo-skip").click()
             assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
             assert state.find_requests("POST", "/api/analyze") == []
@@ -501,7 +556,8 @@ def test_site_v2_sample_unavailable_never_uses_visitor_run_real_chrome(
             page.locator("#sample-retry").click()
             _wait_sample_ready(page)
             assert page.locator("#sample-error").is_hidden()
-            assert "样例回放 · 本地笔记" in page.locator("#sample-title").inner_text()
+            assert "样例回放 · 3 人" in page.locator("#sample-title").inner_text()
+            assert "本地笔记" in page.locator("#sample-title").inner_text()
             assert_clean(errors)
 
 
@@ -514,7 +570,7 @@ def test_site_v2_focus_pauses_sample_and_reduced_motion_shows_final_real_chrome(
             page.goto(srv.url("/"), wait_until="domcontentloaded")
             page.locator("#demo-skip").click()
             _wait_sample_ready(page)
-            page.locator("#sample-replay").click()
+            _click_more(page, "#sample-replay")
             page.wait_for_timeout(150)
             assert _normalize(page.locator("#sample-toggle").inner_text()) == "暂停"
             page.locator("#url-input").focus()
@@ -535,7 +591,7 @@ def test_site_v2_focus_pauses_sample_and_reduced_motion_shows_final_real_chrome(
             assert page.locator("#tj-demo-layer").is_hidden()
             assert page.locator("#demo-mode-badge").is_hidden()
             _wait_sample_ready(page)
-            assert _normalize(page.locator("#sample-title").inner_text()) == "样例回放 · 本地笔记 · 3 个独立浏览器"
+            assert _normalize(page.locator("#sample-title").inner_text()) == "样例回放 · 3 人 · 本地笔记"
             # No autoplay under reduced motion; manual step/scrub controls remain.
             assert _normalize(page.locator("#sample-toggle").inner_text()) == "继续"
             src_before = page.locator('.sample-window[data-case-id="N-03"] [data-sample-img]').get_attribute("src")
@@ -650,8 +706,8 @@ def test_site_v2_graceful_degradation_without_model_settings_real_chrome(
     with StubServer(state) as srv:
         with open_page(chrome_browser, width=1280, height=800) as (page, errors):
             page.goto(srv.url("/"), wait_until="domcontentloaded")
-            _wait_sample_ready(page)
             page.locator("#demo-skip").click()
+            _wait_sample_ready(page)
             # Model settings module is absent: page still works; note explains the gap.
             page.locator("#tj-model-settings-open").click()
             page.wait_for_selector("#model-settings-note:not([hidden])")
@@ -668,7 +724,7 @@ def test_site_v2_graceful_degradation_without_model_settings_real_chrome(
             assert state.find_requests("POST", "/api/runs") == []
             assert page.locator("#url-input").input_value() == "http://127.0.0.1:8765/"
             assert page.locator("#user-count").input_value() == "2"
-            assert "样例回放" in page.locator("#sample-title").inner_text()
+            assert "样例回放 · 3 人" in page.locator("#sample-title").inner_text()
             assert_clean(errors, allow_http_errors=True)
 
 
@@ -689,15 +745,17 @@ def test_site_v2_viewports_no_overflow_and_mobile_thumb_selection_real_chrome(
                 assert page.locator("#mobile-thumbs").is_hidden()
                 assert page.locator("#mobile-menu-button").is_hidden()
                 assert page.locator("#site-nav").is_visible()
-                # Desktop layout roughly matches the dimension table (three equal windows aligned on top).
-                tops = page.locator(".sample-window").evaluate_all(
-                    "els => els.map(el => Math.round(el.getBoundingClientRect().top))"
+                # §3.1 desktop composition: two upper windows aligned, full-width lower window.
+                geom = page.locator(".sample-window").evaluate_all(
+                    "els => els.map(el => { const r = el.getBoundingClientRect(); return { id: el.dataset.caseId, l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }; })"
                 )
-                assert len(set(tops)) == 1, tops
-                widths = page.locator(".sample-window").evaluate_all(
-                    "els => els.map(el => Math.round(el.getBoundingClientRect().width))"
-                )
-                assert max(widths) - min(widths) <= 1, widths
+                by_id = {item["id"]: item for item in geom}
+                assert by_id["N-01"]["t"] == by_id["N-02"]["t"], geom
+                assert by_id["N-01"]["w"] == by_id["N-02"]["w"], geom
+                assert by_id["N-01"]["h"] == by_id["N-02"]["h"], geom
+                assert by_id["N-03"]["w"] == by_id["N-01"]["w"] + by_id["N-02"]["w"] + 16, geom
+                assert by_id["N-03"]["t"] == by_id["N-01"]["t"] + by_id["N-01"]["h"] + 16, geom
+                assert (by_id["N-01"]["w"], by_id["N-01"]["h"], by_id["N-03"]["h"]) == ((360, 260, 324) if width == 1440 else (328, 240, 288)), geom
                 assert_clean(errors)
 
         for width, height in ((390, 844), (320, 700)):
@@ -714,20 +772,23 @@ def test_site_v2_viewports_no_overflow_and_mobile_thumb_selection_real_chrome(
                 assert page.locator("#site-nav").is_visible()
                 page.keyboard.press("Escape")
                 assert page.locator("#site-nav").is_hidden()
-                assert page.locator(".sample-window:visible").count() == 1
+                # §3.1 mobile: all three windows on screen (174×120 top, 358-ish×188 lower).
+                assert page.locator(".sample-window:visible").count() == 3
                 assert page.locator('.sample-window[data-mobile-active="true"]').get_attribute("data-case-id") == "N-03"
-                assert page.locator("#mobile-thumbs").is_visible()
-                assert page.locator(".mobile-thumb").count() == 3
-                thumbs = page.locator(".mobile-thumb img").evaluate_all(
-                    "imgs => imgs.map(i => [i.complete, i.naturalWidth])"
-                )
-                assert all(w > 0 for _, w in thumbs), thumbs
-                page.locator('.mobile-thumb[data-thumb-slot="1"]').click()
+                assert page.locator("#mobile-thumbs").is_hidden()
+                page.locator('.sample-window[data-case-id="N-01"] .window-name').is_visible()
+                before = page.locator('.sample-window[data-case-id="N-01"]').bounding_box()
+                assert before and before["height"] < 160, before
+                _expand_mobile_window(page, "N-01")
                 assert page.locator('.sample-window[data-mobile-active="true"]').get_attribute("data-case-id") == "N-01"
-                assert page.locator('.mobile-thumb[data-thumb-slot="1"]').get_attribute("aria-selected") == "true"
+                after = page.locator('.sample-window[data-case-id="N-01"]').bounding_box()
+                assert after and after["height"] > before["height"] + 40, (before, after)
+                assert page.locator('.sample-window[data-case-id="N-03"]').bounding_box()["height"] < 160
                 assert page.locator('.sample-window[data-case-id="N-01"] .window-name').is_visible()
-                assert "正在查看" in page.locator('.mobile-thumb[data-thumb-slot="1"]').inner_text()
-                assert "正在查看" not in page.locator('.mobile-thumb[data-thumb-slot="3"]').inner_text()
+                metrics = page.evaluate(
+                    "() => ({scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth})"
+                )
+                assert metrics["scrollWidth"] <= metrics["innerWidth"] + 1, metrics
                 start_box = page.locator("#start-button").bounding_box()
                 assert start_box and start_box["height"] >= 44
                 assert page.locator("#url-input").is_visible()
@@ -741,13 +802,22 @@ def test_site_v2_scroll_sections_final_states_evidence_and_issue_real_chrome(
     with StubServer(state) as srv:
         with open_page(chrome_browser, width=1440, height=900) as (page, errors):
             page.goto(srv.url("/"), wait_until="domcontentloaded")
-            _wait_sample_ready(page)
             page.locator("#demo-skip").click()
+            _wait_sample_ready(page)
 
             # Section 1: real evidence frames side by side, annotations toggle, original links.
-            page.locator("#evidence-north").scroll_into_view_if_needed()
-            page.wait_for_function("() => document.querySelector('#evidence-north').dataset.state === 'done'")
+            assert _normalize(page.locator("#evidence-title").inner_text()) == "保存时是北门，重开后成了东门。"
+            _scroll_to_section(page, "#evidence-north")
+            page.wait_for_function("() => document.querySelector('#evidence-north').dataset.state === 'done'", timeout=6000)
             assert page.locator("#evidence-north").get_attribute("data-play-count") == "1"
+            ev_text = _normalize(page.locator("#evidence-north").inner_text())
+            assert "第 7 步" in ev_text and "+15s" in ev_text and "第 8 步" in ev_text and "+16s" in ev_text
+            assert "第 9 步" in ev_text and "+17s" in ev_text
+            signs = page.locator("#evidence-north [data-evidence-sign]")
+            assert signs.count() == 2
+            assert "E09" in signs.nth(0).inner_text() and "第 7 步" in signs.nth(0).inner_text()
+            assert "E10" in signs.nth(1).inner_text() and "第 9 步" in signs.nth(1).inner_text()
+            assert "关闭" in page.locator("[data-close-mark]").inner_text()
             ev_srcs = page.locator("#evidence-compare .evidence-canvas > img[data-evidence-img]").evaluate_all(
                 "imgs => imgs.map(i => i.getAttribute('src'))"
             )
@@ -788,30 +858,30 @@ def test_site_v2_scroll_sections_final_states_evidence_and_issue_real_chrome(
             # Returning to the section keeps the state and never replays.
             page.evaluate("() => window.scrollTo(0, 0)")
             page.wait_for_timeout(150)
-            page.locator("#evidence-north").scroll_into_view_if_needed()
-            page.wait_for_timeout(150)
+            _scroll_to_section(page, "#evidence-north")
+            page.wait_for_timeout(200)
             assert page.locator("#evidence-north").get_attribute("data-play-count") == "1"
             assert page.locator("#evidence-north").get_attribute("data-state") == "done"
 
-            # Section 2: P0 row, expandable details, real evidence thumbs, no auto-check.
-            page.locator("#fix-first").scroll_into_view_if_needed()
-            page.wait_for_function("() => document.querySelector('#fix-first').dataset.state === 'done'")
+            # Section 2: P0 row is expanded by default; toggle still works; no auto-check.
+            assert _normalize(page.locator("#fix-title").inner_text()) == "先修这一次内容回退。"
+            _scroll_to_section(page, "#fix-first")
+            page.wait_for_function("() => document.querySelector('#fix-first').dataset.state === 'done'", timeout=6000)
+            assert page.locator("#fix-first").get_attribute("data-play-count") == "1"
             row_text = _normalize(page.locator("#p0-row").inner_text())
             assert "P0" in row_text
             assert "保存成功后重开，修改丢失" in row_text
             assert "影响 1 人" in row_text
-            assert "展开" in row_text
-            assert page.locator("#issue-detail").is_hidden()
+            assert "收起" in row_text
+            assert page.locator("#issue-detail").is_visible()
+            assert page.locator("#issue-toggle").get_attribute("aria-expanded") == "true"
             assert page.locator("#example-handle-checkbox").is_disabled()
             assert page.locator("#example-handle-checkbox").is_checked() is False
             page.wait_for_function(
                 "() => [...document.querySelectorAll('#evidence-tag img')].every(i => i.complete && i.naturalWidth === 1280)"
             )
-            page.locator("#issue-toggle").click()
-            assert page.locator("#issue-detail").is_visible()
-            assert page.locator("#issue-toggle").get_attribute("aria-expanded") == "true"
             detail_text = _normalize(page.locator("#issue-detail").inner_text())
-            for word in ("预期", "实际", "复现", "建议", "原证据", "查看复测方法", "示例只读，不代勾选"):
+            for word in ("预期", "实际", "复现", "建议", "原证据", "查看复测方法", "示例只读，不代勾选", "再试这一项"):
                 assert word in detail_text, word
             assert "周六在北门集合" in detail_text and "周六在东门集合" in detail_text
             assert "E08" in detail_text and "第 0 步" in detail_text and "+04 秒" in detail_text
@@ -821,25 +891,41 @@ def test_site_v2_scroll_sections_final_states_evidence_and_issue_real_chrome(
             assert "E11" not in detail_text
             assert page.locator("#issue-detail a[data-evidence-original]").count() == 2
             assert page.locator("#example-handle-checkbox").is_checked() is False
+            assert page.locator("[data-retest-cue]").evaluate("el => el.classList.contains('is-marked')") is True
+            # Collapse / expand toggle still works and never checks the example box.
+            page.locator("#issue-toggle").click()
+            assert page.locator("#issue-detail").is_hidden()
+            assert page.locator("#issue-toggle").get_attribute("aria-expanded") == "false"
+            assert _normalize(page.locator("#issue-toggle").inner_text()) == "展开"
+            page.locator("#issue-toggle").click()
+            assert page.locator("#issue-detail").is_visible()
+            assert page.locator("#issue-toggle").get_attribute("aria-expanded") == "true"
+            assert page.locator("#example-handle-checkbox").is_checked() is False
             page.locator("#retest-method summary").click()
             assert "相同 case_id" in page.locator("#retest-method").inner_text()
 
             # Section 3: schematic message, live/report/retest entries, truthful hosts, footer.
-            page.locator("#skill").scroll_into_view_if_needed()
-            page.wait_for_function("() => document.querySelector('#skill').dataset.state === 'done'")
+            assert _normalize(page.locator("#agent-title").inner_text()) == "让 Agent 把实况发给你。"
+            _scroll_to_section(page, "#skill")
+            page.wait_for_function("() => document.querySelector('#skill').dataset.state === 'done'", timeout=6000)
+            assert page.locator("#skill").get_attribute("data-play-count") == "1"
             agent_text = _normalize(page.locator("#skill").inner_text())
             assert "调用示意" in agent_text
-            assert _normalize(page.locator("#schematic-message-text").inner_text()) == "测试这个网页"
+            assert _normalize(page.locator("#schematic-message-text").inner_text()) == "试用笔记的保存与重开"
             assert "不会执行真实命令" in agent_text
+            assert "示意无真实宿主成功标志" in agent_text
             assert page.locator("#sample-live-link").get_attribute("href") == "/live/r-20261222T123852Z-b13f?replay=1"
             assert page.locator("#sample-report-link").get_attribute("href") == "/report/r-20261222T123852Z-b13f"
             assert page.locator("#sample-retest-link").get_attribute("href") == "/report/r-20261222T123852Z-b13f#issues-section"
+            assert page.locator("#host-notes").get_attribute("open") is None
+            page.locator("#host-notes summary").click()
             hosts_text = _normalize(page.locator("#host-notes").inner_text())
             assert "Codex" in hosts_text and "Claude Code" in hosts_text and "DeepSeek Harness" in hosts_text
             assert "尚未实测/未验收" in hosts_text
             assert page.locator("footer a[href='/site/docs.html']").count() >= 1
             assert page.locator("footer a[href='/site/docs.html#privacy']").count() == 1
             assert page.locator("footer a[href='https://github.com/jerrystark7/TapJury']").count() == 1
+            assert "试试我的网址" in _normalize(page.locator("footer").inner_text())
             assert_clean(errors)
 
 
@@ -848,8 +934,8 @@ def test_site_v2_fast_scroll_and_background_pause_real_chrome(chrome_browser: An
     with StubServer(state) as srv:
         with open_page(chrome_browser, width=1280, height=800) as (page, errors):
             page.goto(srv.url("/"), wait_until="domcontentloaded")
-            _wait_sample_ready(page)
             page.locator("#demo-skip").click()
+            _wait_sample_ready(page)
             # Fast-scroll past every narrative section: no scroll hijack, sections end readable.
             page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
             page.wait_for_timeout(300)
@@ -861,7 +947,7 @@ def test_site_v2_fast_scroll_and_background_pause_real_chrome(chrome_browser: An
             assert page.locator("#hero-demo").get_attribute("data-demo-state") == "sample"
             assert page.locator("#tj-demo-layer").is_hidden()
             # Backgrounding the tab pauses sample playback instead of letting it run on.
-            page.locator("#sample-replay").click()
+            _click_more(page, "#sample-replay")
             page.wait_for_timeout(120)
             assert _normalize(page.locator("#sample-toggle").inner_text()) == "暂停"
             page.evaluate(
@@ -932,16 +1018,23 @@ def test_site_v2_demo_handoff_single_label_placeholders_and_ordered_start_real_c
                   record();
                 }"""
             )
-            # During the 0–3100 ms design demo: placeholders only, one nature label, one pointer per persona.
+            # During the 0–3320 ms build: sketches only, one stage label, one pointer per persona,
+            # no sample frame/pointer/step text on stage together with the demo cursors.
+            assert page.locator("#demo-mode-badge").is_visible()
+            assert _normalize(page.locator("#demo-mode-badge").inner_text()) == "设计演示"
+            assert "跳过搭建" in _normalize(page.locator("#demo-stage-status").inner_text())
+            assert page.locator("#sample-title").is_hidden()
+            assert "样例回放" not in page.locator("#hero-demo").inner_text()
+            assert page.locator("#sample-quality-badge").is_hidden()
+            assert page.locator(".sample-pointer:visible").count() == 0
+            assert page.locator(".sample-window .frame-placeholder").count() == 0
             for _ in range(3):
-                page.wait_for_timeout(420)
+                page.wait_for_timeout(360)
                 if page.locator("#hero-demo").get_attribute("data-demo-state") == "sample":
                     break
-                assert page.locator("#demo-mode-badge").is_visible()
                 assert _normalize(page.locator("#demo-mode-badge").inner_text()) == "设计演示"
                 assert page.locator("#sample-title").is_hidden()
                 assert "样例回放" not in page.locator("#hero-demo").inner_text()
-                assert "已保存" not in page.locator("#hero-demo").inner_text()
                 assert page.locator("#sample-quality-badge").is_hidden()
                 assert page.locator(".sample-pointer:visible").count() == 0
                 assert page.locator(".sample-window .frame-canvas").evaluate_all(
@@ -951,12 +1044,10 @@ def test_site_v2_demo_handoff_single_label_placeholders_and_ordered_start_real_c
                     "imgs => imgs.every(img => !img.getAttribute('src'))"
                 )
                 assert page.locator(".window-step").all_inner_texts() == ["", "", ""]
-                assert page.locator(".sample-window[data-built='false']").count() >= 1 or page.locator(
-                    ".sample-window .frame-placeholder:visible"
-                ).count() == 3
-                assert page.locator(".sample-window .frame-placeholder:visible").count() == 3
+                assert page.locator(".sample-window[data-build-started='true']").count() >= 1
+                assert page.locator(".sample-window .sketch:visible").count() >= 1
                 visible_tags = page.locator(".ptr-tag:visible").all_inner_texts()
-                for name in ("Mia", "Kai", "Lin"):
+                for name in ("小禾", "阿迅", "小岚"):
                     assert visible_tags.count(name) <= 1, visible_tags
                 history_during = page.evaluate("() => window.__tjHistory")
                 assert all(
@@ -967,13 +1058,16 @@ def test_site_v2_demo_handoff_single_label_placeholders_and_ordered_start_real_c
 
             page.wait_for_function("() => document.querySelector('#hero-demo').dataset.demoState === 'sample'", timeout=6000)
             assert page.locator("#demo-mode-badge").is_hidden()
+            assert page.locator("#tj-demo-layer").is_hidden()
             assert page.locator("#sample-title").is_visible()
-            assert "样例回放 · 本地笔记" in page.locator("#sample-title").inner_text()
+            title_text = page.locator("#sample-title").inner_text()
+            assert "样例回放 · 3 人" in title_text and "本地笔记" in title_text
             assert "设计演示" not in page.locator("#hero-demo").inner_text()
+            assert page.locator(".demo-pointer:visible").count() == 0
             # Sample timeline starts from step 0 and later events advance in order (never backwards).
             page.wait_for_function(
                 "() => Object.values(window.__tjHistory.steps).some(arr => arr.some(e => e.step >= 1))",
-                timeout=4000,
+                timeout=5000,
             )
             history = page.evaluate("() => window.__tjHistory")
             assert "sample" in history["demoStates"] and "running" in history["demoStates"]
@@ -988,7 +1082,7 @@ def test_site_v2_demo_handoff_single_label_placeholders_and_ordered_start_real_c
                 assert max(counts) <= 1, (name, counts)
 
             # 重播搭建 hides sample pointers/steps again before replaying the build; 跳过 returns to step 0.
-            page.locator("#demo-replay").click()
+            _click_more(page, "#demo-replay")
             page.wait_for_timeout(120)
             assert page.locator("#hero-demo").get_attribute("data-demo-state") == "running"
             assert page.locator("#demo-mode-badge").is_visible()
@@ -1077,12 +1171,12 @@ def test_site_v2_frame_crop_pointer_label_bounds_and_mobile_evidence_real_chrome
                 assert tag_box["y"] + tag_box["height"] <= frame_box["y"] + frame_box["height"] + 0.5
 
             assert_tag_inside("N-03")
-            page.locator('.mobile-thumb[data-thumb-slot="1"]').click()
+            _expand_mobile_window(page, "N-01")
             assert_tag_inside("N-01")
-
             # 390 evidence: save evidence complete first (with 已保存 crop), then reopen; annotations not clipped.
-            page.locator("#evidence-north").scroll_into_view_if_needed()
-            page.wait_for_function("() => document.querySelector('#evidence-north').dataset.state === 'done'")
+            _scroll_to_section(page, "#evidence-north")
+            page.wait_for_function("() => document.querySelector('#evidence-north').dataset.state === 'done'", timeout=6000)
+            page.wait_for_timeout(120)
             first_fig = page.locator("#evidence-compare .evidence-figure").nth(0)
             second_fig = page.locator("#evidence-compare .evidence-figure").nth(1)
             save_proof = first_fig.locator(".save-proof")
@@ -1106,8 +1200,9 @@ def test_site_v2_frame_crop_pointer_label_bounds_and_mobile_evidence_real_chrome
                 "() => [...document.querySelectorAll('#evidence-north [data-evidence-img]')].every(i => i.complete && i.naturalWidth === 1280)"
             )
             # P0 row: collapse/expand toggle sits beside the title, not on its own row.
-            page.locator("#fix-first").scroll_into_view_if_needed()
-            page.wait_for_function("() => document.querySelector('#fix-first').dataset.state === 'done'")
+            _scroll_to_section(page, "#fix-first")
+            page.wait_for_function("() => document.querySelector('#fix-first').dataset.state === 'done'", timeout=6000)
+            page.wait_for_timeout(120)
             title_box = page.locator(".issue-title").bounding_box()
             toggle_box = page.locator("#issue-toggle").bounding_box()
             assert title_box and toggle_box
@@ -1570,7 +1665,7 @@ def test_site_v2_sample_replay_preload_no_white_and_single_ripple_real_chrome(
                   audit.raf = requestAnimationFrame(sampleFrame);
                 }"""
             )
-            page.locator("#sample-replay").click()
+            _click_more(page, "#sample-replay")
             page.wait_for_function(
                 "() => window.__sampleAudit && window.__sampleAudit.done === true",
                 timeout=7000,
@@ -1672,7 +1767,7 @@ def test_site_v2_sample_crop_follows_target_title_tag_and_steps_three_viewports_
                 page.goto(srv.url("/"), wait_until="domcontentloaded")
                 _wait_sample_ready(page)
                 if width <= 767:
-                    page.locator('.mobile-thumb[data-thumb-slot="1"]').click()
+                    _expand_mobile_window(page, "N-01")
                     page.wait_for_function(
                         "() => { const w = document.querySelector('.sample-window[data-case-id=\"N-01\"]');"
                         " return w && w.dataset.cropMode && w.querySelector('.sample-frame').clientWidth > 0; }"
@@ -1689,12 +1784,12 @@ def test_site_v2_sample_crop_follows_target_title_tag_and_steps_three_viewports_
                         viewport=(1280, 800),
                         box=box,
                         point=point,
-                        tag_text="Mia",
+                        tag_text="小禾",
                     )
                     vx0, vy0, vx1, vy1 = coverage["visibleViewport"]
                     assert vx1 - vx0 < 1280, "expected a local crop, not the whole frame"
                     if step == 2:
-                        # Title input (with the typed text) and the full Mia tag stay in view.
+                        # Title input (with the typed text) and the full 小禾 tag stay in view.
                         assert vx0 <= box[0] + 1 and vx1 >= box[2] - 1
                         assert vy0 <= box[1] + 1 and vy1 >= box[3] - 1
                     if step == 4:
@@ -1733,7 +1828,7 @@ def test_site_v2_hero_sample_autoplay_title_step_crop_follows_target_real_chrome
                 viewport=(1280, 800),
                 box=(455.0, 126.5, 1145.0, 165.5),
                 point=(800.0, 146.0),
-                tag_text="Mia",
+                tag_text="小禾",
             )
             assert_clean(errors)
 

@@ -129,33 +129,92 @@ def test_favicon_is_valid_legible_small_with_dark_support() -> None:
 def test_tokens_css_has_brand_palette_identity_status_type_spacing_radius_focus_motion() -> None:
     path = ASSETS / "tokens.css"
     raw = path.read_text(encoding="utf-8")
+    # T-080 §2.1 v3 palette (global: site, docs, live and model settings).
     required_hexes = {
-        "--canvas": "#F8F8F4",
-        "--paper": "#FFFFFF",
-        "--text": "#191B1E",
-        "--text-secondary": "#565C63",
-        "--divider": "#D8DAD5",
-        "--input-border": "#747A78",
-        "--user-c1": "#2455C3",
-        "--user-c2": "#A33E08",
-        "--user-c3": "#7340AC",
-        "--user-c4": "#006B62",
-        "--user-c5": "#A42157",
-        "--status-pass": "#166444",
-        "--status-fail": "#AC2929",
-        "--status-blocked": "#855300",
-        "--status-not-run": "#626871",
+        "--canvas": "#F7FAFF",
+        "--surface": "#FFFFFF",
+        "--recess": "#EDF3FF",
+        "--ink": "#121C38",
+        "--secondary": "#4C5A72",
+        "--muted": "#5A6980",
+        "--hairline": "#DAE2F0",
+        "--boundary": "#697996",
+        "--action": "#2045F5",
+        "--action-hover": "#1837D1",
+        "--action-pressed": "#142B9F",
+        "--focus": "#2045F5",
+        "--selection": "#DBE6FF",
+        "--align": "#DA466C",
+        "--pass": "#087452",
+        "--fail": "#B42344",
+        "--blocked": "#865000",
+        "--not-run": "#52627B",
+        "--pass-bg": "#E1F8EF",
+        "--fail-bg": "#FFEBF0",
+        "--blocked-bg": "#FFF2D6",
+        "--not-run-bg": "#EDF1F7",
+        "--night": "#101A32",
+        "--night-text": "#F7FAFF",
+        "--night-dim": "#B9C8E2",
+        "--user-c1": "#2651FA",
+        "--user-c1-text": "#FFFFFF",
+        "--user-c2": "#FF6B3D",
+        "--user-c2-text": "#24120A",
+        "--user-c3": "#08C49B",
+        "--user-c3-text": "#06271F",
+        "--user-c4": "#7A48E5",
+        "--user-c4-text": "#FFFFFF",
+        "--user-c5": "#F25298",
+        "--user-c5-text": "#22091C",
     }
     for variable, value in required_hexes.items():
         assert re.search(
             re.escape(variable) + r"\s*:\s*" + re.escape(value), raw, flags=re.IGNORECASE
         ), f"missing {variable}: {value}"
-    assert raw.count("#FFFFFF") >= 5  # white text on all five identity colors
+    assert raw.count("#FFFFFF") >= 5  # white text on identity colors that need it
+    # Report page keeps the T-011 palette / metrics via its own scope so shared
+    # tokens never change report semantics, screenshots or layout.
+    report_scope = raw[raw.index("body.report-page"):]
+    for legacy in (
+        "--canvas: #F8F8F4",
+        "--ink: #191B1E",
+        "--text: #191B1E",
+        "--secondary: #565C63",
+        "--hairline: #D8DAD5",
+        "--boundary: #747A78",
+        "--pass: #166444",
+        "--fail: #AC2929",
+        "--blocked: #855300",
+        "--not-run: #626871",
+        "--status-pass: #166444",
+        "--status-fail: #AC2929",
+        "--status-blocked: #855300",
+        "--status-not-run: #626871",
+        "--font-size-hero: 52px",
+        "--line-height-hero: 64px",
+        "--radius: 8px",
+    ):
+        assert legacy in report_scope, f"report scope missing legacy token {legacy}"
+    # v3 type scale 76/68/42 etc.
     for variable in ("--font-size-hero", "--line-height-hero", "--font-size-body", "--line-height-body", "--font-size-control"):
         assert variable in raw
-    assert ": 52px" in raw and ": 64px" in raw and ": 32px" in raw and ": 42px" in raw
-    for space in ("4px", "8px", "12px", "16px", "24px", "32px", "48px", "64px"):
-        assert space in raw
+    for size in (": 76px", ": 84px", ": 68px", ": 42px", ": 48px", ": 44px", ": 54px", ": 30px", ": 19px", ": 15px", ": 13px", ": 12px"):
+        assert size in raw, f"missing v3 type size {size}"
+    # Spacing 4..128, radii 16/11/9/7/2, shadows and easings.
+    for space in ("--space-1: 4px", "--space-2: 8px", "--space-3: 12px", "--space-4: 16px", "--space-6: 24px", "--space-8: 32px", "--space-12: 48px", "--space-16: 64px", "--space-24: 96px", "--space-32: 128px"):
+        assert space in raw, f"missing spacing token {space}"
+    for radius in ("--radius-16: 16px", "--radius-11: 11px", "--radius-9: 9px", "--radius-7: 7px", "--radius-2: 2px"):
+        assert radius in raw, f"missing radius token {radius}"
+    for material in (
+        "--shadow-window: 0 2px 4px #132B5508, 0 12px 32px -12px #16345C26",
+        "--shadow-window-drag: 0 22px 46px -14px #16345C38",
+        "--shadow-form: 0 6px 20px -8px #2045F529",
+        "--ease-travel: cubic-bezier(.36, 0, .16, 1)",
+        "--ease-draw: cubic-bezier(.28, .06, .26, 1)",
+        "--ease-snap: cubic-bezier(.16, 1, .3, 1)",
+        "--ease-exit: cubic-bezier(.4, 0, 1, 1)",
+    ):
+        assert material in raw, f"missing material token {material}"
     assert re.search(r"--radius(?:-md)?\s*:\s*8px", raw)
     assert ":focus-visible" in raw
     assert "--focus-ring" in raw and "--focus-halo" in raw
@@ -207,8 +266,9 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
     html = (SITE / "index.html").read_text(encoding="utf-8")
     js = (SITE / "site.js").read_text(encoding="utf-8")
     css = (SITE / "site.css").read_text(encoding="utf-8")
-    assert "看看 AI 用户在哪一步卡住。" in html
-    assert "让 AI 用户各自打开浏览器试用，再从截图里找出问题发生的那一步。" in html
+    assert "AI 用户会" in html and "卡在" in html and "哪一步" in html
+    assert "输入网址，看他们一起试用。" in html
+    assert "点开问题，就能看到出错前后。" in html
     for text in (
         "测试网址",
         "粘贴你有权测试的网址",
@@ -221,17 +281,25 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
         "排除区域",
         "许可说明",
         "设计演示",
-        "跳过",
+        "跳过搭建",
         "重播搭建",
         "重看样例",
-        "样例回放 · 本地笔记",
+        "样例回放 · 3 人",
+        "本地笔记",
+        "3 人样例",
+        "完整回放",
         "步骤快照",
-        "查看完整回放",
-        "刚保存的是北门，怎么又变成东门？",
-        "先修会丢数据的这一步。",
-        "让 Coding Agent 把实况发给你。",
+        "保存后，为什么北门变成了东门？",
+        "看证据",
+        "保存时是北门，重开后成了东门。",
+        "第 7 步",
+        "第 8 步",
+        "第 9 步",
+        "先修这一次内容回退。",
+        "让 Agent 把实况发给你。",
         "保存成功后重开，修改丢失",
         "影响 1 人",
+        "收起",
         "展开",
         "预期",
         "实际",
@@ -239,17 +307,20 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
         "建议",
         "原证据",
         "查看复测方法",
+        "再试这一项",
         "保存后 · E09 · 第 7 步 · +15 秒",
         "重开后 · E10 · 第 9 步 · +17 秒",
         "第 8 步（+16 秒）关闭应用",
         "E08",
         "查看原图",
         "调用示意",
-        "测试这个网页",
-        "观看实况",
+        "试用笔记的保存与重开",
+        "观看",
+        "问题",
+        "复测",
         "打开样例报告",
         "复测这一项",
-        "返回网址输入",
+        "试试我的网址",
         "Codex",
         "Claude Code",
         "DeepSeek Harness",
@@ -260,7 +331,7 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
         "github.com/jerrystark7/TapJury",
         "/site/docs.html",
     ):
-        assert text in html, f"missing v2 website copy: {text}"
+        assert text in html, f"missing v3 website copy: {text}"
     for sample_path in (
         "samples/replay-demo/evidence/N-03/step-0007.png",
         "samples/replay-demo/evidence/N-03/step-0009.png",
@@ -301,13 +372,18 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
         "sample-error",
         "sample-retry",
         "sample-loading",
+        "demo-mode-badge",
+        "demo-stage-status",
         "demo-skip",
         "demo-replay",
         "sample-replay",
         "sample-toggle",
         "sample-scrub",
         "sample-speed",
+        "sample-speed-mobile",
         "sample-full-replay-link",
+        "sample-full-image-link",
+        "demo-more",
         "mobile-thumbs",
         "tj-demo-layer",
         "tj-model-settings-open",
@@ -345,7 +421,14 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
         "mobile-menu-button",
         "site-nav",
     ):
-        assert f'id="{element_id}"' in html, f"missing v2 website id {element_id}"
+        assert f'id="{element_id}"' in html, f"missing v3 website id {element_id}"
+    # Single title copy, two-line lockup and cobalt accent.
+    assert html.count("哪一步") >= 1
+    assert 'class="title-accent"' in html
+    # GitHub moved to the footer; primary nav keeps the four sections + model settings.
+    nav_html = re.search(r'<nav id="site-nav".*?</nav>', html, flags=re.DOTALL)
+    assert nav_html and "github.com" not in nav_html.group(0)
+    assert html.count('id="hero-title"') == 1
     # Model settings hook contract: static refs + JS contract calls.
     assert 'href="/site/model-settings.css"' in html
     assert re.search(r'<script[^>]+src="/site/model-settings\.js"[^>]*defer', html)
@@ -379,20 +462,24 @@ def test_website_v2_required_copy_controls_and_model_settings_hooks() -> None:
     assert "@media (prefers-reduced-motion: reduce)" in css
     assert 'matchMedia("(prefers-reduced-motion: reduce)")' in js
     assert "prefersReducedMotion" in js
-    for storyboard_copy in ("哪一步", "对齐上沿", "间距 12", "设计演示", "步骤快照"):
-        assert storyboard_copy in js, f"site.js missing storyboard copy {storyboard_copy}"
-    for phase_time in ("720", "1040", "1360", "2820"):
-        assert phase_time in js
+    for storyboard_copy in ("哪一步", "间距 ", "设计演示", "步骤快照", "样例回放 · 3 人", "小禾", "阿迅", "小岚"):
+        assert storyboard_copy in js, f"site.js missing v3 storyboard copy {storyboard_copy}"
+    for phase_time in ("3320", "1400", "1810", "2120", "2980", "3200"):
+        assert phase_time in js, f"site.js missing v3 storyboard phase {phase_time}"
+    for css_rule in (
+        ".title-accent::after",
+        ".sample-window[data-build-edge=\"draft\"]",
+        ".hero-demo.demo-building .sample-window",
+        ".sample-pointer.flip-x .ptr-tag",
+        ".sample-pointer.flip-y .ptr-tag",
+        ".hero-demo[data-demo-state=\"running\"] .frame-canvas",
+        ".sample-window[data-mobile-active=\"true\"]",
+    ):
+        assert css_rule in css, f"site.css missing v3 rule {css_rule}"
     # T-037 B2/B3: single nature label during demo, moves-aware playback, label flips.
     assert 'id="sample-title"' in html and "hidden" in html
     for token in ("normalizeMoves", "sampleMoveAt", "活动画面", "步骤快照", "prepareDemoWindows"):
         assert token in js, f"site.js missing T-037 token {token}"
-    for css_token in (
-        '.sample-pointer.flip-x .ptr-tag',
-        '.sample-pointer.flip-y .ptr-tag',
-        '.hero-demo[data-demo-state="running"] .frame-canvas',
-    ):
-        assert css_token in css, f"site.css missing T-037 rule {css_token}"
     assert "拟使用" in js
     # T-050: dynamic target crop, ready notice and sticky-header-safe plan preview.
     assert "normalizeElementBox" in js
