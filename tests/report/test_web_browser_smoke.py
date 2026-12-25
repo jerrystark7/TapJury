@@ -1030,6 +1030,15 @@ def test_site_v2_demo_handoff_single_label_placeholders_and_ordered_start_real_c
             assert page.locator(".sample-window .frame-placeholder").count() == 0
             for _ in range(3):
                 page.wait_for_timeout(360)
+                # The first window starts at 410 ms with a 0×0 box and grows over the
+                # next frames; wait for a non-empty started sketch so a slow tick that
+                # lands just before/at the start does not race the assertions below.
+                page.wait_for_function(
+                    "() => [...document.querySelectorAll('.sample-window[data-build-started=\"true\"] .sketch')].some((s) => {"
+                    " const r = s.getBoundingClientRect(); const cs = getComputedStyle(s);"
+                    " return r.width > 1 && r.height > 1 && cs.display !== 'none' && cs.visibility !== 'hidden'; })",
+                    timeout=2000,
+                )
                 if page.locator("#hero-demo").get_attribute("data-demo-state") == "sample":
                     break
                 assert _normalize(page.locator("#demo-mode-badge").inner_text()) == "设计演示"
