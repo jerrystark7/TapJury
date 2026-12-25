@@ -166,7 +166,7 @@
 
 ## 6. 视觉材料索引（供 TJProduct T-080 §6 签收）
 
-完整索引见 **`.tapjury/t088/visual/README.md`**；材料根目录 **`/Users/jerrystark/orca/workspaces/TapJury/tjqa/.tapjury/t088/visual/`**。
+完整索引见 **`.tapjury/t088/visual/README.md`**；材料根目录 **`~/orca/workspaces/TapJury/tjqa/.tapjury/t088/visual/`**。
 
 - **官网** `visual/site/`（56 张）：`hero-{first,final}-{1440,1280,390}.png`；`build-1440-{0300,0850,1350,1550,1900,2550,3100,3400}.png`、`build-390-*.png`；`old-1ea9409-vs-new-d0f005e-hero-1440.png`；`input-yield-1280.png`、`input-yield-count-1280.png`；`reduced-motion-1440.png`；`evidence-1440-{mid,done,section}.png`、`fix-1440-{mid,done}.png`、`skill-1440-{mid,done,hosts-open}.png`、`evidence-390-{running,save,reopen}.png`、`footer-1440.png`；`flow-1440-*.png`（交接/样例/滚动）；`model-settings-1280-{open,test-result,cleared}.png`、`model-gate-1280.png`、`plan-preview-1280{,-top}.png`、`sample-unavailable-1280.png`、`sample-recovered-1280.png`、`zoom200-720*.png`。
 - **官网录屏** `visual/homepage-flow-1440.webm`（5,101,613 bytes，原速 1440×900：进入→搭建→交接→1× 样例→滚动三段→页尾）。
