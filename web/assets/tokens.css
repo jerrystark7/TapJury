@@ -349,6 +349,15 @@ select:disabled {
 }
 
 :focus-visible {
+  /* Site / live / docs: white gap 2 px + outer ring 3 px (§2.1). The transparent
+     outline keeps a system-colour ring under forced colors. */
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--focus-halo), 0 0 0 5px var(--focus-ring);
+}
+
+/* The report page keeps its original T-011 focus ring. */
+body.report-page :focus-visible {
   outline: var(--focus-width) solid var(--focus-ring);
   outline-offset: 2px;
   box-shadow: 0 0 0 4px var(--focus-halo);

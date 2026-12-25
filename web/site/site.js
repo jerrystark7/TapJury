@@ -296,17 +296,18 @@
     svg.setAttribute("height", "30");
     svg.setAttribute("viewBox", "0 0 26 30");
     svg.setAttribute("aria-hidden", "true");
-    /* Deep ink outer 1 px + white inner 2 px + identity fill. */
+    /* §4.2 26 px pointer: 2 px white inner stroke + 1 px deep-ink outer stroke.
+       Centered SVG strokes: outer 6 leaves 1 px ink outside inner 4 (2 px white). */
     const outer = document.createElementNS(SVG_NS, "path");
     outer.setAttribute("d", POINTER_PATH);
     outer.setAttribute("fill", "#121C38");
     outer.setAttribute("stroke", "#121C38");
-    outer.setAttribute("stroke-width", "4");
+    outer.setAttribute("stroke-width", "6");
     outer.setAttribute("stroke-linejoin", "round");
     const inner = document.createElementNS(SVG_NS, "path");
     inner.setAttribute("d", POINTER_PATH);
     inner.setAttribute("stroke", "#FFFFFF");
-    inner.setAttribute("stroke-width", "2");
+    inner.setAttribute("stroke-width", "4");
     inner.setAttribute("stroke-linejoin", "round");
     inner.style.fill = "var(--p-color)";
     svg.append(outer, inner);
@@ -3377,7 +3378,8 @@
         const p = easeTravel(segment(t, 2080, 2330));
         const from = { x: taskX(text) + 1, y: n1.top + headH / 2 };
         const to = { x: demoTaskStart(n1, g) + text.length * charW * 0.72, y: n1.top + headH / 2 };
-        const shift = 6 * (1 - easeTravel(p));
+        /* p is already easeTravel()-eased; match the task's translateY curve. */
+        const shift = 6 * (1 - p);
         x = lerp(from.x, to.x, p);
         y = lerp(from.y, to.y, p) + shift;
         phase = "drag";
@@ -4176,22 +4178,30 @@
     clearTitleInk();
   }
 
+  /* Clear per-frame inline geometry so the CSS grid can lay the three windows
+     out again (build prepare, finish and mid-build resize all reuse this). */
+  function resetDemoWindowGeometry() {
+    $$(".sample-window").forEach((win) => {
+      win.style.left = "";
+      win.style.top = "";
+      win.style.width = "";
+      win.style.height = "";
+      win.style.transform = "";
+    });
+  }
+
   function setWindowsBuiltFinal() {
     const heroDemo = $("#hero-demo");
     if (heroDemo) heroDemo.classList.remove("demo-building");
     const winsEl = $("#sample-windows");
     if (winsEl) winsEl.style.height = "";
+    resetDemoWindowGeometry();
     $$(".sample-window").forEach((win) => {
       win.dataset.built = "true";
       win.dataset.buildStarted = "true";
       win.dataset.buildEdge = "final";
       win.classList.remove("is-dragging");
       win.classList.add("head-ready");
-      win.style.left = "";
-      win.style.top = "";
-      win.style.width = "";
-      win.style.height = "";
-      win.style.transform = "";
       const taskEl = win.querySelector(".window-task");
       if (taskEl) {
         taskEl.textContent = win.dataset.task || taskEl.textContent || "";
@@ -4243,16 +4253,13 @@
     const heroDemo = $("#hero-demo");
     if (heroDemo) heroDemo.dataset.demoTime = "0";
     state.demo.fired = {};
+    resetDemoWindowGeometry();
     $$(".sample-window").forEach((win) => {
       win.dataset.built = "false";
       win.dataset.buildStarted = "false";
+      win.dataset.mobileActive = win.dataset.caseId === "N-03" ? "true" : "false";
       delete win.dataset.buildEdge;
       win.classList.remove("is-dragging", "head-ready");
-      win.style.left = "";
-      win.style.top = "";
-      win.style.width = "";
-      win.style.height = "";
-      win.style.transform = "";
       delete win.dataset.step;
       delete win.dataset.snapshot;
       delete win.dataset.cropMode;
@@ -4294,6 +4301,9 @@
       }
       const step = win.querySelector(".window-step");
       if (step) step.textContent = "";
+    });
+    $$(".mobile-thumb").forEach((item) => {
+      item.setAttribute("aria-selected", item.dataset.caseId === "N-03" ? "true" : "false");
     });
     $$("[data-thumb-img]").forEach((img) => img.removeAttribute("src"));
     resetSampleRuntime();
@@ -5313,7 +5323,7 @@
       if (state.demo.running || state.mode !== "sample") return;
       if (win.dataset.mobileActive === "true") return;
       const caseId = win.dataset.caseId;
-      if (caseId !== "N-01" && caseId !== "N-02") return;
+      /* Any of the three windows may take the expanded slot (including N-03). */
       $$(".sample-window").forEach((item) => {
         item.dataset.mobileActive = item === win ? "true" : "false";
       });
@@ -5416,12 +5426,17 @@
       if (state.demo.running) {
         const hero = $("#hero-demo");
         const winsEl = $("#sample-windows");
+        const elapsed = state.demo.elapsed || 0;
         if (hero) hero.classList.remove("demo-building");
         if (winsEl) winsEl.style.height = "";
+        /* Drop the previous frame's inline left/top/width/height so the grid
+           restores the new viewport's anchors before measuring; progress,
+           easing, fired rings and data-build-* state stay intact. */
+        resetDemoWindowGeometry();
         state.demo.geo = measureDemoGeometry();
         if (state.demo.geo && winsEl) winsEl.style.height = state.demo.geo.gridHeight.toFixed(2) + "px";
         if (hero) hero.classList.add("demo-building");
-        applyDemoFrame(state.demo.elapsed || 0);
+        applyDemoFrame(elapsed);
       } else if (state.sample && state.mode === "sample") {
         renderSampleAt(state.sampleTime);
       }

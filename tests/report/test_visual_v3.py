@@ -24,6 +24,7 @@ from web_fixtures import (
     MODEL_SETTINGS_STUB_JS,
     StubServer,
     StubState,
+    moves_replay_events_jsonl,
     register_replay_sample,
 )
 
@@ -98,10 +99,13 @@ def open_page(
     height: int = 900,
     reduced_motion: str | None = None,
     fake_clock: bool = False,
+    has_touch: bool = False,
 ) -> Iterator[tuple[Page, dict[str, list[str]]]]:
     context_options: dict[str, Any] = {"viewport": {"width": width, "height": height}, "locale": "zh-CN"}
     if reduced_motion:
         context_options["reduced_motion"] = reduced_motion
+    if has_touch:
+        context_options["has_touch"] = True
     context = browser.new_context(**context_options)
     page = context.new_page()
     page.set_default_timeout(9000)
@@ -1126,3 +1130,686 @@ def test_v3_model_settings_panel_and_plan_preview_material_real_chrome(chrome_br
                 assert preview["btnRadius"] == "11px" and preview["btnColor"] == "rgb(255, 255, 255)"
                 assert preview["titleBelowHeader"] is True
                 _assert_clean(errors)
+
+
+# ---------------------------------------------------------------------------
+# 7. T-085 regression fixes (B-02 / B-03 / N-04 / N-07 / N-08 / N-14)
+# ---------------------------------------------------------------------------
+
+
+def _mobile_window_state(page: Page) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+          const wins = {};
+          document.querySelectorAll('.sample-window').forEach((w) => {
+            const r = w.getBoundingClientRect();
+            const img = w.querySelector('[data-sample-img]');
+            const expand = w.querySelector('.window-expand');
+            wins[w.dataset.caseId] = {
+              active: w.dataset.mobileActive,
+              l: Math.round(r.left * 10) / 10,
+              t: Math.round(r.top * 10) / 10,
+              w: Math.round(r.width * 10) / 10,
+              h: Math.round(r.height * 10) / 10,
+              step: w.dataset.step || '',
+              src: (img && img.getAttribute('src')) || '',
+              expand: Boolean(expand && expand.getClientRects().length && getComputedStyle(expand).display !== 'none'),
+              name: (w.querySelector('.window-name') || {}).textContent || '',
+              slot: w.dataset.slot,
+              user: w.dataset.user,
+              task: (w.querySelector('.window-task') || {}).textContent || '',
+            };
+          });
+          const active = document.querySelector('.sample-window[data-mobile-active="true"]');
+          const ae = document.activeElement;
+          const aeWin = ae && ae.closest ? ae.closest('.sample-window') : null;
+          return {
+            wins,
+            active: active ? active.dataset.caseId : '',
+            focusCase: aeWin ? aeWin.dataset.caseId : '',
+            focusIsWindow: Boolean(ae && ae.classList && ae.classList.contains('sample-window')),
+            time: document.querySelector('#hero-demo').dataset.sampleTime || '',
+            scrub: document.querySelector('#sample-scrub').value,
+            thumbsHidden: document.querySelector('#mobile-thumbs').hidden,
+          };
+        }"""
+    )
+
+
+def test_v3_mobile_window_reexpand_all_three_real_chrome(chrome_browser: Any) -> None:
+    """B-02: at 390 px every small window (including N-03) can be expanded again."""
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=390, height=844, reduced_motion="reduce", has_touch=True) as (
+            page,
+            errors,
+        ):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            page.locator("#sample-scrub").evaluate(
+                "(el) => { el.value = '650'; el.dispatchEvent(new Event('input', {bubbles: true})); }"
+            )
+            page.wait_for_function(
+                "() => { const w = document.querySelector('.sample-window[data-case-id=\"N-03\"]');"
+                " return w && w.dataset.step === '6'; }",
+                timeout=4000,
+            )
+            page.wait_for_timeout(120)
+            base = _mobile_window_state(page)
+            assert base["active"] == "N-03" and base["thumbsHidden"] is True
+            assert base["wins"]["N-03"]["expand"] is False
+            assert base["wins"]["N-01"]["expand"] is True and base["wins"]["N-02"]["expand"] is True
+            assert abs(base["wins"]["N-03"]["w"] - 358) <= 1 and abs(base["wins"]["N-03"]["h"] - 188) <= 1
+            assert abs(base["wins"]["N-03"]["t"] - 594) <= 1
+            for cid in ("N-01", "N-02"):
+                assert abs(base["wins"][cid]["w"] - 174) <= 1 and abs(base["wins"][cid]["h"] - 120) <= 1
+            assert base["wins"]["N-03"]["src"].endswith("/N-03/step-0006.png")
+            assert base["scrub"] == "650"
+
+            def wait_active(cid: str) -> dict[str, Any]:
+                page.wait_for_function(
+                    """(cid) => {
+                      const active = document.querySelector('.sample-window[data-mobile-active="true"]');
+                      const win = document.querySelector('.sample-window[data-case-id="' + cid + '"]');
+                      return Boolean(active && win && active === win && document.activeElement === win);
+                    }""",
+                    arg=cid,
+                    timeout=4000,
+                )
+                page.wait_for_timeout(130)
+                return _mobile_window_state(page)
+
+            def assert_expanded(snap: dict[str, Any], cid: str) -> None:
+                assert snap["active"] == cid and snap["focusCase"] == cid and snap["focusIsWindow"] is True
+                assert snap["time"] == base["time"] and snap["scrub"] == base["scrub"]
+                assert snap["thumbsHidden"] is True
+                assert list(snap["wins"].keys()) == ["N-01", "N-02", "N-03"]
+                for key in ("N-01", "N-02", "N-03"):
+                    assert snap["wins"][key]["name"] == base["wins"][key]["name"]
+                    assert snap["wins"][key]["slot"] == base["wins"][key]["slot"]
+                    assert snap["wins"][key]["user"] == base["wins"][key]["user"]
+                    assert snap["wins"][key]["step"] == base["wins"][key]["step"]
+                    assert snap["wins"][key]["src"] == base["wins"][key]["src"]
+                    assert snap["wins"][key]["task"] == base["wins"][key]["task"]
+                for other in ("N-01", "N-02", "N-03"):
+                    win = snap["wins"][other]
+                    if other == cid:
+                        assert win["active"] == "true" and win["expand"] is False
+                        assert abs(win["l"] - 16) <= 1 and abs(win["t"] - 594) <= 1
+                        assert abs(win["w"] - 358) <= 1 and abs(win["h"] - 188) <= 1
+                    else:
+                        assert win["active"] == "false" and win["expand"] is True
+                        assert abs(win["t"] - 464) <= 1
+                        assert abs(win["w"] - 174) <= 1 and abs(win["h"] - 120) <= 1
+
+            # Button path: initial N-03 active -> expand N-01 -> expand N-03 again.
+            page.locator('[data-expand="N-01"]').click()
+            assert_expanded(wait_active("N-01"), "N-01")
+            page.wait_for_timeout(300)
+            settled = _mobile_window_state(page)
+            assert settled["active"] == "N-01" and settled["focusCase"] == "N-01"
+            page.locator('[data-expand="N-03"]').click()
+            assert_expanded(wait_active("N-03"), "N-03")
+            page.wait_for_timeout(300)
+            settled = _mobile_window_state(page)
+            assert settled["active"] == "N-03" and settled["focusCase"] == "N-03"
+
+            # Window head click re-expands N-03 and restores N-01/N-02 as small windows.
+            page.locator('[data-expand="N-01"]').click()
+            wait_active("N-01")
+            page.locator('.sample-window[data-case-id="N-03"] .window-head').click()
+            assert_expanded(wait_active("N-03"), "N-03")
+
+            # Window body center click (expand overlay over the frame).
+            page.locator('[data-expand="N-01"]').click()
+            wait_active("N-01")
+            box = page.locator('.sample-window[data-case-id="N-03"]').bounding_box()
+            assert box is not None
+            page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            assert_expanded(wait_active("N-03"), "N-03")
+
+            # Keyboard paths: Enter and Space on the visible N-03 expand button.
+            page.locator('[data-expand="N-01"]').click()
+            wait_active("N-01")
+            page.locator('[data-expand="N-03"]').focus()
+            page.keyboard.press("Enter")
+            assert_expanded(wait_active("N-03"), "N-03")
+
+            page.locator('[data-expand="N-01"]').click()
+            wait_active("N-01")
+            page.locator('[data-expand="N-03"]').focus()
+            page.keyboard.press("Space")
+            assert_expanded(wait_active("N-03"), "N-03")
+
+            # Touch path: tap N-01 expand, then tap N-03 expand.
+            tap_box = page.locator('[data-expand="N-01"]').bounding_box()
+            assert tap_box is not None
+            page.touchscreen.tap(tap_box["x"] + tap_box["width"] / 2, tap_box["y"] + tap_box["height"] / 2)
+            assert_expanded(wait_active("N-01"), "N-01")
+            tap_box = page.locator('[data-expand="N-03"]').bounding_box()
+            assert tap_box is not None
+            page.touchscreen.tap(tap_box["x"] + tap_box["width"] / 2, tap_box["y"] + tap_box["height"] / 2)
+            assert_expanded(wait_active("N-03"), "N-03")
+            _assert_clean(errors)
+
+
+def _build_extra(page: Page) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+          const hero = document.querySelector('#hero-demo');
+          const winsEl = document.querySelector('#sample-windows');
+          const n1 = document.querySelector('.sample-window[data-case-id="N-01"]');
+          const task = n1 ? n1.querySelector('.window-task') : null;
+          return {
+            building: hero.classList.contains('demo-building'),
+            gridH: winsEl ? winsEl.style.height : '',
+            taskTransform: task ? task.style.transform : '',
+            inlineGeometry: [...document.querySelectorAll('.sample-window')].map((w) => [
+              w.style.left, w.style.top, w.style.width, w.style.height,
+            ]),
+            demoPointerCount: document.querySelectorAll('#tj-demo-layer .demo-pointer').length,
+            sampleWindowCount: document.querySelectorAll('.sample-window').length,
+          };
+        }"""
+    )
+
+
+def _assert_window_anchors(
+    snap: dict[str, Any], expected: dict[str, tuple[float, float, float, float]], vw: float, vh: float
+) -> None:
+    for cid, (left, top, width, height) in expected.items():
+        rect = snap["wins"][cid]["rect"]
+        assert abs(rect["left"] - left) <= 1.5 and abs(rect["top"] - top) <= 1.5, (cid, rect, expected[cid])
+        assert abs(rect["width"] - width) <= 1.5 and abs(rect["height"] - height) <= 1.5, (
+            cid,
+            rect,
+            expected[cid],
+        )
+        assert rect["left"] >= -0.5 and rect["right"] <= vw + 0.5, (cid, rect, vw)
+        assert rect["top"] >= -0.5 and rect["bottom"] <= vh + 0.5, (cid, rect, vh)
+
+
+@pytest.mark.parametrize(
+    "width,height,expected,grid_h,head_h,mobile",
+    [
+        (
+            1280,
+            800,
+            {
+                "N-01": (552, 140, 328, 240),
+                "N-02": (896, 140, 328, 240),
+                "N-03": (552, 396, 672, 288),
+            },
+            544,
+            18,
+            False,
+        ),
+        (
+            390,
+            844,
+            {
+                "N-01": (16, 464, 174, 120),
+                "N-02": (200, 464, 174, 120),
+                "N-03": (16, 594, 358, 188),
+            },
+            318,
+            14,
+            True,
+        ),
+        (
+            1440,
+            800,
+            {
+                "N-01": (632, 164, 360, 260),
+                "N-02": (1008, 164, 360, 260),
+                "N-03": (632, 440, 736, 324),
+            },
+            600,
+            18,
+            False,
+        ),
+    ],
+)
+def test_v3_build_resize_midbuild_relayouts_anchors_and_handoff_real_chrome(
+    chrome_browser: Any,
+    width: int,
+    height: int,
+    expected: dict[str, tuple[float, float, float, float]],
+    grid_h: int,
+    head_h: int,
+    mobile: bool,
+) -> None:
+    """B-03: resizing mid-build relayouts from the grid, keeps progress and hands off cleanly."""
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900, fake_clock=True) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_timeout(160)
+            _advance(page, 1900, settle_ms=30)
+            before = _build_snapshot(page)
+            assert before["state"] == "running" and before["demoTime"] == 1900
+            assert before["wins"]["N-01"]["task"] == "新建笔记"
+            assert before["wins"]["N-02"]["task"] == "连续编辑"
+            assert all(w["started"] == "true" and w["built"] == "false" for w in before["wins"].values())
+            before_extra = _build_extra(page)
+            assert before_extra["building"] is True
+            assert float(before_extra["gridH"].replace("px", "")) == 600
+
+            page.set_viewport_size({"width": width, "height": height})
+            page.wait_for_function(
+                "([w, h]) => window.innerWidth === w && window.innerHeight === h", arg=[width, height]
+            )
+            page.wait_for_function(
+                "() => document.querySelector('#hero-demo').classList.contains('demo-building')"
+                " && document.querySelector('#sample-windows').style.height !== ''",
+                timeout=3000,
+            )
+            page.wait_for_timeout(100)
+            resized = _build_snapshot(page)
+            extra = _build_extra(page)
+            assert resized["state"] == "running" and resized["demoTime"] == 1900
+            assert resized["layerHidden"] is False
+            assert all(src is None for src in resized["sampleImgs"]) and resized["samplePointers"] == 0
+            assert extra["building"] is True
+            assert abs(float(extra["gridH"].replace("px", "")) - grid_h) <= 0.5
+            _assert_window_anchors(resized, expected, width, height)
+            assert all(
+                w["started"] == "true" and w["built"] == "false" and w["edge"] == "draft"
+                for w in resized["wins"].values()
+            )
+            assert resized["wins"]["N-01"]["task"] == "新建笔记"
+            assert resized["wins"]["N-02"]["task"] == "连续编辑"
+            assert extra["taskTransform"] == "translateY(6px)"
+            assert extra["demoPointerCount"] == 3 and extra["sampleWindowCount"] == 3
+
+            # Pointer/tool geometry follows the resized anchors (c1 i-beam sits on
+            # N-01's header text baseline; all pointers keep the tiered size).
+            n1 = resized["wins"]["N-01"]["rect"]
+            c1 = resized["ptrs"]["c1"]
+            assert c1["hidden"] is False and c1["opacity"] > 0.9 and c1["tool"] == "ibeam"
+            assert abs(c1["rect"]["top"] - (n1["top"] + head_h)) <= 1.0, (c1, n1)
+            assert n1["left"] <= c1["rect"]["left"] <= n1["right"], (c1, n1)
+            assert resized["ptrs"]["c3"]["tool"] == "ibeam" and resized["ptrs"]["c2"]["tool"] == "arrow"
+            pointer_w, pointer_h = (18, 20.8) if mobile else (26, 30)
+            for key in ("c1", "c2", "c3"):
+                assert resized["ptrs"][key]["hidden"] is False
+                assert abs(resized["ptrs"][key]["rect"]["width"] - pointer_w) <= 0.1
+                assert abs(resized["ptrs"][key]["rect"]["height"] - pointer_h) <= 0.1
+
+            # Progress continues from 1900 ms (no reset/restart), then hands off at 3320 ms.
+            _advance(page, 200, settle_ms=30)
+            s2100 = _build_snapshot(page)
+            assert s2100["state"] == "running" and s2100["demoTime"] == 2100
+            _assert_window_anchors(s2100, expected, width, height)
+            assert _build_extra(page)["demoPointerCount"] == 3
+            _advance(page, 1220, settle_ms=20)
+            _wait_sample_ready(page, polling=50)
+            page.wait_for_timeout(250)
+            final = _build_snapshot(page)
+            final_extra = _build_extra(page)
+            assert final["state"] == "sample" and final["layerHidden"] is True
+            assert final["demoTime"] == 3320
+            assert final_extra["building"] is False and final_extra["gridH"] == ""
+            assert final_extra["demoPointerCount"] == 3 and final_extra["sampleWindowCount"] == 3
+            assert final["modeBadgeVisible"] is False and final["sampleTitleHidden"] is False
+            assert all(w["built"] == "true" and w["edge"] == "final" for w in final["wins"].values())
+            assert final["wins"]["N-01"]["task"] == "新建笔记"
+            assert final["wins"]["N-02"]["task"] == "连续编辑"
+            assert final["wins"]["N-03"]["task"] == "保存后重开"
+            _assert_window_anchors(final, expected, width, height)
+            assert all(src and src.endswith("/step-0000.png") for src in final["sampleImgs"]), final["sampleImgs"]
+            assert all(p["hidden"] for p in final["ptrs"].values())
+            assert final["samplePointers"] == 0
+            _assert_clean(errors)
+
+
+def test_v3_build_resize_during_drag_keeps_pointer_edge_alignment_real_chrome(chrome_browser: Any) -> None:
+    """B-03: resizing while two windows are being dragged keeps pointer/edge contact."""
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900, fake_clock=True) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_timeout(160)
+            _advance(page, 1350, settle_ms=30)
+            before = _build_snapshot(page)
+            assert before["state"] == "running" and before["wins"]["N-01"]["dragging"]
+            assert before["wins"]["N-03"]["dragging"]
+            c1, n1 = before["ptrs"]["c1"]["rect"], before["wins"]["N-01"]["rect"]
+            c3, n3 = before["ptrs"]["c3"]["rect"], before["wins"]["N-03"]["rect"]
+            assert abs(c1["left"] - n1["right"]) <= 2 and abs(c1["top"] - n1["bottom"]) <= 2
+            assert abs(c3["left"] - n3["right"]) <= 2 and abs(c3["top"] - n3["bottom"]) <= 2
+
+            page.set_viewport_size({"width": 1280, "height": 800})
+            page.wait_for_function("() => window.innerWidth === 1280 && window.innerHeight === 800")
+            page.wait_for_function(
+                "() => document.querySelector('#hero-demo').classList.contains('demo-building')"
+                " && document.querySelector('#sample-windows').style.height !== ''",
+                timeout=3000,
+            )
+            page.wait_for_timeout(100)
+            snap = _build_snapshot(page)
+            assert snap["state"] == "running" and snap["demoTime"] == 1350
+            n1r, n3r = snap["wins"]["N-01"]["rect"], snap["wins"]["N-03"]["rect"]
+            assert abs(n1r["left"] - 552) <= 1.5 and abs(n1r["top"] - 140) <= 1.5
+            assert abs(n3r["left"] - 552) <= 1.5 and abs(n3r["bottom"] - 684) <= 1.5
+            assert snap["wins"]["N-01"]["dragging"] and snap["wins"]["N-03"]["dragging"]
+            c1b, c3b = snap["ptrs"]["c1"]["rect"], snap["ptrs"]["c3"]["rect"]
+            assert abs(c1b["left"] - n1r["right"]) <= 2 and abs(c1b["top"] - n1r["bottom"]) <= 2, (c1b, n1r)
+            assert abs(c3b["left"] - n3r["right"]) <= 2 and abs(c3b["top"] - n3r["bottom"]) <= 2, (c3b, n3r)
+            assert snap["ptrs"]["c1"]["tool"] == "arrow" and snap["ptrs"]["c3"]["tool"] == "arrow"
+            for rect in (n1r, n3r):
+                assert rect["left"] >= -0.5 and rect["right"] <= 1280.5
+                assert rect["top"] >= -0.5 and rect["bottom"] <= 800.5
+
+            # The landing alignment guide uses the new right edge D (1224).
+            _advance(page, 200, settle_ms=30)
+            s1550 = _build_snapshot(page)
+            assert s1550["state"] == "running" and s1550["demoTime"] == 1550
+            assert s1550["alignV"] is not None and abs(s1550["alignV"]["rect"]["left"] - 1224) <= 1.5
+            n1m, n2m, n3m = (s1550["wins"][k]["rect"] for k in ("N-01", "N-02", "N-03"))
+            assert abs(n3m["right"] - 1224) <= 1.5 and abs(n3m["bottom"] - 684) <= 1.5
+            assert s1550["wins"]["N-03"]["dragging"] is False
+            # 阿迅 keeps dragging the shared divider: the cross cursor stays on the
+            # boundary between N-01's right edge and N-02's left edge.
+            c2 = s1550["ptrs"]["c2"]
+            assert c2["hidden"] is False and c2["tool"] == "cross", c2
+            assert abs(c2["rect"]["left"] - n1m["right"]) <= 2, (c2, n1m)
+            assert abs(n2m["left"] - n1m["right"]) <= 1.5, (n1m, n2m)
+            assert abs(c2["rect"]["top"] - (n1m["top"] + n1m["height"] / 2)) <= 2, (c2, n1m)
+
+            # Continue to the handoff on the new viewport; windows settle to grid anchors.
+            _advance(page, 1770, settle_ms=20)
+            _wait_sample_ready(page, polling=50)
+            page.wait_for_timeout(250)
+            final = _build_snapshot(page)
+            assert final["state"] == "sample" and final["layerHidden"] is True
+            assert final["demoTime"] == 3320
+            assert all(w["built"] == "true" for w in final["wins"].values())
+            _assert_window_anchors(
+                final,
+                {
+                    "N-01": (552, 140, 328, 240),
+                    "N-02": (896, 140, 328, 240),
+                    "N-03": (552, 396, 672, 288),
+                },
+                1280,
+                800,
+            )
+            assert all(p["hidden"] for p in final["ptrs"].values())
+            assert all(src and src.endswith("/step-0000.png") for src in final["sampleImgs"])
+            _assert_clean(errors)
+
+
+@pytest.mark.parametrize("width,height", [(195, 844), (320, 700), (640, 844), (720, 844)])
+def test_v3_narrow_reflow_no_overflow_real_chrome(chrome_browser: Any, width: int, height: int) -> None:
+    """N-04: 200% reflow (195 CSS px) and 320/640/720 widths never overflow horizontally."""
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=width, height=height, reduced_motion="reduce") as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            page.wait_for_timeout(200)
+            m = page.evaluate(
+                """() => {
+                  const box = (sel) => {
+                    const el = document.querySelector(sel);
+                    if (!el) return null;
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return {
+                      left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+                      width: r.width, height: r.height, display: cs.display,
+                    };
+                  };
+                  return {
+                    vw: window.innerWidth,
+                    scrollW: document.documentElement.scrollWidth,
+                    bodyScrollW: document.body.scrollWidth,
+                    header: box('.site-header'),
+                    headerInner: box('.header-inner'),
+                    brand: box('.brand-link'),
+                    tools: box('.header-tools'),
+                    modelBtn: box('#tj-model-settings-open'),
+                    status: box('#tj-model-settings-status'),
+                    menu: box('#mobile-menu-button'),
+                    nav: box('#site-nav'),
+                    title: box('#hero-title'),
+                    titleLine: box('.title-line'),
+                    urlBar: box('.url-bar'),
+                    urlInput: box('#url-input'),
+                    start: box('#start-button'),
+                    windows: [...document.querySelectorAll('.sample-window')].map((w) => {
+                      const r = w.getBoundingClientRect();
+                      return { cid: w.dataset.caseId, left: r.left, right: r.right, width: r.width, height: r.height };
+                    }),
+                  };
+                }"""
+            )
+            assert m["scrollW"] <= m["vw"] + 1, m
+            assert m["bodyScrollW"] <= m["vw"] + 1, m
+            for key in ("brand", "tools", "modelBtn", "menu", "title", "urlBar", "urlInput", "start"):
+                box = m[key]
+                assert box is not None, key
+                assert box["left"] >= -0.5 and box["right"] <= m["vw"] + 0.5, (width, key, box)
+            assert m["headerInner"]["left"] >= -0.5 and m["headerInner"]["right"] <= m["vw"] + 0.5, m["headerInner"]
+            assert m["tools"]["bottom"] <= m["header"]["bottom"] + 0.5, (m["header"], m["tools"])
+            assert m["titleLine"]["right"] <= m["vw"] + 0.5, m["titleLine"]
+            assert m["menu"]["display"] != "none" and m["nav"]["display"] == "none"
+            assert m["modelBtn"]["display"] != "none"
+            assert m["start"]["height"] >= 44
+            for win in m["windows"]:
+                assert win["left"] >= -0.5 and win["right"] <= m["vw"] + 0.5, (width, win)
+            if width == 195:
+                # Header wraps to a second row instead of clipping tools; secondary
+                # status pill is dropped and the two-line title stays inside the column.
+                assert m["status"]["display"] == "none"
+                assert m["tools"]["top"] >= m["brand"]["bottom"] - 0.5, m
+                assert m["header"]["height"] >= 70, m["header"]
+                assert m["title"]["height"] <= 100, m["title"]
+            else:
+                assert m["status"]["display"] != "none"
+                assert m["header"]["height"] <= 58, (width, m["header"])
+                assert m["title"]["height"] <= 100, m["title"]
+            _assert_clean(errors)
+
+
+def _pointer_metrics(page: Page, selector: str) -> dict[str, Any] | None:
+    return page.evaluate(
+        """(sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const svg = el.querySelector('.ptr-arrow svg') || el.querySelector('svg');
+          if (!svg) return null;
+          const pr = el.getBoundingClientRect();
+          const sr = svg.getBoundingClientRect();
+          return {
+            w: pr.width,
+            h: pr.height,
+            svgW: sr.width,
+            svgH: sr.height,
+            leftOff: sr.left - pr.left,
+            topOff: sr.top - pr.top,
+            viewBox: svg.getAttribute('viewBox'),
+            paths: [...svg.querySelectorAll('path')].map((p) => ({
+              strokeWidth: p.getAttribute('stroke-width'),
+              stroke: p.getAttribute('stroke'),
+              fill: p.getAttribute('fill'),
+            })),
+          };
+        }""",
+        selector,
+    )
+
+
+def _assert_pointer_spec(metrics: dict[str, Any], *, mobile: bool) -> None:
+    expected_w, expected_h = (18.0, 20.8) if mobile else (26.0, 30.0)
+    assert abs(metrics["w"] - expected_w) <= 0.1, metrics
+    assert abs(metrics["h"] - expected_h) <= 0.1, metrics
+    assert abs(metrics["svgW"] - expected_w) <= 0.1 and abs(metrics["svgH"] - expected_h) <= 0.1, metrics
+    assert metrics["viewBox"] == "0 0 26 30", metrics
+    outer, inner = metrics["paths"]
+    # §4.2: outer stroke 6 (1 px deep ink) over inner stroke 4 (2 px white).
+    assert outer == {"strokeWidth": "6", "stroke": "#121C38", "fill": "#121C38"}, outer
+    assert inner["strokeWidth"] == "4" and inner["stroke"] == "#FFFFFF", inner
+    assert abs(metrics["h"] / metrics["w"] - 30 / 26) <= 0.01, metrics
+
+
+def test_v3_pointer_outline_spec_and_mobile_ratio_real_chrome(chrome_browser: Any) -> None:
+    """N-07: pointers use stroke 6/4 at 26×30 and scale uniformly to 18×20.8 on mobile."""
+    state = StubState()
+    state.model_settings_js = MODEL_SETTINGS_STUB_JS
+    state.model_settings_css = ""
+    run_id = register_replay_sample(state)
+    state.run_file_overrides[(run_id, "live/events.jsonl")] = moves_replay_events_jsonl()
+    with StubServer(state) as srv:
+        for width, height, mobile in ((1440, 900, False), (390, 844, True)):
+            with open_page(chrome_browser, width=width, height=height, fake_clock=True) as (page, errors):
+                page.goto(srv.url("/"), wait_until="domcontentloaded")
+                page.wait_for_timeout(140)
+                _advance(page, 300, settle_ms=20)
+                metrics = _pointer_metrics(page, '#tj-demo-layer .demo-pointer[data-key="c1"]')
+                assert metrics is not None
+                _assert_pointer_spec(metrics, mobile=mobile)
+                # Hotspot stays at the arrow tip (svg origin aligned to the pointer box).
+                assert abs(metrics["leftOff"]) <= 0.5 and abs(metrics["topOff"]) <= 0.5, metrics
+                _assert_clean(errors)
+
+        for width, height, mobile in ((1440, 900, False), (390, 844, True)):
+            with open_page(chrome_browser, width=width, height=height, reduced_motion="reduce") as (page, errors):
+                page.goto(srv.url("/"), wait_until="domcontentloaded")
+                _wait_sample_ready(page)
+                duration = float(page.locator("#hero-demo").get_attribute("data-sample-duration") or "0")
+                assert duration > 0
+                value = max(0, min(1000, round(1000 / duration * 1000)))
+                page.locator("#sample-scrub").evaluate(
+                    "(el, v) => { el.value = String(v); el.dispatchEvent(new Event('input', {bubbles: true})); }",
+                    value,
+                )
+                page.wait_for_function(
+                    "() => { const p = document.querySelector('.sample-window[data-case-id=\"N-03\"] .sample-pointer');"
+                    " return p && !p.hidden && p.querySelector('svg'); }",
+                    timeout=4000,
+                )
+                page.wait_for_timeout(120)
+                metrics = _pointer_metrics(page, '.sample-window[data-case-id="N-03"] .sample-pointer')
+                assert metrics is not None
+                _assert_pointer_spec(metrics, mobile=mobile)
+                assert abs(metrics["leftOff"]) <= 0.5 and abs(metrics["topOff"]) <= 0.5, metrics
+                _assert_clean(errors)
+
+
+def test_v3_baseline_drag_pointer_matches_task_curve_real_chrome(chrome_browser: Any) -> None:
+    """N-08: 2080–2330 ms baseline drag moves pointer and task on the same eased curve."""
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1440, height=900, fake_clock=True) as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            page.wait_for_timeout(160)
+            _advance(page, 2080, settle_ms=20)
+            samples: list[dict[str, Any]] = []
+            for delta in (0, 40, 40, 40, 40, 40, 30, 20):
+                if delta:
+                    _advance(page, delta, settle_ms=10)
+                samples.append(
+                    page.evaluate(
+                        """() => {
+                          const n1 = document.querySelector('.sample-window[data-case-id="N-01"]');
+                          const task = n1.querySelector('.window-task');
+                          const cs = getComputedStyle(task);
+                          const m = cs.transform === 'none' ? null : new DOMMatrixReadOnly(cs.transform);
+                          const taskShift = m ? m.m42 : 0;
+                          const head = n1.querySelector('.window-head').getBoundingClientRect();
+                          const nr = n1.getBoundingClientRect();
+                          const ptr = document.querySelector('#tj-demo-layer .demo-pointer[data-key="c1"]');
+                          const pr = ptr.getBoundingClientRect();
+                          return {
+                            demoTime: Number(document.querySelector('#hero-demo').dataset.demoTime || 0),
+                            taskShift,
+                            baseY: nr.top + head.height / 2,
+                            ptrTop: pr.top,
+                            tool: ptr.dataset.tool,
+                            hidden: ptr.hidden,
+                            opacity: Number(ptr.style.opacity || '1'),
+                          };
+                        }"""
+                    )
+                )
+            assert [s["demoTime"] for s in samples] == [2080, 2120, 2160, 2200, 2240, 2280, 2310, 2330]
+            for s in samples:
+                assert s["hidden"] is False and s["opacity"] > 0.9 and s["tool"] == "arrow", s
+                ptr_shift = s["ptrTop"] - s["baseY"]
+                # The pointer's vertical offset and task translateY share one eased curve
+                # (double easing used to drift up to ~1.8 px apart).
+                assert abs(ptr_shift - s["taskShift"]) <= 0.12, s
+            shifts = [s["taskShift"] for s in samples]
+            assert abs(shifts[0] - 6) <= 0.05 and abs(shifts[-1]) <= 0.01
+            assert shifts[0] > shifts[2] > shifts[4] > shifts[-1]
+            assert shifts[2] > 1.5 and shifts[4] > 0.5
+            _assert_clean(errors)
+
+
+def test_v3_focus_ring_spec_and_report_preserved_real_chrome(chrome_browser: Any) -> None:
+    """N-14: global focus ring is white 2 px + outer 3 px; report keeps its dark ring."""
+    state = _site_state()
+    with StubServer(state) as srv:
+        with open_page(chrome_browser, width=1280, height=800, reduced_motion="reduce") as (page, errors):
+            page.goto(srv.url("/"), wait_until="domcontentloaded")
+            _wait_sample_ready(page)
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(60)
+            skip = page.evaluate(
+                """() => {
+                  const el = document.activeElement;
+                  const cs = getComputedStyle(el);
+                  return {
+                    cls: el.className, matches: el.matches(':focus-visible'),
+                    outlineStyle: cs.outlineStyle, outlineWidth: cs.outlineWidth,
+                    outlineColor: cs.outlineColor, outlineOffset: cs.outlineOffset,
+                    shadow: cs.boxShadow,
+                  };
+                }"""
+            )
+            assert "skip-link" in skip["cls"] and skip["matches"] is True, skip
+            assert skip["outlineStyle"] == "solid" and skip["outlineWidth"] == "2px", skip
+            assert skip["outlineColor"] in ("rgba(0, 0, 0, 0)", "transparent"), skip
+            assert skip["outlineOffset"] == "2px", skip
+            expected_site = "rgb(255, 255, 255) 0px 0px 0px 2px, rgb(32, 69, 245) 0px 0px 0px 5px"
+            assert skip["shadow"] == expected_site, skip
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(60)
+            brand = page.evaluate(
+                """() => {
+                  const el = document.activeElement;
+                  const cs = getComputedStyle(el);
+                  return {cls: el.className, matches: el.matches(':focus-visible'), shadow: cs.boxShadow};
+                }"""
+            )
+            assert "brand-link" in brand["cls"] and brand["matches"] is True, brand
+            assert brand["shadow"] == expected_site, brand
+            _assert_clean(errors)
+
+        with open_page(chrome_browser, width=1280, height=800) as (page, errors):
+            page.goto(srv.url("/report/r-v3-token-check"), wait_until="domcontentloaded")
+            page.wait_for_selector("body.report-page")
+            page.wait_for_timeout(250)
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(60)
+            report = page.evaluate(
+                """() => {
+                  const el = document.activeElement;
+                  const cs = getComputedStyle(el);
+                  return {
+                    cls: el.className, matches: el.matches(':focus-visible'),
+                    outlineStyle: cs.outlineStyle, outlineWidth: cs.outlineWidth,
+                    outlineColor: cs.outlineColor, outlineOffset: cs.outlineOffset,
+                    shadow: cs.boxShadow,
+                  };
+                }"""
+            )
+            assert "skip-link" in report["cls"] and report["matches"] is True, report
+            # Report page keeps its original T-011 dark ring + 4 px white halo.
+            assert report["outlineStyle"] == "solid" and report["outlineWidth"] == "2px", report
+            assert report["outlineColor"] == "rgb(25, 27, 30)", report
+            assert report["outlineOffset"] == "2px", report
+            assert report["shadow"] == "rgb(255, 255, 255) 0px 0px 0px 4px", report
+            assert errors["page"] == [], errors["page"]

@@ -3753,11 +3753,11 @@ code {
   }
   .sample-pointer {
     width: 18px;
-    height: 20px;
+    height: 20.8px;
   }
   .sample-pointer svg {
     width: 18px;
-    height: 20px;
+    height: 20.8px;
   }
   .sample-pointer .ptr-tag {
     padding: 2px 5px;
@@ -4005,12 +4005,12 @@ code {
 
   .demo-pointer {
     width: 18px;
-    height: 20px;
+    height: 20.8px;
   }
   .demo-pointer .ptr-arrow,
   .demo-pointer .ptr-arrow svg {
     width: 18px;
-    height: 20px;
+    height: 20.8px;
   }
   .demo-pointer .ptr-tag {
     left: 10px;
@@ -4041,9 +4041,21 @@ code {
   .v3-page {
     --gutter: 12px;
   }
+  /* N-04: below 360 px the header may wrap instead of clipping the tools. */
+  .v3-header {
+    height: auto;
+    min-height: var(--header-h);
+  }
+  .v3-header .header-inner {
+    height: auto;
+    min-height: calc(var(--header-h) - 1px);
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding-block: 4px;
+  }
   .hero-copy h1 {
-    font-size: 36px;
-    line-height: 42px;
+    font-size: min(36px, calc((100vw - 48px) / 6));
+    line-height: 1.167;
   }
   .model-settings-button {
     padding: 0 6px;
@@ -4052,6 +4064,28 @@ code {
   .menu-button {
     padding: 0 8px;
     font-size: 12px;
+  }
+}
+
+/* Ultra-narrow reflow (e.g. 390 px at 200% zoom ≈ 195 CSS px): drop the
+   secondary status pill and let agent cards/links wrap inside the column. */
+@media (max-width: 239px) {
+  .model-status {
+    display: none;
+  }
+  .agent-row-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .agent-row-body > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .agent-link,
+  .agent-retest-link {
+    white-space: normal;
+  }
+  .chat-text {
+    overflow-wrap: anywhere;
   }
 }
 
