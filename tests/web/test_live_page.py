@@ -1838,6 +1838,14 @@ def test_live_stub_sse_helper_unit():
     assert ev["schema_version"] == 1 and ev["seq"] == 5 and ev["type"] == "action"
     assert ev["case_id"] == "A-01" and ev["run_id"] == RUN_ID
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", ev["ts"])
+    # T-086 (B-01): ts_ms is filled from ts and can be set explicitly or omitted
+    assert ev["ts_ms"] == _epoch_ms(ev["ts"])
+    ev_ms = make_event(6, "action", {"step": 2}, case_id="A-01", ts=iso_at(2), ts_ms=1797943200123, run_id=RUN_ID)
+    assert ev_ms["ts"] == iso_at(2) and ev_ms["ts_ms"] == 1797943200123
+    legacy = make_event(7, "status", {}, case_id="A-01", ts=iso_at(2), include_ts_ms=False, run_id=RUN_ID)
+    assert "ts_ms" not in legacy and legacy["ts"] == iso_at(2)
+    bad = make_event(8, "status", {}, case_id="A-01", ts="not-a-time", run_id=RUN_ID)
+    assert "ts_ms" not in bad
 
 
 # ------------------------------------- T-049 R1: one ripple per hit across renders

@@ -209,6 +209,19 @@ def iso_at(offset_seconds: float) -> str:
     return (_BASE_TS + timedelta(seconds=offset_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _ts_to_ms(ts: str | None) -> int | None:
+    """Best-effort epoch milliseconds for an ISO-8601 UTC timestamp."""
+    if not ts:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"):
+        try:
+            dt = datetime.strptime(ts, fmt).replace(tzinfo=timezone.utc)
+            return int(round(dt.timestamp() * 1000))
+        except ValueError:
+            continue
+    return None
+
+
 def make_event(
     seq: int,
     etype: str,
@@ -216,17 +229,32 @@ def make_event(
     *,
     case_id: str | None = None,
     ts: str | None = None,
+    ts_ms: int | None = None,
+    include_ts_ms: bool = True,
     run_id: str = "r-20261222T100000Z-abcd",
 ) -> dict[str, Any]:
-    return {
+    """Contract-shaped live event.
+
+    T-086 (T-085 B-01): real events carry whole-second `ts` plus millisecond
+    `ts_ms`; make_event fills `ts_ms` from `ts` when omitted so stub events match
+    the real format. Pass `ts_ms=` explicitly for sub-second timing, or
+    `include_ts_ms=False` to keep a legacy event that only has `ts`.
+    """
+    resolved_ts = ts or iso_at(seq * 0.3)
+    event: dict[str, Any] = {
         "schema_version": 1,
         "seq": seq,
-        "ts": ts or iso_at(seq * 0.3),
+        "ts": resolved_ts,
         "run_id": run_id,
         "case_id": case_id,
         "type": etype,
         "data": data or {},
     }
+    if ts_ms is None and include_ts_ms:
+        ts_ms = _ts_to_ms(resolved_ts)
+    if ts_ms is not None:
+        event["ts_ms"] = int(ts_ms)
+    return event
 
 
 class StubState:
